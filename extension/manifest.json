@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "LiveAgentLink 直播桥接",
+  "version": "0.1.0",
+  "description": "只读采集当前抖音直播间事件，并按 LiveAgentLink 指令模拟页面发送。",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["https://live.douyin.com/*", "http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "LiveAgentLink 桥接设置", "default_popup": "options.html" },
+  "content_scripts": [
+    {
+      "matches": ["https://live.douyin.com/*"],
+      "js": ["content/inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://live.douyin.com/*"],
+      "js": ["content/bridge.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ]
+}

@@ -7,6 +7,15 @@ import type {
   SpeechAudio,
   TriggerRule,
 } from "./types";
+import type {
+  AssistantEvent,
+  AssistantProcessResult,
+  AudienceRecord,
+  BridgeInfo,
+  GameSnapshot,
+  SendTicket,
+  SongSnapshot,
+} from "./live-assistant/types";
 
 export const api = {
   listRules: () => invoke<TriggerRule[]>("list_rules"),
@@ -18,4 +27,27 @@ export const api = {
   simulateEvent: (event: LiveEvent) =>
     invoke<ProcessResult>("simulate_event", { event }),
   speakText: (text: string) => invoke<SpeechAudio>("speak_text", { text }),
+  getAssistantConfig: () => invoke<unknown>("get_assistant_config"),
+  saveAssistantConfig: (config: unknown) =>
+    invoke<void>("save_assistant_config", { config }),
+  getBridgeInfo: () => invoke<BridgeInfo>("get_bridge_info"),
+  queueAssistantReply: (text: string, tabId: number) =>
+    invoke<SendTicket>("queue_assistant_reply", { text, tabId }),
+  processAssistantEvent: (event: AssistantEvent, tabId: number, simulated: boolean) =>
+    invoke<AssistantProcessResult>("process_assistant_event", { event, tabId, simulated }),
+  testAssistantAi: () => invoke<AssistantProcessResult>("test_assistant_ai"),
+  setAssistantApiKey: (key: string) =>
+    invoke<void>("set_assistant_api_key", { key }),
+  tickAssistant: (online: number, tabId: number) =>
+    invoke<AssistantProcessResult>("tick_assistant", { online, tabId }),
+  listAudience: () => invoke<AudienceRecord[]>("list_audience"),
+  requestSong: (query: string, userId: string, nickname: string) =>
+    invoke<SongSnapshot>("request_song", { query, userId, nickname }),
+  skipSong: () => invoke<SongSnapshot>("skip_song"),
+  songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
+  startStory: (topic: string) => invoke<GameSnapshot>("start_story", { topic }),
+  tickGames: () => invoke<GameSnapshot>("tick_games"),
+  startDraw: () => invoke<GameSnapshot>("start_draw"),
+  stopGames: () => invoke<GameSnapshot>("stop_games"),
+  gameSnapshot: () => invoke<GameSnapshot>("game_snapshot"),
 };

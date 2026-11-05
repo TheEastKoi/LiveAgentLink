@@ -1,0 +1,299 @@
+use std::{collections::VecDeque, net::TcpListener, sync::Mutex, time::Duration};
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::Json,
+    routing::{get, post},
+    Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Notify;
+
+use crate::protocol::{self, DecodeResult};
+
+const MAX_QUEUE: usize = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameEnvelope {
+    pub b64: String,
+    pub socket_url: String,
+    pub page_url: String,
+    pub title: String,
+    pub tab_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecodedFrame {
+    pub events: Vec<protocol::AssistantEvent>,
+    pub unknown: Vec<String>,
+    pub page_url: String,
+    pub title: String,
+    pub socket_url: String,
+    pub tab_id: i32,
+}
+
+impl DecodedFrame {
+    fn new(frame: FrameEnvelope, decoded: DecodeResult) -> Self {
+        Self {
+            events: decoded.events,
+            unknown: decoded.unknown,
+            page_url: frame.page_url,
+            title: frame.title,
+            socket_url: frame.socket_url,
+            tab_id: frame.tab_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageEnvelope {
+    pub page_url: String,
+    pub title: String,
+    pub has_input: bool,
+    pub tab_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingCommand {
+    pub id: String,
+    pub tab_id: i32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResult {
+    pub id: String,
+    pub ok: bool,
+    pub method: Option<String>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeInfo {
+    pub address: String,
+    pub token: String,
+}
+
+#[derive(Clone)]
+pub struct BridgeService {
+    info: BridgeInfo,
+    app: AppHandle,
+    commands: std::sync::Arc<Mutex<VecDeque<OutgoingCommand>>>,
+    notify: std::sync::Arc<Notify>,
+    room_id: std::sync::Arc<std::sync::RwLock<String>>,
+}
+
+impl BridgeService {
+    pub fn new(app: AppHandle, token: String) -> Self {
+        Self {
+            info: BridgeInfo {
+                address: String::new(),
+                token,
+            },
+            app,
+            commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            notify: std::sync::Arc::new(Notify::new()),
+            room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
+        }
+    }
+
+    pub fn start(mut self) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:8765")
+            .or_else(|_| TcpListener::bind("127.0.0.1:0"))
+            .map_err(|error| format!("无法监听本机桥接端口：{error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let address = format!(
+            "http://{}",
+            listener.local_addr().map_err(|error| error.to_string())?
+        );
+        self.info.address = address;
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(listener).expect("valid bridge listener");
+            let router = Router::new()
+                .route("/v1/health", get(health))
+                .route("/v1/frames", post(receive_frame))
+                .route("/v1/page", post(receive_page))
+                .route("/v1/commands", get(take_command))
+                .route("/v1/results", post(receive_result))
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+                .with_state(service);
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("LiveAgentLink bridge stopped: {error}");
+            }
+        });
+        Ok(self)
+    }
+
+    pub fn info(&self) -> BridgeInfo {
+        self.info.clone()
+    }
+
+    pub fn set_room_url(&self, input: &str) -> Result<String, String> {
+        if input.trim().is_empty() {
+            *self.room_id.write().map_err(|error| error.to_string())? = String::new();
+            return Ok(String::new());
+        }
+        let room_id = normalize_room_id(input)?;
+        *self.room_id.write().map_err(|error| error.to_string())? = room_id.clone();
+        Ok(room_id)
+    }
+
+    fn accepts(&self, event: &protocol::AssistantEvent, frame: &FrameEnvelope) -> bool {
+        let bound = self
+            .room_id
+            .read()
+            .map(|room| room.clone())
+            .unwrap_or_default();
+        if bound.is_empty() {
+            return false;
+        }
+        let source = if event.room_id.is_empty() || event.room_id == "0" {
+            protocol::room_id_from_url(&frame.socket_url)
+        } else {
+            event.room_id.clone()
+        };
+        source == bound
+    }
+
+    pub fn enqueue(&self, tab_id: i32, text: String) -> Result<OutgoingCommand, String> {
+        if self
+            .room_id
+            .read()
+            .map(|room| room.is_empty())
+            .unwrap_or(true)
+        {
+            return Err("请先绑定我的直播间".to_owned());
+        }
+        if tab_id <= 0 {
+            return Err("直播间页面未连接，无法发送".to_owned());
+        }
+        let text = text.trim().to_owned();
+        if text.is_empty() || text.chars().count() > 100 {
+            return Err("公屏回复不能为空，且不能超过 100 个字符".to_owned());
+        }
+        let mut commands = self.commands.lock().map_err(|error| error.to_string())?;
+        if commands.len() >= MAX_QUEUE {
+            return Err("待发送队列已满，本次回复已丢弃".to_owned());
+        }
+        let command = OutgoingCommand {
+            id: uuid::Uuid::new_v4().to_string(),
+            tab_id,
+            text,
+        };
+        commands.push_back(command.clone());
+        drop(commands);
+        self.notify.notify_one();
+        Ok(command)
+    }
+
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("x-live-agent-token")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| token == self.info.token)
+    }
+
+    fn take(&self) -> Option<OutgoingCommand> {
+        self.commands.lock().ok()?.pop_front()
+    }
+}
+
+fn normalize_room_id(input: &str) -> Result<String, String> {
+    let text = input.trim();
+    if text.chars().all(|character| character.is_ascii_digit()) && text.len() >= 5 {
+        return Ok(text.to_owned());
+    }
+    let remainder = text
+        .strip_prefix("https://live.douyin.com/")
+        .ok_or_else(|| "请输入有效的抖音直播间地址".to_owned())?;
+    let room_id: String = remainder.chars().take_while(char::is_ascii_digit).collect();
+    if room_id.len() < 5 {
+        return Err("直播间地址必须包含有效的数字房间号".to_owned());
+    }
+    Ok(room_id)
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "name": "LiveAgentLink", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+fn authorize(service: &BridgeService, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if service.authorized(headers) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn receive_frame(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+    Json(frame): Json<FrameEnvelope>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&service, &headers)?;
+    let bytes = STANDARD
+        .decode(frame.b64.as_bytes())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut decoded =
+        protocol::decode_frame(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    decoded
+        .events
+        .retain(|event| service.accepts(event, &frame));
+    service
+        .app
+        .emit("assistant-events", DecodedFrame::new(frame, decoded))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn receive_page(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+    Json(page): Json<PageEnvelope>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&service, &headers)?;
+    service
+        .app
+        .emit("assistant-page", page)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn take_command(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+) -> Result<Json<Option<OutgoingCommand>>, StatusCode> {
+    authorize(&service, &headers)?;
+    if let Some(command) = service.take() {
+        return Ok(Json(Some(command)));
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(15), service.notify.notified()).await;
+    Ok(Json(service.take()))
+}
+
+async fn receive_result(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+    Json(result): Json<CommandResult>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&service, &headers)?;
+    service
+        .app
+        .emit("assistant-reply-result", result)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::ACCEPTED)
+}

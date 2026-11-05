@@ -99,6 +99,49 @@ impl Repository {
         Ok(())
     }
 
+    pub fn load_json_setting(
+        &self,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+        let connection = self.lock()?;
+        let payload = connection.query_row(
+            "SELECT payload FROM settings WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        );
+        match payload {
+            Ok(payload) => Ok(Some(serde_json::from_str(&payload)?)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save_json_setting(
+        &self,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let payload = serde_json::to_string(value)?;
+        self.lock()?.execute(
+            "INSERT OR REPLACE INTO settings (key, payload) VALUES (?1, ?2)",
+            params![key, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn bridge_token(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
+        if let Some(value) = self.load_json_setting("bridge_token")? {
+            if let Some(token) = value.as_str() {
+                if token.len() >= 32 {
+                    return Ok(token.to_owned());
+                }
+            }
+        }
+        let token = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()).replace('-', "");
+        self.save_json_setting("bridge_token", &serde_json::Value::String(token.clone()))?;
+        Ok(token)
+    }
+
     fn seed_rules(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let defaults = [
             TriggerRule {

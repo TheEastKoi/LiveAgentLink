@@ -1,21 +1,62 @@
+mod assistant;
+mod bridge;
 mod domain;
+mod engagement;
 mod engine;
+mod games;
+mod protocol;
+mod songs;
 mod storage;
 mod tts;
 
 use std::sync::RwLock;
 
+use assistant::{AssistantConfig, AssistantEngine, ReplyPlan};
+use bridge::{BridgeInfo, BridgeService};
 use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
+use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
+use games::{GameEngine, GameSnapshot};
+use protocol::AssistantEvent;
+use serde::Serialize;
+use songs::{SongManager, SongSnapshot};
 use storage::Repository;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tts::{SpeechAudio, TtsService};
 
 struct AppState {
     repository: Repository,
     engine: RuleEngine,
     settings: RwLock<AppSettings>,
+    assistant: AssistantEngine,
+    warmup: WarmupEngine,
+    audience: AudienceEngine,
+    songs: SongManager,
+    games: GameEngine,
     tts: TtsService,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendTicket {
+    id: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantDispatch {
+    rule_name: String,
+    text: String,
+    status: String,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantProcessResult {
+    records: Vec<AssistantDispatch>,
+    token_used: u64,
 }
 
 #[tauri::command]
@@ -77,18 +118,21 @@ fn simulate_event(
         event.event_id = uuid::Uuid::new_v4().to_string();
     }
     if event.ts == 0 {
-        event.ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis() as i64;
+        event.ts = now_ms();
     }
-    let voice = state
+    let settings = state
         .settings
         .read()
         .expect("settings lock poisoned")
-        .voice
         .clone();
-    Ok(state.engine.process(&event, &voice))
+    if !settings.enabled {
+        return Ok(ProcessResult {
+            event_id: event.event_id,
+            matched_rules: Vec::new(),
+            actions: Vec::new(),
+        });
+    }
+    Ok(state.engine.process(&event, &settings.voice))
 }
 
 #[tauri::command]
@@ -102,6 +146,510 @@ async fn speak_text(text: String, state: State<'_, AppState>) -> Result<SpeechAu
     tts.synthesize(text, settings).await
 }
 
+#[tauri::command]
+fn get_assistant_config(state: State<'_, AppState>) -> AssistantConfig {
+    state.assistant.config()
+}
+
+#[tauri::command]
+fn save_assistant_config(
+    config: AssistantConfig,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<(), String> {
+    bridge.set_room_url(&config.room_url)?;
+    state
+        .repository
+        .save_json_setting(
+            "assistant_config",
+            &serde_json::to_value(&config).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    state.assistant.update_config(config);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_assistant_api_key(key: String, state: State<'_, AppState>) {
+    state.assistant.set_api_key(key);
+}
+
+#[tauri::command]
+fn get_bridge_info(bridge: State<'_, BridgeService>) -> BridgeInfo {
+    bridge.info()
+}
+
+#[tauri::command]
+fn queue_assistant_reply(
+    text: String,
+    tab_id: i32,
+    app: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<SendTicket, String> {
+    let settings = app.settings.read().expect("settings lock poisoned").clone();
+    if !settings.enabled {
+        return Err("全局总开关已关闭，回复未进入队列".to_owned());
+    }
+    if settings.rehearsal {
+        return Ok(SendTicket {
+            id: uuid::Uuid::new_v4().to_string(),
+            status: "rehearsal".to_owned(),
+        });
+    }
+    let command = bridge.enqueue(tab_id, text)?;
+    Ok(SendTicket {
+        id: command.id,
+        status: "queued".to_owned(),
+    })
+}
+
+async fn generate_story_node(
+    state: &AppState,
+    app: &AppHandle,
+    choice: &str,
+) -> Result<GameSnapshot, String> {
+    let current = state.games.snapshot();
+    let topic = current.story.topic.clone();
+    let prompt = format!(
+        "主题：{topic}。当前第 {}/{} 幕。观众选择：{}。请继续一个适合直播间的安全、简短剧情。只输出：旁白|A选项|B选项|C选项|D选项",
+        current.story.step,
+        current.story.max_steps,
+        if choice.is_empty() { "开场" } else { choice }
+    );
+    let text = state
+        .assistant
+        .generate_content(
+            "你是直播互动剧场编剧。内容必须健康、安全、无政治宗教色情暴力，不剧透其他作品。每项简短，不要解释。".to_owned(),
+            prompt,
+            500,
+        )
+        .await?;
+    let story = state.games.apply_story_text(&text, now_ms())?;
+    let _ = app.emit("assistant-tts", story.narration.clone());
+    Ok(state.games.snapshot())
+}
+
+#[tauri::command]
+async fn start_story(
+    topic: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<GameSnapshot, String> {
+    state.games.start_story(&topic, now_ms());
+    generate_story_node(&state, &app, "").await
+}
+
+#[tauri::command]
+async fn tick_games(state: State<'_, AppState>, app: AppHandle) -> Result<GameSnapshot, String> {
+    state.games.draw_tick(now_ms());
+    if let Some(advance) = state.games.story_tick(now_ms()) {
+        return generate_story_node(&state, &app, &advance.choice).await;
+    }
+    Ok(state.games.snapshot())
+}
+
+#[tauri::command]
+fn start_draw(state: State<'_, AppState>) -> GameSnapshot {
+    state.games.start_draw(now_ms(), 5);
+    state.games.snapshot()
+}
+
+#[tauri::command]
+fn stop_games(state: State<'_, AppState>) -> GameSnapshot {
+    state.games.stop();
+    state.games.snapshot()
+}
+
+#[tauri::command]
+fn game_snapshot(state: State<'_, AppState>) -> GameSnapshot {
+    state.games.snapshot()
+}
+
+#[tauri::command]
+async fn request_song(
+    query: String,
+    user_id: String,
+    nickname: String,
+    state: State<'_, AppState>,
+) -> Result<SongSnapshot, String> {
+    let mut song = state.songs.search_qq(&query).await?;
+    song.requester_id = user_id;
+    song.requested_by = nickname;
+    let snapshot = state.songs.add_song(song, now_ms())?;
+    if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
+        state.songs.play_current()?;
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn skip_song(state: State<'_, AppState>) -> Result<SongSnapshot, String> {
+    let config = state.assistant.config();
+    let snapshot = state.songs.skip(now_ms(), true, config.song_min_play_sec)?;
+    if snapshot.current.is_some() {
+        state.songs.play_current()?;
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn song_snapshot(state: State<'_, AppState>) -> SongSnapshot {
+    state.songs.snapshot(now_ms())
+}
+
+#[tauri::command]
+fn list_audience(state: State<'_, AppState>) -> Vec<AudienceRecord> {
+    state.audience.list()
+}
+
+#[tauri::command]
+fn tick_assistant(
+    online: u64,
+    tab_id: i32,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+    app: AppHandle,
+) -> Result<AssistantProcessResult, String> {
+    if state.songs.tick(now_ms()) {
+        state.songs.play_current()?;
+    }
+    let config = state.assistant.config();
+    let settings = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .clone();
+    if !settings.enabled || !config.auto_reply || !config.warmup_enabled {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    }
+    let Some(trigger) = state.warmup.tick(&config, online, now_ms()) else {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    };
+    if let Err(reason) = state.assistant.reserve_external("warmup") {
+        return Ok(AssistantProcessResult {
+            records: vec![AssistantDispatch {
+                rule_name: "自动暖场".to_owned(),
+                text: String::new(),
+                status: "skipped".to_owned(),
+                detail: reason,
+            }],
+            token_used: state.assistant.tokens(),
+        });
+    }
+    let plan = ReplyPlan {
+        rule_id: "warmup".to_owned(),
+        rule_name: format!("自动暖场 · {}", trigger.reason),
+        text: trigger.text,
+        user_id: "warmup".to_owned(),
+        event_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let record = dispatch_assistant_reply(
+        plan,
+        DispatchContext {
+            tab_id,
+            simulated: false,
+            config: &config,
+            settings: &settings,
+            state: &state,
+            bridge: &bridge,
+            app: &app,
+        },
+    );
+    Ok(AssistantProcessResult {
+        records: vec![record],
+        token_used: state.assistant.tokens(),
+    })
+}
+
+#[tauri::command]
+async fn test_assistant_ai(state: State<'_, AppState>) -> Result<AssistantProcessResult, String> {
+    let event = AssistantEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        event_type: protocol::AssistantEventType::Chat,
+        method: "LocalTest".to_owned(),
+        ts: now_ms(),
+        room_id: "local".to_owned(),
+        user: Some(protocol::AssistantUser {
+            id: "local-user".to_owned(),
+            nickname: "测试观众".to_owned(),
+            avatar: String::new(),
+            level: 0,
+            follow_status: 0,
+            fans_club: None,
+        }),
+        content: Some("你好，请用一句话介绍你自己。".to_owned()),
+        can_reply: true,
+        gift: None,
+        member: None,
+        like: None,
+        stats: None,
+        control_status: None,
+    };
+    let (plan, _) = state.assistant.reply_with_ai(&event).await?;
+    Ok(AssistantProcessResult {
+        records: vec![AssistantDispatch {
+            rule_name: "AI 测试".to_owned(),
+            text: plan.text,
+            status: "test".to_owned(),
+            detail: "真实接口调用成功，未发送公屏".to_owned(),
+        }],
+        token_used: state.assistant.tokens(),
+    })
+}
+
+#[tauri::command]
+async fn process_assistant_event(
+    event: AssistantEvent,
+    tab_id: i32,
+    simulated: bool,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+    app: AppHandle,
+) -> Result<AssistantProcessResult, String> {
+    if !state.assistant.accept_event(&event) || (!simulated && now_ms() - event.ts > 20_000) {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    }
+    state.warmup.on_event(&event, now_ms());
+    if let Some(update) = state.audience.record_event(&event, now_ms()) {
+        let audience: std::collections::HashMap<_, _> = state
+            .audience
+            .list()
+            .into_iter()
+            .map(|record| (record.user_id.clone(), record))
+            .collect();
+        state
+            .repository
+            .save_json_setting(
+                "assistant_audience",
+                &serde_json::to_value(audience).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        if update.level_up && state.assistant.config().tts_enabled {
+            let _ = app.emit(
+                "assistant-tts",
+                format!(
+                    "{} 亲密度升到 {} 级 {} 啦",
+                    update.record.nickname, update.record.level, update.record.title
+                ),
+            );
+        }
+    }
+    let config = state.assistant.config();
+    if event.event_type == protocol::AssistantEventType::Gift {
+        if let (Some(gift), Some(user)) = (&event.gift, &event.user) {
+            if config
+                .song_priority_gifts
+                .split(',')
+                .any(|name| name.trim() == gift.name)
+                && state.songs.prioritize_user(&user.id, now_ms())
+            {
+                let _ = app.emit(
+                    "assistant-tts",
+                    format!("{} 的点歌已加入优先队列", user.nickname),
+                );
+            }
+        }
+    }
+    let settings = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .clone();
+    if !settings.enabled {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    }
+    if let Some(outcome) = state.games.handle_chat(&event, now_ms()) {
+        if !outcome.text.is_empty() {
+            let _ = app.emit("assistant-tts", outcome.text.clone());
+        }
+        if outcome.kind == "story-start" {
+            if let Err(error) = generate_story_node(&state, &app, "").await {
+                return Ok(AssistantProcessResult {
+                    records: vec![AssistantDispatch {
+                        rule_name: "互动剧场".to_owned(),
+                        text: String::new(),
+                        status: "error".to_owned(),
+                        detail: error,
+                    }],
+                    token_used: state.assistant.tokens(),
+                });
+            }
+        }
+        return Ok(AssistantProcessResult {
+            records: vec![AssistantDispatch {
+                rule_name: "互动玩法".to_owned(),
+                text: outcome.text,
+                status: outcome.kind,
+                detail: "游戏状态已由 Rust 更新".to_owned(),
+            }],
+            token_used: state.assistant.tokens(),
+        });
+    }
+    if !config.auto_reply && !simulated {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    }
+
+    let mut plans = Vec::new();
+    let mut records = Vec::new();
+    if let Some(memory) = state.audience.memory_reply(&event) {
+        state
+            .assistant
+            .reserve_external(&event_user_id_for_memory(&event))?;
+        plans.push(ReplyPlan {
+            rule_id: "viewer-memory".to_owned(),
+            rule_name: "观众记忆".to_owned(),
+            text: memory,
+            user_id: event_user_id_for_memory(&event),
+            event_id: event.id.clone(),
+        });
+    }
+    if plans.is_empty() {
+        match song_plan_from_event(&event, &config, &state).await {
+            Ok(Some(plan)) => plans.push(plan),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(AssistantProcessResult {
+                    records: vec![AssistantDispatch {
+                        rule_name: "弹幕点歌".to_owned(),
+                        text: String::new(),
+                        status: "error".to_owned(),
+                        detail: error,
+                    }],
+                    token_used: state.assistant.tokens(),
+                });
+            }
+        }
+    }
+    let ai_first = config.ai_enabled
+        && config.ai_mode == "always"
+        && event.event_type == protocol::AssistantEventType::Chat;
+    if !ai_first && plans.is_empty() {
+        let planned = state.assistant.plan_event(&event, now_ms());
+        records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
+            rule_name: "规则限流".to_owned(),
+            text: String::new(),
+            status: "skipped".to_owned(),
+            detail: reason,
+        }));
+        plans = planned.plans;
+        if config.ai_enabled
+            && config.ai_mode == "fallback"
+            && plans.is_empty()
+            && event.event_type == protocol::AssistantEventType::Chat
+        {
+            match state.assistant.reply_with_ai(&event).await {
+                Ok((plan, _)) => plans.push(plan),
+                Err(error) => records.push(AssistantDispatch {
+                    rule_name: "AI 回复".to_owned(),
+                    text: String::new(),
+                    status: "error".to_owned(),
+                    detail: error,
+                }),
+            }
+        }
+    } else if plans.is_empty() {
+        match state.assistant.reply_with_ai(&event).await {
+            Ok((plan, _)) => plans.push(plan),
+            Err(error) => records.push(AssistantDispatch {
+                rule_name: "AI 回复".to_owned(),
+                text: String::new(),
+                status: "error".to_owned(),
+                detail: error,
+            }),
+        }
+    }
+
+    for plan in plans {
+        records.push(dispatch_assistant_reply(
+            plan,
+            DispatchContext {
+                tab_id,
+                simulated,
+                config: &config,
+                settings: &settings,
+                state: &state,
+                bridge: &bridge,
+                app: &app,
+            },
+        ));
+    }
+    Ok(AssistantProcessResult {
+        records,
+        token_used: state.assistant.tokens(),
+    })
+}
+
+struct DispatchContext<'a> {
+    tab_id: i32,
+    simulated: bool,
+    config: &'a AssistantConfig,
+    settings: &'a AppSettings,
+    state: &'a AppState,
+    bridge: &'a BridgeService,
+    app: &'a AppHandle,
+}
+
+fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> AssistantDispatch {
+    let DispatchContext {
+        tab_id,
+        simulated,
+        config,
+        settings,
+        state,
+        bridge,
+        app,
+    } = context;
+    state.assistant.note_sent(&plan.text, now_ms());
+    if config.tts_enabled {
+        let _ = app.emit("assistant-tts", plan.text.clone());
+    }
+    if simulated && !settings.rehearsal {
+        return AssistantDispatch {
+            rule_name: plan.rule_name,
+            text: plan.text,
+            status: "skipped".to_owned(),
+            detail: "模拟事件禁止真实公屏发送".to_owned(),
+        };
+    }
+    if settings.rehearsal {
+        return AssistantDispatch {
+            rule_name: plan.rule_name,
+            text: plan.text,
+            status: "rehearsal".to_owned(),
+            detail: "演练完成，未发送公屏".to_owned(),
+        };
+    }
+    match bridge.enqueue(tab_id, plan.text.clone()) {
+        Ok(command) => AssistantDispatch {
+            rule_name: plan.rule_name,
+            text: plan.text,
+            status: "queued".to_owned(),
+            detail: format!("已进入发送队列：{}", command.id),
+        },
+        Err(error) => AssistantDispatch {
+            rule_name: plan.rule_name,
+            text: plan.text,
+            status: "error".to_owned(),
+            detail: error,
+        },
+    }
+}
+
 fn validate_event(event: &LiveEvent) -> Result<(), String> {
     if event.nick.trim().is_empty() || event.nick.chars().count() > 100 {
         return Err("用户昵称不能为空，且不能超过 100 个字符".to_owned());
@@ -112,6 +660,83 @@ fn validate_event(event: &LiveEvent) -> Result<(), String> {
     Ok(())
 }
 
+async fn song_plan_from_event(
+    event: &AssistantEvent,
+    config: &AssistantConfig,
+    state: &AppState,
+) -> Result<Option<ReplyPlan>, String> {
+    if !config.song_enabled || event.event_type != protocol::AssistantEventType::Chat {
+        return Ok(None);
+    }
+    let content = event.content.as_deref().unwrap_or_default().trim();
+    let Some(rest) = content.strip_prefix(&config.song_prefix) else {
+        return Ok(None);
+    };
+    let query = rest.trim_start_matches([' ', ':', '：', '，', ',']).trim();
+    if query.is_empty() || query.chars().count() > 100 {
+        return Err("点歌格式：点歌 歌名（不超过 100 字）".to_owned());
+    }
+    let user = event
+        .user
+        .as_ref()
+        .ok_or_else(|| "无法识别点歌用户".to_owned())?;
+    let mut song = state.songs.search_qq(query).await?;
+    song.requester_id = user.id.clone();
+    song.requested_by = user.nickname.clone();
+    let snapshot = state.songs.add_song(song.clone(), now_ms())?;
+    if snapshot.elapsed_ms == 0 {
+        state.songs.play_current()?;
+    }
+    state.assistant.reserve_external(&user.id)?;
+    let position = if snapshot
+        .current
+        .as_ref()
+        .is_some_and(|current| current.id == song.id)
+    {
+        0
+    } else {
+        snapshot.queue.len()
+    };
+    Ok(Some(ReplyPlan {
+        rule_id: "song-request".to_owned(),
+        rule_name: "弹幕点歌".to_owned(),
+        text: if position == 0 {
+            format!(
+                "已为 {} 点歌：{} - {}，正在播放",
+                user.nickname, song.title, song.artist
+            )
+        } else {
+            format!(
+                "已为 {} 点歌：{} - {}，队列第 {} 位",
+                user.nickname, song.title, song.artist, position
+            )
+        },
+        user_id: user.id.clone(),
+        event_id: event.id.clone(),
+    }))
+}
+
+fn event_user_id_for_memory(event: &AssistantEvent) -> String {
+    event
+        .user
+        .as_ref()
+        .map(|user| {
+            if user.id.is_empty() || user.id == "0" {
+                user.nickname.clone()
+            } else {
+                user.id.clone()
+            }
+        })
+        .unwrap_or_else(|| "anonymous".to_owned())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -120,13 +745,49 @@ pub fn run() {
             let repository = Repository::open(&database_path).map_err(std::io::Error::other)?;
             let rules = repository.load_rules().map_err(std::io::Error::other)?;
             let settings = repository.load_settings().map_err(std::io::Error::other)?;
+            let bridge_token = repository.bridge_token().map_err(std::io::Error::other)?;
+            let assistant_config = repository
+                .load_json_setting("assistant_config")
+                .map_err(std::io::Error::other)?
+                .and_then(|value| serde_json::from_value::<AssistantConfig>(value).ok())
+                .unwrap_or_default();
+            let assistant_config = AssistantConfig {
+                rules: if assistant_config.rules.is_empty() {
+                    assistant::default_rules()
+                } else {
+                    assistant_config.rules
+                },
+                ..assistant_config
+            };
+            let bridge = BridgeService::new(app.handle().clone(), bridge_token)
+                .start()
+                .map_err(std::io::Error::other)?;
+            bridge
+                .set_room_url(&assistant_config.room_url)
+                .map_err(std::io::Error::other)?;
+            let audience = repository
+                .load_json_setting("assistant_audience")
+                .map_err(std::io::Error::other)?
+                .and_then(|value| {
+                    serde_json::from_value::<std::collections::HashMap<String, AudienceRecord>>(
+                        value,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
             let tts = TtsService::new().map_err(std::io::Error::other)?;
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
                 settings: RwLock::new(settings),
+                assistant: AssistantEngine::new(assistant_config),
+                warmup: WarmupEngine::default(),
+                audience: AudienceEngine::new(audience),
+                songs: SongManager::new().map_err(std::io::Error::other)?,
+                games: GameEngine::default(),
                 tts,
             });
+            app.manage(bridge);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -136,7 +797,24 @@ pub fn run() {
             get_settings,
             update_settings,
             simulate_event,
-            speak_text
+            speak_text,
+            get_assistant_config,
+            save_assistant_config,
+            set_assistant_api_key,
+            get_bridge_info,
+            queue_assistant_reply,
+            process_assistant_event,
+            test_assistant_ai,
+            tick_assistant,
+            list_audience,
+            request_song,
+            skip_song,
+            song_snapshot,
+            start_story,
+            tick_games,
+            start_draw,
+            stop_games,
+            game_snapshot
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiveAgentLink");

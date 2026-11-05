@@ -37,6 +37,7 @@ export interface ProcessResult {
 }
 
 export interface AppSettings {
+  enabled: boolean;
   rehearsal: boolean;
   voice: string;
   rate: number;

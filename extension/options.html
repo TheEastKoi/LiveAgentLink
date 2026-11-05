@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LiveAgentLink 桥接设置</title>
+    <style>
+      body { width: 320px; margin: 0; padding: 18px; color: #27334d; background: #f8faff; font: 13px "Microsoft YaHei", sans-serif; }
+      h1 { margin: 0 0 6px; font-size: 16px; }
+      p { margin: 0 0 16px; color: #8993a8; font-size: 11px; line-height: 1.6; }
+      label { display: block; margin: 12px 0 6px; color: #68758e; font-size: 11px; }
+      input { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #dce2ef; border-radius: 7px; background: white; }
+      button { width: 100%; margin-top: 8px; padding: 9px; border: 0; border-radius: 7px; background: #5b6ee8; color: white; cursor: pointer; }
+      button.secondary { background: #e9eefb; color: #5c6d9e; }
+      #status { min-height: 18px; margin-top: 10px; color: #73809a; font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <h1>LiveAgentLink 桥接</h1>
+    <p>在应用“直播弹幕助手 → 连接”中复制地址和令牌。只连接本机服务，不读取浏览器 Cookie。</p>
+    <label for="address">本机地址</label>
+    <input id="address" type="text" value="http://127.0.0.1:8765" />
+    <label for="token">访问令牌</label>
+    <input id="token" type="password" placeholder="粘贴应用生成的令牌" />
+    <button id="save">保存设置</button>
+    <button id="test" class="secondary" type="button">测试连接</button>
+    <div id="status"></div>
+    <script src="options.js"></script>
+  </body>
+</html>

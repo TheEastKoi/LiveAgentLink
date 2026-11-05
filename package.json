@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test": "tsx --test \"tests/*.test.mjs\"",
+    "check:extension": "node --check extension/background.js && node --check extension/options.js && node --check extension/content/bridge.js && node --check extension/content/inject.js",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -17,6 +19,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",
     "@vitejs/plugin-vue": "^6.0.10",
+    "tsx": "^4.23.15",
     "typescript": "~5.9.3",
     "vite": "^8.3.6",
     "vue-tsc": "^3.3.14"
