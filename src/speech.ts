@@ -1,0 +1,104 @@
+import { api } from "./api";
+
+interface SpeechCallbacks {
+  onStart: (text: string) => void;
+  onIdle: () => void;
+  onError: (message: string) => void;
+}
+
+export class SpeechQueue {
+  private queue: string[] = [];
+  private audio: HTMLAudioElement | null = null;
+  private objectUrl: string | null = null;
+  private cancelPlayback: (() => void) | null = null;
+  private draining = false;
+  private stopped = false;
+  private generation = 0;
+
+  constructor(private callbacks: SpeechCallbacks) {}
+
+  get pendingCount(): number {
+    return this.queue.length + (this.draining ? 1 : 0);
+  }
+
+  enqueue(text: string): void {
+    this.stopped = false;
+    this.queue.push(text);
+    if (!this.draining) {
+      const generation = ++this.generation;
+      void this.drain(generation);
+    }
+  }
+
+  stop(): void {
+    this.generation += 1;
+    this.stopped = true;
+    this.queue = [];
+    this.cancelPlayback?.();
+    this.cancelPlayback = null;
+    this.audio?.pause();
+    this.audio = null;
+    this.revokeObjectUrl();
+    this.draining = false;
+    this.callbacks.onIdle();
+  }
+
+  private async drain(generation: number): Promise<void> {
+    this.draining = true;
+
+    while (
+      this.queue.length > 0 &&
+      !this.stopped &&
+      generation === this.generation
+    ) {
+      const text = this.queue.shift();
+      if (!text) continue;
+      this.callbacks.onStart(text);
+      try {
+        const result = await api.speakText(text);
+        if (this.stopped || generation !== this.generation) break;
+        await this.play(result.audioBase64, result.mimeType);
+      } catch (error) {
+        if (!this.stopped && generation === this.generation) {
+          this.callbacks.onError(error instanceof Error ? error.message : String(error));
+        }
+      }
+    }
+
+    if (generation === this.generation) {
+      this.draining = false;
+      this.callbacks.onIdle();
+    }
+  }
+
+  private async play(audioBase64: string, mimeType: string): Promise<void> {
+    const binary = atob(audioBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    this.objectUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+    const audio = new Audio(this.objectUrl);
+    this.audio = audio;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.cancelPlayback = resolve;
+        audio.onended = () => resolve();
+        audio.onerror = () => reject(new Error("浏览器无法播放合成音频"));
+        void audio.play().catch(reject);
+      });
+    } finally {
+      this.cancelPlayback = null;
+      this.audio = null;
+      this.revokeObjectUrl();
+    }
+  }
+
+  private revokeObjectUrl(): void {
+    if (this.objectUrl) {
+      URL.revokeObjectURL(this.objectUrl);
+      this.objectUrl = null;
+    }
+  }
+}
