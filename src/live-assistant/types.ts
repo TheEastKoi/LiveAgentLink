@@ -83,6 +83,10 @@ export interface AssistantConfig {
   aiModel: string;
   aiSystemPrompt: string;
   ttsEnabled: boolean;
+  mechanicalEnabled: boolean;
+  aiTtsEnabled: boolean;
+  mechanicalTtsEnabled: boolean;
+  readAllChat: boolean;
   warmupEnabled: boolean;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
@@ -94,6 +98,15 @@ export interface AssistantConfig {
   songPrefix: string;
   songMinPlaySec: number;
   songPriorityGifts: string;
+  boardEnabled: boolean;
+  petEnabled: boolean;
+  petBaseUrl: string;
+  petId: string;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  obsEnabled: boolean;
+  obsPort: number;
+  obsPassword: string;
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -117,6 +130,10 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     aiModel: "deepseek-chat",
     aiSystemPrompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。",
     ttsEnabled: true,
+    mechanicalEnabled: true,
+    aiTtsEnabled: true,
+    mechanicalTtsEnabled: true,
+    readAllChat: false,
     warmupEnabled: false,
     warmupIdleSec: 90,
     warmupLowViewerThreshold: 10,
@@ -128,6 +145,15 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songPrefix: "点歌",
     songMinPlaySec: 60,
     songPriorityGifts: "小心心",
+    boardEnabled: false,
+    petEnabled: false,
+    petBaseUrl: "http://127.0.0.1:64864",
+    petId: "main",
+    webhookEnabled: false,
+    webhookUrl: "",
+    obsEnabled: false,
+    obsPort: 4455,
+    obsPassword: "",
   };
 }
 

@@ -4,6 +4,7 @@ mod domain;
 mod engagement;
 mod engine;
 mod games;
+mod integrations;
 mod protocol;
 mod songs;
 mod storage;
@@ -17,6 +18,7 @@ use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
 use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
 use games::{GameEngine, GameSnapshot};
+use integrations::IntegrationEngine;
 use protocol::AssistantEvent;
 use serde::Serialize;
 use songs::{SongManager, SongSnapshot};
@@ -33,6 +35,7 @@ struct AppState {
     audience: AudienceEngine,
     songs: SongManager,
     games: GameEngine,
+    integrations: IntegrationEngine,
     tts: TtsService,
 }
 
@@ -203,6 +206,32 @@ fn queue_assistant_reply(
     })
 }
 
+#[tauri::command]
+async fn test_pet(state: State<'_, AppState>) -> Result<String, String> {
+    state.integrations.test_pet(&state.assistant.config()).await
+}
+
+#[tauri::command]
+async fn list_pets(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .integrations
+        .list_pets(&state.assistant.config())
+        .await
+}
+
+#[tauri::command]
+async fn pet_action(name: String, state: State<'_, AppState>) -> Result<String, String> {
+    state
+        .integrations
+        .pet_action(&state.assistant.config(), &name)
+        .await
+}
+
+#[tauri::command]
+async fn ensure_obs_virtual_camera(state: State<'_, AppState>) -> Result<String, String> {
+    integrations::ensure_obs_virtual_camera(&state.assistant.config()).await
+}
+
 async fn generate_story_node(
     state: &AppState,
     app: &AppHandle,
@@ -319,7 +348,7 @@ fn tick_assistant(
         .read()
         .expect("settings lock poisoned")
         .clone();
-    if !settings.enabled || !config.auto_reply || !config.warmup_enabled {
+    if !settings.enabled || !config.mechanical_enabled || !config.warmup_enabled {
         return Ok(AssistantProcessResult {
             records: Vec::new(),
             token_used: state.assistant.tokens(),
@@ -418,6 +447,9 @@ async fn process_assistant_event(
             token_used: state.assistant.tokens(),
         });
     }
+    state
+        .integrations
+        .record_event(&event, &state.assistant.config());
     state.warmup.on_event(&event, now_ms());
     if let Some(update) = state.audience.record_event(&event, now_ms()) {
         let audience: std::collections::HashMap<_, _> = state
@@ -470,6 +502,34 @@ async fn process_assistant_event(
             token_used: state.assistant.tokens(),
         });
     }
+    if state.assistant.should_read_chat(&event, now_ms()) {
+        if let Some(content) = &event.content {
+            let _ = app.emit("assistant-tts", content.clone());
+        }
+    }
+    if config.pet_enabled && event.event_type == protocol::AssistantEventType::Chat {
+        if let Some(content) = &event.content {
+            if let Some(name) = content.trim().strip_prefix("动作") {
+                let name = name.trim();
+                if !name.is_empty() {
+                    let result = state.integrations.pet_action(&config, name).await;
+                    return Ok(AssistantProcessResult {
+                        records: vec![AssistantDispatch {
+                            rule_name: "桌宠动作".to_owned(),
+                            text: name.to_owned(),
+                            status: if result.is_ok() {
+                                "pet-action".to_owned()
+                            } else {
+                                "error".to_owned()
+                            },
+                            detail: result.unwrap_or_else(|error| error),
+                        }],
+                        token_used: state.assistant.tokens(),
+                    });
+                }
+            }
+        }
+    }
     if let Some(outcome) = state.games.handle_chat(&event, now_ms()) {
         if !outcome.text.is_empty() {
             let _ = app.emit("assistant-tts", outcome.text.clone());
@@ -497,7 +557,7 @@ async fn process_assistant_event(
             token_used: state.assistant.tokens(),
         });
     }
-    if !config.auto_reply && !simulated {
+    if !config.ai_enabled && !config.mechanical_enabled && !simulated {
         return Ok(AssistantProcessResult {
             records: Vec::new(),
             token_used: state.assistant.tokens(),
@@ -506,19 +566,21 @@ async fn process_assistant_event(
 
     let mut plans = Vec::new();
     let mut records = Vec::new();
-    if let Some(memory) = state.audience.memory_reply(&event) {
-        state
-            .assistant
-            .reserve_external(&event_user_id_for_memory(&event))?;
-        plans.push(ReplyPlan {
-            rule_id: "viewer-memory".to_owned(),
-            rule_name: "观众记忆".to_owned(),
-            text: memory,
-            user_id: event_user_id_for_memory(&event),
-            event_id: event.id.clone(),
-        });
+    if config.mechanical_enabled {
+        if let Some(memory) = state.audience.memory_reply(&event) {
+            state
+                .assistant
+                .reserve_external(&event_user_id_for_memory(&event))?;
+            plans.push(ReplyPlan {
+                rule_id: "viewer-memory".to_owned(),
+                rule_name: "观众记忆".to_owned(),
+                text: memory,
+                user_id: event_user_id_for_memory(&event),
+                event_id: event.id.clone(),
+            });
+        }
     }
-    if plans.is_empty() {
+    if config.mechanical_enabled && plans.is_empty() {
         match song_plan_from_event(&event, &config, &state).await {
             Ok(Some(plan)) => plans.push(plan),
             Ok(None) => {}
@@ -535,10 +597,7 @@ async fn process_assistant_event(
             }
         }
     }
-    let ai_first = config.ai_enabled
-        && config.ai_mode == "always"
-        && event.event_type == protocol::AssistantEventType::Chat;
-    if !ai_first && plans.is_empty() {
+    if config.mechanical_enabled && plans.is_empty() {
         let planned = state.assistant.plan_event(&event, now_ms());
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
             rule_name: "规则限流".to_owned(),
@@ -548,7 +607,6 @@ async fn process_assistant_event(
         }));
         plans = planned.plans;
         if config.ai_enabled
-            && config.ai_mode == "fallback"
             && plans.is_empty()
             && event.event_type == protocol::AssistantEventType::Chat
         {
@@ -561,16 +619,6 @@ async fn process_assistant_event(
                     detail: error,
                 }),
             }
-        }
-    } else if plans.is_empty() {
-        match state.assistant.reply_with_ai(&event).await {
-            Ok((plan, _)) => plans.push(plan),
-            Err(error) => records.push(AssistantDispatch {
-                rule_name: "AI 回复".to_owned(),
-                text: String::new(),
-                status: "error".to_owned(),
-                detail: error,
-            }),
         }
     }
 
@@ -615,7 +663,13 @@ fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> As
         app,
     } = context;
     state.assistant.note_sent(&plan.text, now_ms());
-    if config.tts_enabled {
+    state.integrations.record_reply(&plan.text, config);
+    let voice_enabled = if plan.rule_id == "ai" {
+        config.ai_tts_enabled
+    } else {
+        config.mechanical_tts_enabled
+    };
+    if config.tts_enabled && voice_enabled {
         let _ = app.emit("assistant-tts", plan.text.clone());
     }
     if simulated && !settings.rehearsal {
@@ -785,6 +839,7 @@ pub fn run() {
                 audience: AudienceEngine::new(audience),
                 songs: SongManager::new().map_err(std::io::Error::other)?,
                 games: GameEngine::default(),
+                integrations: IntegrationEngine::new().map_err(std::io::Error::other)?,
                 tts,
             });
             app.manage(bridge);
@@ -814,7 +869,11 @@ pub fn run() {
             tick_games,
             start_draw,
             stop_games,
-            game_snapshot
+            game_snapshot,
+            test_pet,
+            list_pets,
+            pet_action,
+            ensure_obs_virtual_camera
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiveAgentLink");

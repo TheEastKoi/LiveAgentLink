@@ -375,9 +375,7 @@ fn event_user(event: &AssistantEvent) -> String {
 }
 
 fn parse_vote(content: &str) -> Option<String> {
-    let text = content
-        .trim()
-        .replace([' ', '选', '项', '目'], "");
+    let text = content.trim().replace([' ', '选', '项', '目'], "");
     match text.to_uppercase().as_str() {
         "A" | "1" | "A选项" => Some("A".to_owned()),
         "B" | "2" | "B选项" => Some("B".to_owned()),
@@ -488,7 +486,8 @@ mod tests {
             .apply_story_text("鲸鱼找到地图|前进|返回|观察|求助", 0)
             .unwrap();
         assert!(engine.story_tick(29_000).is_none());
-        assert_eq!(engine.story_tick(30_000).unwrap().step, 2);
+        assert!(engine.story_tick(30_000).is_some());
+        assert_eq!(engine.snapshot().story.step, 2);
     }
 
     #[test]

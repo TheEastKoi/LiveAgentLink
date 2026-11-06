@@ -1,18 +1,24 @@
 use std::{collections::VecDeque, net::TcpListener, sync::Mutex, time::Duration};
 
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Json,
+    extract::{Path, State},
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
     Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
-use crate::protocol::{self, DecodeResult};
+use crate::{
+    protocol::{self, DecodeResult},
+    AppState,
+};
+
+static BOARD_DIST: Dir = include_dir!("$CARGO_MANIFEST_DIR/../dist");
 
 const MAX_QUEUE: usize = 20;
 
@@ -124,6 +130,11 @@ impl BridgeService {
             let listener =
                 tokio::net::TcpListener::from_std(listener).expect("valid bridge listener");
             let router = Router::new()
+                .route("/", get(board_index))
+                .route("/board", get(board))
+                .route("/board/vertical", get(board_vertical))
+                .route("/board/state", get(board_state))
+                .route("/assets/{*path}", get(board_asset))
                 .route("/v1/health", get(health))
                 .route("/v1/frames", post(receive_frame))
                 .route("/v1/page", post(receive_page))
@@ -296,4 +307,62 @@ async fn receive_result(
         .emit("assistant-reply-result", result)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn board() -> Redirect {
+    Redirect::permanent("/?view=board")
+}
+
+async fn board_vertical() -> Redirect {
+    Redirect::permanent("/?view=board&layout=vertical")
+}
+
+async fn board_index() -> Html<String> {
+    Html(
+        BOARD_DIST
+            .get_file("index.html")
+            .and_then(|file| file.contents_utf8())
+            .unwrap_or("LiveAgentLink board assets are not built")
+            .to_owned(),
+    )
+}
+
+async fn board_state(State(service): State<BridgeService>) -> Json<serde_json::Value> {
+    let state = service.app.try_state::<AppState>();
+    match state {
+        Some(state) => {
+            let board = state.integrations.snapshot();
+            let games = state.games.snapshot();
+            let songs = state.songs.snapshot(now_ms());
+            Json(serde_json::json!({
+                "events": board.events,
+                "replies": board.replies,
+                "games": games,
+                "songs": songs,
+            }))
+        }
+        None => Json(serde_json::json!({ "events": [], "replies": [] })),
+    }
+}
+
+async fn board_asset(Path(path): Path<String>) -> Response {
+    let Some(file) = BOARD_DIST.get_file(format!("assets/{path}")) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match path.rsplit('.').next() {
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    ([(CONTENT_TYPE, mime)], file.contents()).into_response()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }

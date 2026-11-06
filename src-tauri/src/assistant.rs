@@ -106,6 +106,10 @@ pub struct AssistantConfig {
     pub ai_model: String,
     pub ai_system_prompt: String,
     pub tts_enabled: bool,
+    pub mechanical_enabled: bool,
+    pub ai_tts_enabled: bool,
+    pub mechanical_tts_enabled: bool,
+    pub read_all_chat: bool,
     pub warmup_enabled: bool,
     pub warmup_idle_sec: u64,
     pub warmup_low_viewer_threshold: u64,
@@ -117,6 +121,15 @@ pub struct AssistantConfig {
     pub song_prefix: String,
     pub song_min_play_sec: u64,
     pub song_priority_gifts: String,
+    pub board_enabled: bool,
+    pub pet_enabled: bool,
+    pub pet_base_url: String,
+    pub pet_id: String,
+    pub webhook_enabled: bool,
+    pub webhook_url: String,
+    pub obs_enabled: bool,
+    pub obs_port: u16,
+    pub obs_password: String,
 }
 
 impl Default for AssistantConfig {
@@ -141,6 +154,10 @@ impl Default for AssistantConfig {
             ai_model: "deepseek-chat".to_owned(),
             ai_system_prompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。".to_owned(),
             tts_enabled: true,
+            mechanical_enabled: true,
+            ai_tts_enabled: true,
+            mechanical_tts_enabled: true,
+            read_all_chat: false,
             warmup_enabled: false,
             warmup_idle_sec: 90,
             warmup_low_viewer_threshold: 10,
@@ -152,6 +169,15 @@ impl Default for AssistantConfig {
             song_prefix: "点歌".to_owned(),
             song_min_play_sec: 60,
             song_priority_gifts: "小心心".to_owned(),
+            board_enabled: false,
+            pet_enabled: false,
+            pet_base_url: "http://127.0.0.1:64864".to_owned(),
+            pet_id: "main".to_owned(),
+            webhook_enabled: false,
+            webhook_url: String::new(),
+            obs_enabled: false,
+            obs_port: 4455,
+            obs_password: String::new(),
         }
     }
 }
@@ -354,6 +380,24 @@ impl AssistantEngine {
         while state.echoes.len() > 40 {
             state.echoes.pop_front();
         }
+    }
+
+    pub fn should_read_chat(&self, event: &AssistantEvent, now_ms: i64) -> bool {
+        let config = self.config();
+        if !config.read_all_chat
+            || !config.tts_enabled
+            || event.event_type != AssistantEventType::Chat
+            || event
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            return false;
+        }
+        let state = self.state.lock().expect("assistant state lock poisoned");
+        eligible(event, &config, &state, now_ms)
     }
 
     pub async fn reply_with_ai(&self, event: &AssistantEvent) -> Result<(ReplyPlan, u64), String> {
@@ -1005,5 +1049,20 @@ mod tests {
         assert!(plan_event_with(&config, &mut state, &event("多少钱"), now)
             .plans
             .is_empty());
+    }
+
+    #[test]
+    fn read_all_chat_respects_self_filter_and_empty_content() {
+        let mut config = config();
+        config.read_all_chat = true;
+        let engine = AssistantEngine::new(config.clone());
+        assert!(engine.should_read_chat(&event("你好"), now_ms()));
+        let mut empty = event("");
+        assert!(!engine.should_read_chat(&empty, now_ms()));
+        config.my_user_id = "u1".to_owned();
+        let engine = AssistantEngine::new(config);
+        assert!(!engine.should_read_chat(&empty, now_ms()));
+        empty.content = Some("多少钱".to_owned());
+        assert!(!engine.should_read_chat(&empty, now_ms()));
     }
 }

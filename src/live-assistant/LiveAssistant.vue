@@ -26,19 +26,18 @@ const emit = defineEmits<{
   status: [value: { connected: boolean; online: number; tokens: number; replied: number }];
 }>();
 
-const section = ref<"live" | "rules" | "ai" | "songs" | "games" | "audience" | "settings">("live");
+const section = ref<"live" | "rules" | "songs" | "games" | "audience" | "integrations" | "settings">("live");
 const sections = [
   { id: "live" as const, label: "直播事件" },
   { id: "rules" as const, label: "回复规则" },
-  { id: "ai" as const, label: "AI 与语音" },
   { id: "songs" as const, label: "弹幕点歌" },
   { id: "games" as const, label: "互动玩法" },
   { id: "audience" as const, label: "观众与暖场" },
+  { id: "integrations" as const, label: "OBS 与桌宠" },
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = ref<AssistantConfig>(createDefaultAssistantConfig());
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
-const apiKey = ref("");
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
 const records = ref<{ id: string; time: string; kind: string; text: string; detail: string }[]>([]);
@@ -46,6 +45,8 @@ const audience = ref<AudienceRecord[]>([]);
 const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, lastError: "" });
 const songQuery = ref("晴天");
 const songBusy = ref(false);
+const pets = ref<string[]>([]);
+const integrationMessage = ref("");
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -55,8 +56,6 @@ const currentTabId = ref(0);
 const pageTitle = ref("");
 const pageHasInput = ref(false);
 const eventFilter = ref<"all" | AssistantEvent["type"]>("all");
-const aiTesting = ref(false);
-const aiPreview = ref("");
 const clock = ref(Date.now());
 let frameChain: Promise<void> = Promise.resolve();
 let saveTimer = 0;
@@ -205,6 +204,36 @@ async function skipSong(): Promise<void> {
   }
 }
 
+async function copyBoardUrl(): Promise<void> {
+  await navigator.clipboard.writeText(`${bridge.value.address}/board`);
+  integrationMessage.value = "OBS 浏览器源地址已复制";
+}
+
+async function testPet(): Promise<void> {
+  try {
+    integrationMessage.value = await api.testPet();
+  } catch (error) {
+    integrationMessage.value = String(error);
+  }
+}
+
+async function loadPets(): Promise<void> {
+  try {
+    pets.value = await api.listPets();
+    integrationMessage.value = `读取到 ${pets.value.length} 个桌宠`;
+  } catch (error) {
+    integrationMessage.value = String(error);
+  }
+}
+
+async function testObs(): Promise<void> {
+  try {
+    integrationMessage.value = await api.ensureObsVirtualCamera();
+  } catch (error) {
+    integrationMessage.value = String(error);
+  }
+}
+
 async function runAssistantTick(): Promise<void> {
   try {
     const [result, songs] = await Promise.all([
@@ -219,21 +248,6 @@ async function runAssistantTick(): Promise<void> {
     }
   } catch (error) {
     addRecord("error", "暖场调度失败", String(error));
-  }
-}
-
-async function testAi(): Promise<void> {
-  aiTesting.value = true;
-  aiPreview.value = "";
-  try {
-    await api.setAssistantApiKey(apiKey.value);
-    const result = await api.testAssistantAi();
-    tokenUsed.value = result.tokenUsed;
-    aiPreview.value = result.records[0]?.text || "AI 返回内容为空";
-  } catch (error) {
-    ElMessage.error(String(error));
-  } finally {
-    aiTesting.value = false;
   }
 }
 
@@ -286,7 +300,6 @@ function exportConfig(): void {
 }
 
 watch(config, saveConfig, { deep: true });
-watch(apiKey, (key) => { void api.setAssistantApiKey(key); });
 watch([connected, online, tokenUsed, replied], () => {
   emit("status", { connected: connected.value, online: online.value, tokens: tokenUsed.value, replied: replied.value });
 });
@@ -340,7 +353,7 @@ onBeforeUnmount(() => {
   <div class="assistant-shell">
     <div class="assistant-summary">
       <div class="assistant-connection" :class="{ online: connected }"><span /><strong>{{ connected ? "真实直播间已连接" : "等待直播间事件" }}</strong><small>{{ pageTitle || "请先安装扩展并打开绑定的直播间" }}</small></div>
-      <div class="assistant-switches"><label>自动回复 <el-switch v-model="config.autoReply" /></label><label>演练模式 <el-switch :model-value="rehearsal" @change="emit('update:rehearsal', Boolean($event))" /></label><label>TTS <el-switch v-model="config.ttsEnabled" /></label></div>
+      <div class="assistant-switches"><label>演练模式 <el-switch :model-value="rehearsal" @change="emit('update:rehearsal', Boolean($event))" /></label><label>TTS <el-switch v-model="config.ttsEnabled" /></label></div>
     </div>
     <div class="assistant-section-tabs"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button><span>{{ activeRules }} 条规则启用</span></div>
 
@@ -348,7 +361,7 @@ onBeforeUnmount(() => {
       <div class="assistant-stats"><div><span>在线观众</span><strong>{{ fmtNumber(online) }}</strong></div><div><span>累计观看</span><strong>{{ fmtNumber(cumulative) }}</strong></div><div><span>收到事件</span><strong>{{ events.length }}</strong></div><div><span>已回复</span><strong>{{ replied }}</strong></div></div>
       <div class="assistant-live-grid">
         <section class="panel assistant-events-panel">
-          <div class="panel-header"><div><h2 class="panel-title">实时弹幕流</h2><p class="panel-subtitle">只处理绑定的我的直播间，超过 20 秒的旧消息不会自动回复</p></div><el-select v-model="eventFilter" size="small" style="width: 112px"><el-option value="all" label="全部事件" /><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /></el-select><el-button size="small" @click="exportEvents">导出 CSV</el-button></div>
+          <div class="panel-header"><div><h2 class="panel-title">实时弹幕流</h2><p class="panel-subtitle">只处理绑定的我的直播间，超过 20 秒的旧消息不会自动回复</p></div><div class="stream-controls"><el-switch v-model="config.readAllChat" active-text="AI弹幕播报" /><el-select v-model="eventFilter" size="small" style="width: 112px"><el-option value="all" label="全部事件" /><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /></el-select><el-button size="small" @click="exportEvents">导出 CSV</el-button></div></div>
           <div v-if="filteredEvents.length" class="assistant-event-list"><div v-for="event in filteredEvents" :key="event.id" class="assistant-event" :class="`type-${event.type}`"><span class="event-time">{{ fmtClock(event.ts) }}</span><div class="event-avatar">{{ event.user?.nickname?.slice(0, 1) || "间" }}</div><div><div class="event-user"><strong>{{ event.user?.nickname || "直播间" }}</strong><span>{{ event.type }}</span></div><p>{{ eventText(event) }}</p></div></div></div>
           <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证规则</p></div>
         </section>
@@ -360,11 +373,8 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-if="section === 'rules'">
-      <section class="panel"><div class="panel-header"><div><h2 class="panel-title">自动回复规则</h2><p class="panel-subtitle">按列表顺序匹配，支持关键词、正则、礼物过滤、冷却和每人一次</p></div><el-button type="primary" @click="editRule()">新建规则</el-button></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }} → {{ rule.replies[0] || "未配置话术" }}</span></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
-    </template>
-
-    <template v-if="section === 'ai'">
-      <div class="assistant-ai-grid"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">OpenAI 兼容模型</h2><p class="panel-subtitle">支持 DeepSeek、Ollama、LM Studio 等；Key 仅保留在本次运行</p></div><span class="soft-badge">真实调用</span></div><div class="panel-body"><div class="form-block"><label class="form-label">接口 Base URL</label><el-input v-model="config.aiBaseUrl" placeholder="https://api.deepseek.com/v1" /></div><div class="form-block"><label class="form-label">模型</label><el-input v-model="config.aiModel" placeholder="deepseek-chat" /></div><div class="form-block"><label class="form-label">API Key（不写盘、不导出）</label><el-input v-model="apiKey" type="password" show-password placeholder="本地模型可留空" /></div><div class="form-block"><label class="form-label">回复模式</label><el-radio-group v-model="config.aiMode"><el-radio-button value="fallback">规则未命中时</el-radio-button><el-radio-button value="always">所有弹幕 AI 优先</el-radio-button></el-radio-group></div><el-switch v-model="config.aiEnabled" active-text="启用 AI 回复" /><el-button class="test-ai" type="primary" :loading="aiTesting" @click="testAi">真实测试 AI</el-button><div v-if="aiPreview" class="ai-preview">{{ aiPreview }}</div></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">人设与安全约束</h2><p class="panel-subtitle">系统会自动附加长度、密钥和内容安全限制</p></div></div><div class="panel-body"><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="11" resize="none" /><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div><p class="field-help">AI 调用仍受全局间隔、每分钟上限和单用户限流约束。AI 失败只记录错误，不会发送空内容。</p></div></section></div>
+      <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复区</h2><p class="panel-subtitle">回复策略与人设 Prompt；模型接口和 Key 统一在左侧“AI 配置”中管理</p></div><div class="panel-heading-actions"><span v-if="config.aiEnabled" class="ai-badge">AI</span><el-switch v-model="config.aiEnabled" active-text="回复" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">固定执行顺序</label><div class="mode-explanation"><p>机械规则命中时，执行机械回复区的固定模板；未命中时，由 AI 生成回复。</p><p>礼物、进场欢迎和关注答谢始终只使用机械回复区的模板，不会调用 AI。</p></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
+      <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械回复区</h2><p class="panel-subtitle">固定模板与固定话术：按列表顺序匹配关键词、正则、礼物条件、冷却和每人一次</p></div><div class="panel-heading-actions"><el-switch v-model="config.mechanicalEnabled" active-text="回复" /><el-switch v-model="config.mechanicalTtsEnabled" active-text="语音" /><el-button type="primary" @click="editRule()">新建规则</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }} → {{ rule.replies[0] || "未配置话术" }}</span></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
     </template>
 
     <template v-if="section === 'games'">
@@ -383,6 +393,15 @@ onBeforeUnmount(() => {
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">自动暖场</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度</p></div><el-switch v-model="config.warmupEnabled" /></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><label class="form-label">自定义暖场语（每行一条）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">{{ audience.length }} 人</span></div><el-table :data="audience" max-height="410"><el-table-column label="观众" min-width="130"><template #default="{ row }"><strong>{{ row.nickname }}</strong></template></el-table-column><el-table-column label="等级" width="110"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="80" /><el-table-column label="连续到场" width="90"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="230"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column></el-table></section>
       </div>
+    </template>
+
+    <template v-if="section === 'integrations'">
+      <div class="assistant-settings-grid">
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">OBS 浏览器背景板</h2><p class="panel-subtitle">Vue 页面由 Rust 本机服务提供，实时显示弹幕、玩法和点歌</p></div><el-switch v-model="config.boardEnabled" active-text="启用" /></div><div class="panel-body"><div class="bridge-info"><span>OBS 浏览器源地址</span><code>{{ bridge.address }}/board</code><el-button @click="copyBoardUrl">复制地址</el-button></div><p class="field-help">横屏建议 1920×1080；竖屏使用 /board/vertical。背景板只在启用后用于 OBS 展示，不改变直播设置。</p></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">DSH 桌宠</h2><p class="panel-subtitle">Rust 直接调用本机 dsh-pet HTTP 接口，不需要 Node 桥接</p></div><el-switch v-model="config.petEnabled" active-text="启用" /></div><div class="panel-body"><div class="form-block"><label class="form-label">DSH 地址</label><el-input v-model="config.petBaseUrl" placeholder="http://127.0.0.1:64864" /></div><div class="form-block"><label class="form-label">宠物 ID</label><el-select v-model="config.petId" filterable allow-create><el-option v-for="pet in pets" :key="pet" :value="pet" :label="pet" /><el-option value="main" label="main" /></el-select></div><el-button @click="loadPets">读取宠物列表</el-button><el-button type="primary" @click="testPet">测试气泡</el-button></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">OBS 虚拟摄像头与 Webhook</h2><p class="panel-subtitle">OBS WebSocket 和事件转发均由 Rust 实现</p></div></div><div class="panel-body"><div class="settings-form"><label>OBS 端口<el-input-number v-model="config.obsPort" :min="1024" :max="65535" /></label></div><div class="form-block"><label class="form-label">OBS WebSocket 密码</label><el-input v-model="config.obsPassword" type="password" show-password /></div><el-switch v-model="config.obsEnabled" active-text="启用虚拟摄像头自愈" /><el-button class="test-ai" @click="testObs">检查并启动</el-button><div class="form-block" style="margin-top:18px"><label class="form-label">Webhook 地址</label><el-input v-model="config.webhookUrl" placeholder="http://127.0.0.1:8788/events" /></div><el-switch v-model="config.webhookEnabled" active-text="转发事件 JSON" /></div></section>
+      </div>
+      <div v-if="integrationMessage" class="integration-message">{{ integrationMessage }}</div>
     </template>
 
     <template v-if="section === 'settings'">

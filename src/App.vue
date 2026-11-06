@@ -7,6 +7,7 @@ import { Window } from "@tauri-apps/api/window";
 import { api } from "./api";
 import { SpeechQueue } from "./speech";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
+import AiConfigPanel from "./AiConfigPanel.vue";
 import type { AppSettings, EventType, LiveEvent, TriggerRule } from "./types";
 
 type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "rules" | "logs";
@@ -14,7 +15,7 @@ type Emotion = "neutral" | "happy" | "surprised" | "thinking";
 
 const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "assistant", label: "直播弹幕助手", short: "LIVE" },
-  { id: "ai", label: "AI 人设", short: "AI" },
+  { id: "ai", label: "AI 配置", short: "AI" },
   { id: "voice", label: "语音与变声", short: "TTS" },
   { id: "live2d", label: "Live2D", short: "2D" },
   { id: "logs", label: "运行日志", short: "LOG" },
@@ -22,7 +23,7 @@ const tabs: { id: TabId; label: string; short: string }[] = [
 const pageMeta: Record<TabId, { title: string; description: string }> = {
   assistant: { title: "直播弹幕助手", description: "真实直播采集、规则回复、AI、语音与风控的一体化工作台" },
   capture: { title: "直播采集", description: "管理直播间连接，并通过模拟器验证事件链路" },
-  ai: { title: "AI 人设与模型", description: "配置本地或 OpenAI 兼容模型、人设与上下文记忆" },
+  ai: { title: "AI 配置", description: "统一管理 OpenAI 兼容接口、模型、密钥和真实连接测试" },
   voice: { title: "语音与实时变声", description: "管理 Edge-TTS 播报和 RVC 音频链路" },
   live2d: { title: "Live2D 皮套控制", description: "管理悬浮窗口、模型参数、动作映射与情绪调试" },
   rules: { title: "规则场控", description: "配置触发条件、播报话术与直播风控策略" },
@@ -79,15 +80,6 @@ const simulator = reactive({
   giftCount: 1,
 });
 const bridge = reactive({ type: "web", address: "127.0.0.1", port: 8765, token: "" });
-const ai = reactive({
-  backend: "openai",
-  endpoint: "https://api.deepseek.com/v1",
-  model: "deepseek-chat",
-  apiKey: "",
-  memory: 6,
-  temperature: 0.7,
-  prompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告或违规内容。",
-});
 const rvc = ref({ pitch: 0, chunk: 160, lowLatency: true, monitor: false });
 const modelName = ref("");
 const modelInput = ref<HTMLInputElement>();
@@ -640,94 +632,7 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-if="activeTab === 'ai'">
-        <div class="ai-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">模型后端</h2>
-                <p class="panel-subtitle">兼容云端 API 与本地模型服务</p>
-              </div>
-              <span class="soft-badge">调用链路待接入</span>
-            </div>
-            <div class="panel-body">
-              <div class="form-block">
-                <label class="form-label">后端类型</label
-                ><el-select v-model="ai.backend" class="full-width"
-                  ><el-option
-                    value="openai"
-                    label="OpenAI 兼容 API" /><el-option
-                    value="ollama"
-                    label="Ollama 本地模型" /><el-option
-                    value="lmstudio"
-                    label="LM Studio 本地模型"
-                /></el-select>
-              </div>
-              <div class="form-block">
-                <label class="form-label">接口地址</label
-                ><el-input
-                  v-model="ai.endpoint"
-                  placeholder="http://127.0.0.1:11434/v1"
-                />
-              </div>
-              <div class="form-block">
-                <label class="form-label">模型名称</label
-                ><el-input v-model="ai.model" />
-              </div>
-              <div v-if="ai.backend === 'openai'" class="form-block">
-                <label class="form-label">API Key</label
-                ><el-input
-                  v-model="ai.apiKey"
-                  type="password"
-                  show-password
-                  placeholder="仅用于当前配置预览，尚未保存"
-                />
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">上下文记忆</label
-                  ><span>最近 {{ ai.memory }} 条</span>
-                </div>
-                <el-slider v-model="ai.memory" :min="0" :max="20" />
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">生成随机性</label
-                  ><span>{{ ai.temperature.toFixed(1) }}</span>
-                </div>
-                <el-slider
-                  v-model="ai.temperature"
-                  :min="0"
-                  :max="2"
-                  :step="0.1"
-                />
-              </div>
-              <div class="settings-note">
-                API Key 后续将使用 Windows 凭据保护，不会写入普通配置或日志。
-              </div>
-            </div>
-          </section>
-          <section class="panel prompt-panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">AI 人设 Prompt</h2>
-                <p class="panel-subtitle">约束回答风格、长度和内容边界</p>
-              </div>
-              <span class="soft-badge">通用直播助手</span>
-            </div>
-            <div class="panel-body">
-              <el-input
-                v-model="ai.prompt"
-                type="textarea"
-                :rows="13"
-                resize="none"
-              />
-              <div class="prompt-footer">
-                <span>{{ ai.prompt.length }} 字符</span
-                ><el-button disabled>保存预设（待接入）</el-button>
-              </div>
-            </div>
-          </section>
-        </div>
+        <AiConfigPanel />
       </template>
 
       <template v-if="activeTab === 'voice'">

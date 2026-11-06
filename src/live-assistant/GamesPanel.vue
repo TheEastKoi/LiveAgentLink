@@ -51,7 +51,7 @@ onBeforeUnmount(() => clearInterval(timer));
 <template>
   <div class="games-grid">
     <section class="panel story-stage">
-      <div class="panel-header"><div><h2 class="panel-title">AI 互动剧场</h2><p class="panel-subtitle">4～6 幕 · 观众用 A/B/C/D 或 1～4 投票</p></div><span class="soft-badge">{{ game.story.active ? `第 ${game.story.step}/${game.story.maxSteps} 幕` : "未开演" }}</span></div>
+      <div class="panel-header"><div><h2 class="panel-title">AI 互动剧场</h2><p class="panel-subtitle">4～6 幕 · 观众用 A/B/C/D 或 1～4 投票</p></div><div class="panel-heading-actions"><span class="ai-badge" title="由配置的 AI 模型生成剧情">AI</span><span class="soft-badge">{{ game.story.active ? `第 ${game.story.step}/${game.story.maxSteps} 幕` : "未开演" }}</span></div></div>
       <div class="panel-body"><div class="story-controls"><el-input v-model="topic" placeholder="剧场主题" /><el-button type="primary" :loading="busy" @click="startStory">现在开演</el-button><el-button @click="stop">收场</el-button></div><div class="story-card"><span class="story-topic">{{ game.story.topic || "等待主题" }}</span><p>{{ game.story.narration || "输入主题，调用 Rust AI 客户端生成第一幕。" }}</p><div class="story-options"><div v-for="(option,index) in game.story.options" :key="index"><strong>{{ "ABCD"[index] }}</strong><span>{{ option }}</span><small>{{ game.story.votes["ABCD"[index] as "A" | "B" | "C" | "D"] }} 票</small></div></div></div><div class="story-status"><span>{{ game.story.phase === "voting" ? `投票剩余 ${voteRemaining} 秒` : game.story.phase }}</span><span v-if="game.story.lastChoice">上轮选择 {{ game.story.lastChoice }}</span></div></div>
     </section>
     <section class="panel draw-stage">

@@ -23,6 +23,7 @@ export class SpeechQueue {
 
   enqueue(text: string): void {
     this.stopped = false;
+    if (this.queue.length >= 10) this.queue.shift();
     this.queue.push(text);
     if (!this.draining) {
       const generation = ++this.generation;
