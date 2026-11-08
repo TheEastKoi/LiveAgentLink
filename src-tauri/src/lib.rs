@@ -331,8 +331,76 @@ fn list_audience(state: State<'_, AppState>) -> Vec<AudienceRecord> {
     state.audience.list()
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudiencePage {
+    total: usize,
+    items: Vec<AudienceRecord>,
+}
+
+/// 观众表格分页查询：先按昵称过滤、再整体排序，最后切片分页（数据从后端排完再取）
 #[tauri::command]
-fn tick_assistant(
+fn list_audience_page(
+    state: State<'_, AppState>,
+    search: String,
+    sort_by: String,
+    sort_order: String,
+    page: u32,
+    page_size: u32,
+) -> AudiencePage {
+    let keyword = search.trim().to_lowercase();
+    let mut rows = state.audience.list();
+    if !keyword.is_empty() {
+        rows.retain(|record| record.nickname.to_lowercase().contains(&keyword));
+    }
+    match sort_by.as_str() {
+        "level" => rows.sort_by_key(|record| record.level),
+        "points" => rows.sort_by_key(|record| record.points),
+        "streak" => rows.sort_by_key(|record| record.streak),
+        _ => {}
+    }
+    if sort_order == "descending" {
+        rows.reverse();
+    }
+    let total = rows.len();
+    let page = page.max(1) as usize;
+    let size = page_size.clamp(1, 100) as usize;
+    let start = (page - 1).saturating_mul(size).min(total);
+    let items = rows.into_iter().skip(start).take(size).collect();
+    AudiencePage { total, items }
+}
+
+fn persist_audience(state: &AppState) -> Result<(), String> {
+    let audience: std::collections::HashMap<_, _> = state
+        .audience
+        .list()
+        .into_iter()
+        .map(|record| (record.user_id.clone(), record))
+        .collect();
+    state
+        .repository
+        .save_json_setting(
+            "assistant_audience",
+            &serde_json::to_value(audience).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn remove_audience(user_ids: Vec<String>, state: State<'_, AppState>) -> Result<usize, String> {
+    let removed = state.audience.remove(&user_ids);
+    persist_audience(&state)?;
+    Ok(removed)
+}
+
+#[tauri::command]
+fn clear_audience(state: State<'_, AppState>) -> Result<(), String> {
+    state.audience.clear();
+    persist_audience(&state)
+}
+
+#[tauri::command]
+async fn tick_assistant(
     online: u64,
     tab_id: i32,
     state: State<'_, AppState>,
@@ -348,7 +416,14 @@ fn tick_assistant(
         .read()
         .expect("settings lock poisoned")
         .clone();
-    if !settings.enabled || !config.mechanical_enabled || !config.warmup_enabled {
+    if !settings.enabled {
+        return Ok(AssistantProcessResult {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        });
+    }
+    // 机械暖场与 AI 暖场互斥，两者都未启用则无事可做
+    if !config.warmup_mechanical_enabled && !config.warmup_ai_enabled {
         return Ok(AssistantProcessResult {
             records: Vec::new(),
             token_used: state.assistant.tokens(),
@@ -371,27 +446,92 @@ fn tick_assistant(
             token_used: state.assistant.tokens(),
         });
     }
-    let plan = ReplyPlan {
-        rule_id: "warmup".to_owned(),
-        rule_name: format!("自动暖场 · {}", trigger.reason),
-        text: trigger.text,
-        user_id: "warmup".to_owned(),
-        event_id: uuid::Uuid::new_v4().to_string(),
+    // 生成暖场内容：AI 暖场优先（结合最近弹幕内容生成），失败回退机械话术
+    let default_prompt = "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。".to_owned();
+    let (text, source, voice_on, mut detail) = if config.warmup_ai_enabled {
+        let context = state.warmup.recent_chats().join("\n");
+        let system = if config.warmup_ai_prompt.trim().is_empty() {
+            default_prompt
+        } else {
+            config.warmup_ai_prompt.clone()
+        };
+        let generated = state
+            .assistant
+            .generate_content(
+                system,
+                format!("最近的直播弹幕内容：\n{context}\n\n请生成一句暖场话。"),
+                config.max_reply_chars,
+            )
+            .await;
+        match generated {
+            Ok(text) if !text.trim().is_empty() => (
+                text.trim().to_owned(),
+                "AI 暖场",
+                config.warmup_ai_tts_enabled,
+                String::new(),
+            ),
+            Ok(_) => (
+                trigger.text.clone(),
+                "机械暖场",
+                config.warmup_mechanical_tts_enabled,
+                "AI 返回为空，已回退机械暖场语".to_owned(),
+            ),
+            Err(error) => (
+                trigger.text.clone(),
+                "机械暖场",
+                config.warmup_mechanical_tts_enabled,
+                format!("AI 生成失败，已回退机械暖场语：{error}"),
+            ),
+        }
+    } else {
+        (
+            trigger.text.clone(),
+            "机械暖场",
+            config.warmup_mechanical_tts_enabled,
+            String::new(),
+        )
     };
-    let record = dispatch_assistant_reply(
-        plan,
-        DispatchContext {
-            tab_id,
-            simulated: false,
-            mechanical_voice_only: false,
-            ai_voice_only: false,
-            config: &config,
-            settings: &settings,
-            state: &state,
-            bridge: &bridge,
-            app: &app,
-        },
-    );
+    // 「启用」即表示发送到公屏弹幕；语音开关可选叠加播报
+    let rule_name = format!("{source} · {}", trigger.reason);
+    if voice_on {
+        let _ = app.emit("assistant-tts", text.clone());
+        if !detail.is_empty() {
+            detail.push('；');
+        }
+        detail.push_str("已语音播报");
+    }
+    let record = if settings.rehearsal {
+        if !detail.is_empty() {
+            detail.push('；');
+        }
+        AssistantDispatch {
+            rule_name,
+            text,
+            status: "rehearsal".to_owned(),
+            detail: format!("{detail}演练完成，未发送公屏"),
+        }
+    } else {
+        match bridge.enqueue(tab_id, text.clone()) {
+            Ok(command) => {
+                state.assistant.note_sent(&text, now_ms());
+                if !detail.is_empty() {
+                    detail.push('；');
+                }
+                AssistantDispatch {
+                    rule_name,
+                    text,
+                    status: "queued".to_owned(),
+                    detail: format!("{detail}已进入发送队列：{}", command.id),
+                }
+            },
+            Err(error) => AssistantDispatch {
+                rule_name,
+                text,
+                status: "error".to_owned(),
+                detail: error,
+            },
+        }
+    };
     Ok(AssistantProcessResult {
         records: vec![record],
         token_used: state.assistant.tokens(),
@@ -479,29 +619,29 @@ async fn process_assistant_event(
         if update.level_up && settings.enabled && config.mechanical_enabled {
             let nickname = protocol::tts_nickname(&update.record.nickname);
             let nickname: String = nickname.chars().take(12).collect();
-            early_records.push(dispatch_assistant_reply(
-                ReplyPlan {
-                    rule_id: "viewer-level-up".to_owned(),
-                    rule_name: "亲密度升级".to_owned(),
-                    text: format!(
-                        "恭喜{} 和主播亲密度升到 {} 级了",
-                        nickname, update.record.level
-                    ),
-                    user_id: update.record.user_id.clone(),
-                    event_id: event.id.clone(),
-                },
-                DispatchContext {
-                    tab_id,
-                    simulated,
-                    config: &config,
-                    settings: &settings,
-                    state: &state,
-                    bridge: &bridge,
-                    app: &app,
-                    mechanical_voice_only,
-                    ai_voice_only,
-                },
-            ));
+            let planned = state.assistant.plan_level_up(
+                &update.record.user_id,
+                &nickname,
+                update.record.level,
+                &event.id,
+                now_ms(),
+            );
+            for plan in planned.plans {
+                early_records.push(dispatch_assistant_reply(
+                    plan,
+                    DispatchContext {
+                        tab_id,
+                        simulated,
+                        config: &config,
+                        settings: &settings,
+                        state: &state,
+                        bridge: &bridge,
+                        app: &app,
+                        mechanical_voice_only,
+                        ai_voice_only,
+                    },
+                ));
+            }
         }
     }
     if event.event_type == protocol::AssistantEventType::Gift {
@@ -864,16 +1004,46 @@ pub fn run() {
             let rules = repository.load_rules().map_err(std::io::Error::other)?;
             let settings = repository.load_settings().map_err(std::io::Error::other)?;
             let bridge_token = repository.bridge_token().map_err(std::io::Error::other)?;
-            let assistant_config = repository
+            let assistant_config_raw = repository
                 .load_json_setting("assistant_config")
-                .map_err(std::io::Error::other)?
+                .map_err(std::io::Error::other)?;
+            // 旧版「暖场总开关」迁移：开启过的用户等价于打开机械暖场（回复 + 语音）
+            let legacy_warmup_on = assistant_config_raw
+                .as_ref()
+                .and_then(|value| value.get("warmupEnabled"))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let assistant_config = assistant_config_raw
                 .and_then(|value| serde_json::from_value::<AssistantConfig>(value).ok())
                 .unwrap_or_default();
+            let mut assistant_rules = assistant_config.rules;
+            if assistant_rules.is_empty() {
+                assistant_rules = assistant::default_rules();
+            } else {
+                // 旧配置补齐新增的内置规则（按 id 去重），保证升级/点赞规则可见可编辑；
+                // 点赞/升级是新引入的内置规则，统一默认打开（用户手动关闭后会在配置里持久化，
+                // 此处只兜底修复引入初期被默认关闭的旧存档）
+                for preset in assistant::default_rules() {
+                    if let Some(existing) = assistant_rules.iter_mut().find(|rule| rule.id == preset.id) {
+                        if matches!(preset.scope, assistant::RuleScope::Like | assistant::RuleScope::LevelUp) {
+                            existing.enabled = true;
+                        }
+                    } else {
+                        assistant_rules.push(preset);
+                    }
+                }
+            }
             let assistant_config = AssistantConfig {
-                rules: if assistant_config.rules.is_empty() {
-                    assistant::default_rules()
+                rules: assistant_rules,
+                warmup_mechanical_enabled: if legacy_warmup_on {
+                    true
                 } else {
-                    assistant_config.rules
+                    assistant_config.warmup_mechanical_enabled
+                },
+                warmup_mechanical_tts_enabled: if legacy_warmup_on {
+                    true
+                } else {
+                    assistant_config.warmup_mechanical_tts_enabled
                 },
                 ..assistant_config
             };
@@ -926,6 +1096,9 @@ pub fn run() {
             test_assistant_ai,
             tick_assistant,
             list_audience,
+            list_audience_page,
+            remove_audience,
+            clear_audience,
             request_song,
             skip_song,
             song_snapshot,

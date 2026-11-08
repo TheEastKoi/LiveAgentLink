@@ -146,3 +146,32 @@
 
 .stream-controls { display: flex; align-items: center; gap: 10px; }
 .stream-controls .el-switch { white-space: nowrap; }
+
+/* 观众亲密度表格：搜索 + 排序 + 分页 */
+.audience-toolbar { display: flex; justify-content: flex-end; padding: 4px 18px 12px; }
+.audience-search { max-width: 240px; }
+.audience-search .search-icon { color: #a4adc0; font-size: 13px; }
+.audience-table { --el-table-header-bg-color: #f6f8fc; --el-table-header-text-color: #7a869c; --el-table-border-color: #edf0f6; --el-table-row-hover-bg-color: #f4f7ff; width: calc(100% - 36px); margin: 0 18px; border: 1px solid #edf0f6; border-radius: 10px; overflow: hidden; }
+.audience-table .el-table__cell { padding: 9px 0; }
+.audience-table th.el-table__cell { font-weight: 600; font-size: 10px; letter-spacing: .5px; }
+.audience-table td.el-table__cell { color: #5a6680; font-size: 11px; }
+.audience-table .cell { line-height: 1.5; }
+.audience-table .el-table__empty-block { min-height: 160px; }
+.audience-cell { display: flex; align-items: center; gap: 10px; }
+.audience-cell .event-avatar { width: 28px; height: 28px; border-radius: 50%; background: linear-gradient(135deg,#e8eeff,#f0eaff); color: #6878c8; font-size: 11px; flex: none; }
+.audience-name { color: #46536f; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audience-table .event-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; background: #fff4e8; color: #c08a4e; font-size: 10px; white-space: nowrap; }
+.audience-table .el-table__header .caret-wrapper { vertical-align: middle; }
+.audience-pagination { display: flex; justify-content: flex-end; padding: 12px 18px 16px; }
+
+/* 观众与暖场：左侧暖场面板列 + 右侧观众表格 */
+.audience-layout { display: grid; grid-template-columns: 400px minmax(0,1fr); gap: 16px; align-items: start; }
+.audience-warmup { display: grid; gap: 16px; }
+@media (max-width: 1240px) { .audience-layout { grid-template-columns: 1fr; } }
+
+/* 观众面板高度由 JS 实测左侧暖场列后设定（左侧固定），表格超出部分内部滚动 */
+.audience-panel .audience-table { margin-bottom: 0; }
+
+/* 观众表格批量操作 */
+.audience-toolbar { justify-content: space-between; gap: 12px; }
+.audience-batch { display: flex; gap: 8px; }

@@ -41,7 +41,7 @@ export interface PageEnvelope {
   tabId: number;
 }
 
-export type RuleScope = "chat" | "gift" | "member" | "follow" | "like" | "any";
+export type RuleScope = "chat" | "gift" | "member" | "follow" | "like" | "level_up" | "any";
 export type MatchMode = "contains" | "exact" | "prefix" | "regex" | "any";
 
 export interface AssistantRule {
@@ -89,7 +89,16 @@ export interface AssistantConfig {
   readAllChat: boolean;
   /** 弹幕播报最大频率（条/分钟），0 表示不限制 */
   readRatePerMin: number;
-  warmupEnabled: boolean;
+  /** 机械暖场启用（与 AI 暖场互斥，启用后发公屏弹幕） */
+  warmupMechanicalEnabled: boolean;
+  /** 机械暖场语音播报 */
+  warmupMechanicalTtsEnabled: boolean;
+  /** AI 暖场启用（与机械暖场互斥，启用后发公屏弹幕） */
+  warmupAiEnabled: boolean;
+  /** AI 暖场语音播报 */
+  warmupAiTtsEnabled: boolean;
+  /** AI 暖场提示词：指导模型结合直播内容生成暖场话术 */
+  warmupAiPrompt: string;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
   warmupLowViewerSec: number;
@@ -137,7 +146,11 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     mechanicalTtsEnabled: true,
     readAllChat: false,
     readRatePerMin: 0,
-    warmupEnabled: false,
+    warmupMechanicalEnabled: false,
+    warmupMechanicalTtsEnabled: false,
+    warmupAiEnabled: false,
+    warmupAiTtsEnabled: false,
+    warmupAiPrompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。",
     warmupIdleSec: 90,
     warmupLowViewerThreshold: 10,
     warmupLowViewerSec: 45,
@@ -201,6 +214,12 @@ export interface AudienceRecord {
   followed: boolean;
   lastSeenAt: number;
   memories: string[];
+}
+
+/** 观众表格分页查询结果（后端整体过滤 + 排序后切片） */
+export interface AudiencePage {
+  total: number;
+  items: AudienceRecord[];
 }
 
 export interface Song {

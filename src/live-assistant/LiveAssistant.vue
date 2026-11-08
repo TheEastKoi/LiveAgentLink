@@ -37,11 +37,123 @@ const sections = [
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = ref<AssistantConfig>(createDefaultAssistantConfig());
+// 机械暖场与 AI 暖场的「启用」互斥：打开一个自动关闭另一个；
+// 「启用」关闭时同步关闭对应语音开关；重新启用后语音默认关闭，需手动再开
+watch(
+  () => config.value.warmupMechanicalEnabled,
+  (on) => {
+    if (on) config.value.warmupAiEnabled = false;
+    else config.value.warmupMechanicalTtsEnabled = false;
+  },
+);
+watch(
+  () => config.value.warmupAiEnabled,
+  (on) => {
+    if (on) config.value.warmupMechanicalEnabled = false;
+    else config.value.warmupAiTtsEnabled = false;
+  },
+);
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
 const records = ref<{ id: string; time: string; kind: string; text: string; detail: string }[]>([]);
-const audience = ref<AudienceRecord[]>([]);
+/** 观众表：后端整体过滤 + 排序后分页取数，前端只渲染当前页（最多 50 行） */
+const audienceRows = ref<AudienceRecord[]>([]);
+const audienceTotal = ref(0);
+const audienceSearch = ref("");
+const audienceSort = ref<{ prop: "level" | "points" | "streak"; order: "ascending" | "descending" } | null>(null);
+const audiencePage = ref(1);
+const audiencePageSize = ref(25);
+async function loadAudience(): Promise<void> {
+  try {
+    const result = await api.listAudiencePage({
+      search: audienceSearch.value,
+      sortBy: audienceSort.value?.prop ?? "",
+      sortOrder: audienceSort.value?.order ?? "",
+      page: audiencePage.value,
+      pageSize: audiencePageSize.value,
+    });
+    audienceRows.value = result.items;
+    audienceTotal.value = result.total;
+    // 删除后当前页可能超出范围，回退到第一页重新取
+    if (!result.items.length && result.total > 0 && audiencePage.value > 1) {
+      audiencePage.value = 1;
+      return;
+    }
+  } catch {
+    // 观众列表加载失败不阻塞界面
+  }
+}
+/** 观众表格多选与删除 */
+const audienceSelection = ref<AudienceRecord[]>([]);
+function onAudienceSelectionChange(rows: AudienceRecord[]): void {
+  audienceSelection.value = rows;
+}
+async function removeAudienceRows(rows: AudienceRecord[]): Promise<void> {
+  if (!rows.length) return;
+  await ElMessageBox.confirm(`确定删除这 ${rows.length} 位观众的亲密度数据吗？`, "删除观众数据", {
+    type: "warning",
+    confirmButtonText: "删除",
+  });
+  try {
+    const removed = await api.removeAudience(rows.map((row) => row.userId));
+    ElMessage.success(`已删除 ${removed} 位观众`);
+    audienceSelection.value = [];
+    await loadAudience();
+  } catch (error) {
+    ElMessage.error(`删除失败：${String(error)}`);
+  }
+}
+async function clearAudienceData(): Promise<void> {
+  await ElMessageBox.confirm("确定清空全部观众数据吗？该操作不可恢复。", "清空观众数据", {
+    type: "warning",
+    confirmButtonText: "全部删除",
+  });
+  try {
+    await api.clearAudience();
+    ElMessage.success("已清空全部观众数据");
+    audienceSelection.value = [];
+    audiencePage.value = 1;
+    await loadAudience();
+  } catch (error) {
+    ElMessage.error(`清空失败：${String(error)}`);
+  }
+}
+let audienceSearchTimer = 0;
+watch(audienceSearch, () => {
+  window.clearTimeout(audienceSearchTimer);
+  audienceSearchTimer = window.setTimeout(() => {
+    audiencePage.value = 1;
+    void loadAudience();
+  }, 250);
+});
+watch([audienceSort, audiencePage, audiencePageSize], () => {
+  void loadAudience();
+});
+function onAudienceSortChange(sort: { prop: string; order: "ascending" | "descending" | null }): void {
+  audienceSort.value = sort.order
+    ? { prop: sort.prop as "level" | "points" | "streak", order: sort.order }
+    : null;
+  audiencePage.value = 1;
+}
+/** 观众表格高度：与左侧暖场列同高（左侧固定不动），内容超出表格内滚动 */
+const audienceLeftEl = ref<HTMLElement | null>(null);
+const audiencePanelEl = ref<HTMLElement | null>(null);
+const audienceTableHeight = ref(430);
+let audienceResizeObserver: ResizeObserver | null = null;
+function updateAudienceTableHeight(): void {
+  const left = audienceLeftEl.value;
+  const panel = audiencePanelEl.value;
+  if (!left || !panel) return;
+  const header = panel.querySelector(":scope > .panel-header");
+  const toolbar = panel.querySelector(":scope > .audience-toolbar");
+  const pagination = panel.querySelector(":scope > .audience-pagination");
+  const chrome =
+    (header?.clientHeight ?? 0) +
+    (toolbar?.clientHeight ?? 0) +
+    (pagination?.clientHeight ?? 0);
+  audienceTableHeight.value = Math.max(320, left.clientHeight - chrome - 24);
+}
 const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, lastError: "" });
 const songQuery = ref("晴天");
 const songBusy = ref(false);
@@ -148,7 +260,7 @@ async function refreshAudienceThrottled(): Promise<void> {
   if (now - lastAudienceRefresh < 3000) return;
   lastAudienceRefresh = now;
   try {
-    audience.value = await api.listAudience();
+    await loadAudience();
   } catch {
     // 观众列表刷新失败不阻塞事件流
   }
@@ -362,15 +474,14 @@ watch([connected, online, tokenUsed, replied], () => {
 
 onMounted(async () => {
   try {
-    const [saved, bridgeInfo, savedAudience, savedSongs] = await Promise.all([
+    const [saved, bridgeInfo, savedSongs] = await Promise.all([
       api.getAssistantConfig(),
       api.getBridgeInfo(),
-      api.listAudience(),
       api.songSnapshot(),
     ]);
     bridge.value = bridgeInfo;
-    audience.value = savedAudience;
     songState.value = savedSongs;
+    void loadAudience();
     config.value = { ...createDefaultAssistantConfig(), ...(saved as AssistantConfig) };
     ready.value = true;
     unlistenFrame = await listen<DecodedFrame>("assistant-events", (event) => {
@@ -405,6 +516,11 @@ onMounted(async () => {
     });
     clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
+    updateAudienceTableHeight();
+    if (audienceLeftEl.value) {
+      audienceResizeObserver = new ResizeObserver(() => updateAudienceTableHeight());
+      audienceResizeObserver.observe(audienceLeftEl.value);
+    }
   } catch (error) {
     addRecord("error", "助手初始化失败", String(error));
   }
@@ -412,6 +528,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearTimeout(saveTimer);
+  window.clearTimeout(audienceSearchTimer);
+  audienceResizeObserver?.disconnect();
   clearInterval(clockTimer);
   clearInterval(warmupTimer);
   speechQueue.stop();
@@ -460,9 +578,13 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-if="section === 'audience'">
-      <div class="assistant-settings-grid">
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">自动暖场</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度</p></div><el-switch v-model="config.warmupEnabled" /></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><label class="form-label">自定义暖场语（每行一条）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">{{ audience.length }} 人</span></div><el-table :data="audience" max-height="410"><el-table-column label="观众" min-width="130"><template #default="{ row }"><strong>{{ row.nickname }}</strong></template></el-table-column><el-table-column label="等级" width="110"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="80" /><el-table-column label="连续到场" width="90"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="230"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column></el-table></section>
+      <div class="audience-layout">
+        <div class="audience-warmup" ref="audienceLeftEl">
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">暖场配置</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度，机械与 AI 暖场共用</p></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械自动暖场</h2><p class="panel-subtitle">从内置与自定义暖场语中轮换抽取，启用后发公屏弹幕</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupMechanicalEnabled" active-text="启用" /><el-switch v-model="config.warmupMechanicalTtsEnabled" active-text="语音" :disabled="!config.warmupMechanicalEnabled" /></div></div><div class="panel-body"><label class="form-label">自定义暖场语（每行一条，留空只用内置）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" :disabled="!config.warmupMechanicalEnabled" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
+          <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复暖场</h2><p class="panel-subtitle">根据最近直播弹幕内容生成暖场话术，模型接口和 Key 在左侧「AI 配置」中管理</p></div><div class="panel-heading-actions"><span v-if="config.warmupAiEnabled" class="ai-badge">AI</span><el-switch v-model="config.warmupAiEnabled" active-text="启用" /><el-switch v-model="config.warmupAiTtsEnabled" active-text="语音" :disabled="!config.warmupAiEnabled" /></div></div><div class="panel-body"><label class="form-label">直播内容提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" :disabled="!config.warmupAiEnabled" /><p class="field-help">与机械暖场互斥，启用一个会自动关闭另一个。触发时把最近 30 条弹幕作为直播内容发给模型生成一句暖场话；AI 生成失败会自动回退到机械暖场语。</p></div></section>
+        </div>
+        <section class="panel audience-panel" ref="audiencePanelEl"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">共 {{ audienceTotal }} 人</span></div><div class="audience-toolbar"><div class="audience-batch"><el-button size="small" type="danger" plain :disabled="!audienceSelection.length" @click="removeAudienceRows(audienceSelection)">删除所选{{ audienceSelection.length ? `（${audienceSelection.length}）` : "" }}</el-button><el-button size="small" type="danger" plain :disabled="!audienceTotal" @click="clearAudienceData">清空全部</el-button></div><el-input v-model="audienceSearch" placeholder="搜索观众昵称" clearable class="audience-search" size="small"><template #prefix><span class="search-icon">⌕</span></template></el-input></div><el-table :data="audienceRows" class="audience-table" :height="audienceTableHeight" @sort-change="onAudienceSortChange" @selection-change="onAudienceSelectionChange"><el-table-column type="selection" width="38" /><el-table-column label="观众" min-width="150"><template #default="{ row }"><div class="audience-cell"><span class="event-avatar">{{ row.nickname.slice(0, 1) || "观" }}</span><strong class="audience-name">{{ row.nickname }}</strong></div></template></el-table-column><el-table-column label="等级" prop="level" width="130" sortable="custom"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="100" sortable="custom" /><el-table-column label="连续到场" prop="streak" width="110" sortable="custom"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="200"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column><el-table-column width="60" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="removeAudienceRows([row])">删除</el-button></template></el-table-column><template #empty><div class="assistant-empty compact">{{ audienceSearch ? "没有匹配的观众" : "暂无观众数据" }}</div></template></el-table><div class="audience-pagination"><el-pagination v-model:current-page="audiencePage" v-model:page-size="audiencePageSize" :total="audienceTotal" :page-sizes="[10, 25, 50]" layout="total, sizes, prev, pager, next" size="small" background /></div></section>
       </div>
     </template>
 
@@ -481,7 +603,7 @@ onBeforeUnmount(() => {
     </template>
 
     <el-dialog v-model="ruleDialog" :title="ruleForm.name" width="680px" append-to-body>
-      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="规则名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="any" label="任意事件" /></el-select></el-form-item><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item><el-form-item label="回复话术（每行一条，支持 {nickname} 等变量）"><el-input v-model="repliesText" type="textarea" :rows="5" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="规则每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="话术选择"><el-radio-group v-model="ruleForm.replyMode"><el-radio-button value="random">随机</el-radio-button><el-radio-button value="sequence">轮换</el-radio-button></el-radio-group></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">支持 {nickname}、{content}、{gift}、{count}、{level}、{online}、{time} 和 <code v-text="'{{老板大气|感谢支持}}'"></code> 随机话术。</div></el-form></div>
+      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="规则名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="回复话术（每行一条，支持 {nickname} 等变量）"><el-input v-model="repliesText" type="textarea" :rows="5" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="规则每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="话术选择"><el-radio-group v-model="ruleForm.replyMode"><el-radio-button value="random">随机</el-radio-button><el-radio-button value="sequence">轮换</el-radio-button></el-radio-group></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">支持 {nickname}、{content}、{gift}、{count}、{level}、{online}、{time} 和 <code v-text="'{{老板大气|感谢支持}}'"></code> 随机话术。</div></el-form></div>
       <template #footer><el-button @click="ruleDialog = false">取消</el-button><el-button type="primary" @click="saveRule">保存规则</el-button></template>
     </el-dialog>
   </div>

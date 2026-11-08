@@ -10,6 +10,7 @@ import type {
 import type {
   AssistantEvent,
   AssistantProcessResult,
+  AudiencePage,
   AudienceRecord,
   BridgeInfo,
   GameSnapshot,
@@ -41,6 +42,10 @@ export const api = {
   tickAssistant: (online: number, tabId: number) =>
     invoke<AssistantProcessResult>("tick_assistant", { online, tabId }),
   listAudience: () => invoke<AudienceRecord[]>("list_audience"),
+  listAudiencePage: (params: { search: string; sortBy: string; sortOrder: string; page: number; pageSize: number }) =>
+    invoke<AudiencePage>("list_audience_page", params),
+  removeAudience: (userIds: string[]) => invoke<number>("remove_audience", { userIds }),
+  clearAudience: () => invoke<void>("clear_audience"),
   requestSong: (query: string, userId: string, nickname: string) =>
     invoke<SongSnapshot>("request_song", { query, userId, nickname }),
   skipSong: () => invoke<SongSnapshot>("skip_song"),

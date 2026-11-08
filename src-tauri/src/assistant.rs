@@ -20,6 +20,8 @@ pub enum RuleScope {
     Member,
     Follow,
     Like,
+    /// 观众亲密度升级（由观众体系触发，不直接匹配直播事件）
+    LevelUp,
     Any,
 }
 
@@ -112,7 +114,16 @@ pub struct AssistantConfig {
     pub read_all_chat: bool,
     /// 弹幕播报最大频率（条/分钟），0 表示不限制
     pub read_rate_per_min: usize,
-    pub warmup_enabled: bool,
+    /// 机械暖场启用（互斥于 AI 暖场，启用后发公屏弹幕）
+    pub warmup_mechanical_enabled: bool,
+    /// 机械暖场语音播报
+    pub warmup_mechanical_tts_enabled: bool,
+    /// AI 暖场启用（互斥于机械暖场，启用后发公屏弹幕）
+    pub warmup_ai_enabled: bool,
+    /// AI 暖场语音播报
+    pub warmup_ai_tts_enabled: bool,
+    /// AI 暖场提示词：指导模型结合直播内容生成暖场话术
+    pub warmup_ai_prompt: String,
     pub warmup_idle_sec: u64,
     pub warmup_low_viewer_threshold: u64,
     pub warmup_low_viewer_sec: u64,
@@ -161,7 +172,11 @@ impl Default for AssistantConfig {
             mechanical_tts_enabled: true,
             read_all_chat: false,
             read_rate_per_min: 0,
-            warmup_enabled: false,
+            warmup_mechanical_enabled: false,
+            warmup_mechanical_tts_enabled: false,
+            warmup_ai_enabled: false,
+            warmup_ai_tts_enabled: false,
+            warmup_ai_prompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。".to_owned(),
             warmup_idle_sec: 90,
             warmup_low_viewer_threshold: 10,
             warmup_low_viewer_sec: 45,
@@ -228,6 +243,29 @@ pub fn default_rules() -> Vec<AssistantRule> {
             patterns: vec!["价格".to_owned(), "多少钱".to_owned(), "怎么买".to_owned()],
             cooldown_sec: 15,
             replies: vec!["{nickname} 的问题收到啦，稍等主播讲解~".to_owned()],
+            ..AssistantRule::default()
+        },
+        AssistantRule {
+            id: "preset-like".to_owned(),
+            name: "点赞感谢".to_owned(),
+            enabled: true,
+            scope: RuleScope::Like,
+            match_mode: MatchMode::Any,
+            cooldown_sec: 30,
+            max_per_min: 6,
+            min_like_count: 1,
+            replies: vec!["感谢 {nickname} 的 {count} 次点赞支持~".to_owned()],
+            ..AssistantRule::default()
+        },
+        AssistantRule {
+            id: "preset-level-up".to_owned(),
+            name: "亲密度升级恭喜".to_owned(),
+            enabled: true,
+            scope: RuleScope::LevelUp,
+            match_mode: MatchMode::Any,
+            cooldown_sec: 10,
+            max_per_min: 10,
+            replies: vec!["恭喜{nickname} 和主播亲密度升到 {level} 级了".to_owned()],
             ..AssistantRule::default()
         },
     ]
@@ -381,6 +419,58 @@ impl AssistantEngine {
         let mut state = self.state.lock().expect("assistant state lock poisoned");
         prune_state(&mut state, now_ms);
         plan_event_with(&config, &mut state, event, now_ms)
+    }
+
+    /// 观众亲密度升级时，按「亲密度升级」作用域的第一条启用规则生成回复计划。
+    pub fn plan_level_up(
+        &self,
+        user_id: &str,
+        nickname: &str,
+        level: u32,
+        event_id: &str,
+        now: i64,
+    ) -> PlanResult {
+        let config = self.config();
+        let mut state = self.state.lock().expect("assistant state lock poisoned");
+        prune_state(&mut state, now);
+        let mut result = PlanResult::default();
+        let Some(rule) = config
+            .rules
+            .iter()
+            .find(|rule| rule.enabled && matches!(rule.scope, RuleScope::LevelUp))
+        else {
+            return result;
+        };
+        if let Some(reason) = check_limit(&state, &config, Some(rule), user_id, now) {
+            result.skipped.push(reason);
+            return result;
+        }
+        if rule.replies.is_empty() {
+            result.skipped.push("回复内容为空".to_owned());
+            return result;
+        }
+        let index = match rule.reply_mode {
+            ReplyMode::Random => rand::rng().random_range(0..rule.replies.len()),
+            ReplyMode::Sequence => {
+                let index =
+                    state.sequence.get(&rule.id).copied().unwrap_or_default() % rule.replies.len();
+                state.sequence.insert(rule.id.clone(), index + 1);
+                index
+            }
+        };
+        let text = rule.replies[index]
+            .replace("{nickname}", nickname)
+            .replace("{level}", &level.to_string());
+        let text: String = text.chars().take(config.max_reply_chars).collect();
+        reserve(&mut state, &config, Some(rule), user_id, now);
+        result.plans.push(ReplyPlan {
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+            text,
+            user_id: user_id.to_owned(),
+            event_id: event_id.to_owned(),
+        });
+        result
     }
 
     pub fn note_sent(&self, text: &str, now_ms: i64) {
@@ -706,6 +796,7 @@ fn scope_matches(rule: &AssistantRule, event: &AssistantEvent) -> bool {
                         .as_ref()
                         .is_some_and(|member| member.action_description.contains("关注")))
         }
+        RuleScope::LevelUp => false,
     }
 }
 
@@ -1237,5 +1328,50 @@ mod tests {
         let reached = plan_event_with(&config, &mut state, &like_event(2), base + 10_000);
         assert_eq!(reached.plans.len(), 1);
         assert_eq!(reached.plans[0].text, "谢谢 小明 的 3 次点赞");
+    }
+
+    #[test]
+    fn level_up_rule_renders_fan_level_and_respects_switch() {
+        let mut config = config();
+        config.reply_cooldown_ms = 0;
+        config.rules.clear();
+        let engine = AssistantEngine::new(config.clone());
+        let base = now_ms();
+        // 默认规则中没有 level_up 规则 → 无计划
+        assert!(engine
+            .plan_level_up("u1", "小明", 3, "evt:1", base)
+            .plans
+            .is_empty());
+        // 加一条禁用的升级规则 → 仍无计划
+        let mut rule = AssistantRule {
+            id: "preset-level-up".to_owned(),
+            name: "亲密度升级恭喜".to_owned(),
+            scope: RuleScope::LevelUp,
+            match_mode: MatchMode::Any,
+            cooldown_sec: 0,
+            replies: vec!["恭喜{nickname} 和主播亲密度升到 {level} 级了".to_owned()],
+            ..AssistantRule::default()
+        };
+        rule.enabled = false;
+        config.rules.push(rule.clone());
+        let engine = AssistantEngine::new(config.clone());
+        assert!(engine
+            .plan_level_up("u1", "小明", 3, "evt:1", base)
+            .plans
+            .is_empty());
+        // 启用后按计划回复，模板渲染昵称与等级
+        config.rules.last_mut().expect("rule").enabled = true;
+        let engine = AssistantEngine::new(config.clone());
+        let result = engine.plan_level_up("u1", "小明", 3, "evt:1", base);
+        assert_eq!(result.plans.len(), 1);
+        assert_eq!(
+            result.plans[0].text,
+            "恭喜小明 和主播亲密度升到 3 级了"
+        );
+        // 升级规则不参与普通事件匹配
+        let mut state = RateState::default();
+        assert!(plan_event_with(&config, &mut state, &event("多少钱"), base)
+            .plans
+            .is_empty());
     }
 }

@@ -30,6 +30,7 @@ struct WarmupState {
     last_warmup_at: i64,
     times: VecDeque<i64>,
     recent: VecDeque<String>,
+    recent_chats: VecDeque<String>,
 }
 
 impl Default for WarmupState {
@@ -39,6 +40,7 @@ impl Default for WarmupState {
             last_warmup_at: 0,
             times: VecDeque::new(),
             recent: VecDeque::new(),
+            recent_chats: VecDeque::new(),
         }
     }
 }
@@ -51,15 +53,34 @@ pub struct WarmupEngine {
 impl WarmupEngine {
     pub fn on_event(&self, event: &AssistantEvent, now: i64) {
         if event.event_type == AssistantEventType::Chat {
-            self.state
-                .lock()
-                .expect("warmup lock poisoned")
-                .last_chat_at = now;
+            let mut state = self.state.lock().expect("warmup lock poisoned");
+            state.last_chat_at = now;
+            if let Some(content) = event.content.as_deref() {
+                let content = content.trim();
+                if !content.is_empty() {
+                    state.recent_chats.push_back(content.chars().take(60).collect());
+                    while state.recent_chats.len() > 30 {
+                        state.recent_chats.pop_front();
+                    }
+                }
+            }
         }
     }
 
+    /// 最近 30 条弹幕内容，作为 AI 暖场的直播内容上下文
+    pub fn recent_chats(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("warmup lock poisoned")
+            .recent_chats
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     pub fn tick(&self, config: &AssistantConfig, online: u64, now: i64) -> Option<WarmupTrigger> {
-        if !config.warmup_enabled {
+        // 机械暖场与 AI 暖场互斥，至少一路启用才会调度
+        if !config.warmup_mechanical_enabled && !config.warmup_ai_enabled {
             return None;
         }
         let mut state = self.state.lock().expect("warmup lock poisoned");
@@ -173,6 +194,25 @@ impl AudienceEngine {
                 .then_with(|| a.nickname.cmp(&b.nickname))
         });
         records
+    }
+
+    /// 按抖音 ID 删除观众记录，返回删除条数
+    pub fn remove(&self, user_ids: &[String]) -> usize {
+        let mut records = self.records.write().expect("audience lock poisoned");
+        let mut removed = 0;
+        for id in user_ids {
+            if records.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn clear(&self) {
+        self.records
+            .write()
+            .expect("audience lock poisoned")
+            .clear();
     }
 
     pub fn record_event(&self, event: &AssistantEvent, now: i64) -> Option<AudienceUpdate> {
@@ -423,7 +463,7 @@ mod tests {
     fn warmup_requires_idle_time_and_has_hourly_limit() {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
-            warmup_enabled: true,
+            warmup_mechanical_enabled: true,
             warmup_idle_sec: 90,
             ..AssistantConfig::default()
         };
@@ -437,7 +477,7 @@ mod tests {
     fn low_viewer_mode_uses_shorter_delay() {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
-            warmup_enabled: true,
+            warmup_mechanical_enabled: true,
             warmup_low_viewer_sec: 45,
             ..AssistantConfig::default()
         };
