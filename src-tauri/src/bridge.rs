@@ -43,6 +43,13 @@ pub struct DecodedFrame {
     pub tab_id: i32,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindRequest {
+    pub room_url: String,
+    pub page_url: Option<String>,
+}
+
 impl DecodedFrame {
     fn new(frame: FrameEnvelope, decoded: DecodeResult) -> Self {
         Self {
@@ -138,6 +145,7 @@ impl BridgeService {
                 .route("/v1/health", get(health))
                 .route("/v1/frames", post(receive_frame))
                 .route("/v1/page", post(receive_page))
+                .route("/v1/bind", post(bind_room))
                 .route("/v1/commands", get(take_command))
                 .route("/v1/results", post(receive_result))
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -161,6 +169,34 @@ impl BridgeService {
         let room_id = normalize_room_id(input)?;
         *self.room_id.write().map_err(|error| error.to_string())? = room_id.clone();
         Ok(room_id)
+    }
+
+    /// 帧里携带的真实房间号：优先取事件里的 room_id，其次 WebSocket 地址里的 room_id。
+    fn frame_room_id(events: &[protocol::AssistantEvent], socket_url: &str) -> String {
+        for event in events {
+            if !event.room_id.is_empty() && event.room_id != "0" {
+                return event.room_id.clone();
+            }
+        }
+        protocol::room_id_from_url(socket_url)
+    }
+
+    /**
+     * 自动识别真实房间号并切换绑定。
+     * 只在这些情况下生效：帧里解析出 15 位以上的纯数字房间号，且当前绑定是
+     * 短号/链接（<15 位）——即用户从地址栏复制的内容。已绑定长号时保持严格匹配，
+     * 避免误连到其他房间；未绑定时不自动绑，避免绕过手动确认。
+     */
+    pub fn adopt_detected_room(&self, source: &str) -> bool {
+        let mut bound = match self.room_id.write() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        if !should_adopt_room(&bound, source) {
+            return false;
+        }
+        *bound = source.to_owned();
+        true
     }
 
     fn accepts(&self, event: &protocol::AssistantEvent, frame: &FrameEnvelope) -> bool {
@@ -223,6 +259,14 @@ impl BridgeService {
     }
 }
 
+fn should_adopt_room(bound: &str, source: &str) -> bool {
+    !bound.is_empty()
+        && bound.len() < 15
+        && source.len() >= 15
+        && bound != source
+        && source.chars().all(|character| character.is_ascii_digit())
+}
+
 fn normalize_room_id(input: &str) -> Result<String, String> {
     let text = input.trim();
     if text.chars().all(|character| character.is_ascii_digit()) && text.len() >= 5 {
@@ -261,6 +305,13 @@ async fn receive_frame(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut decoded =
         protocol::decode_frame(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let frame_room = BridgeService::frame_room_id(&decoded.events, &frame.socket_url);
+    if !frame_room.is_empty() && service.adopt_detected_room(&frame_room) {
+        let _ = service.app.emit(
+            "assistant-room-detected",
+            serde_json::json!({ "roomId": frame_room }),
+        );
+    }
     decoded
         .events
         .retain(|event| service.accepts(event, &frame));
@@ -282,6 +333,39 @@ async fn receive_page(
         .emit("assistant-page", page)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// 扩展「链接直播间」：更新桥接房间过滤 + 助手配置持久化 + 通知前端绑定框。
+async fn bind_room(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+    Json(payload): Json<BindRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&service, &headers)?;
+    let room_url = payload.room_url.trim().to_owned();
+    if room_url.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let room_id = service
+        .set_room_url(&room_url)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(state) = service.app.try_state::<AppState>() {
+        let mut config = state.assistant.config();
+        config.room_url = room_url.clone();
+        if let Ok(value) = serde_json::to_value(&config) {
+            let _ = state.repository.save_json_setting("assistant_config", &value);
+        }
+        state.assistant.update_config(config);
+    }
+    let _ = service.app.emit(
+        "assistant-room-bound",
+        serde_json::json!({
+            "roomUrl": room_url,
+            "roomId": room_id,
+            "pageUrl": payload.page_url.unwrap_or_default(),
+        }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "roomId": room_id })))
 }
 
 async fn take_command(
@@ -365,4 +449,43 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_adopt_room;
+
+    #[test]
+    fn adopts_when_bound_is_short_id() {
+        assert!(should_adopt_room("109993403832", "7705394009933794088"));
+    }
+
+    #[test]
+    fn adopts_when_bound_is_longer_short_id() {
+        assert!(should_adopt_room("580228156772", "7705394009933794088"));
+    }
+
+    #[test]
+    fn rejects_when_bound_is_already_long_id() {
+        // 已绑定真实房间号时保持严格匹配，不自动切换
+        assert!(!should_adopt_room("7705394009933794088", "7711111111111111111"));
+    }
+
+    #[test]
+    fn rejects_when_bound_is_empty() {
+        // 未绑定时不自动绑，避免绕过手动确认
+        assert!(!should_adopt_room("", "7705394009933794088"));
+    }
+
+    #[test]
+    fn rejects_short_or_non_digit_source() {
+        assert!(!should_adopt_room("109993403832", "12345"));
+        assert!(!should_adopt_room("109993403832", "77053940099337abc88"));
+        assert!(!should_adopt_room("109993403832", ""));
+    }
+
+    #[test]
+    fn rejects_same_source() {
+        assert!(!should_adopt_room("7705394009933794088", "7705394009933794088"));
+    }
 }

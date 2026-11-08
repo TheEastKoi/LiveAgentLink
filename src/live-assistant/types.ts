@@ -87,6 +87,8 @@ export interface AssistantConfig {
   aiTtsEnabled: boolean;
   mechanicalTtsEnabled: boolean;
   readAllChat: boolean;
+  /** 弹幕播报最大频率（条/分钟），0 表示不限制 */
+  readRatePerMin: number;
   warmupEnabled: boolean;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
@@ -134,6 +136,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     aiTtsEnabled: true,
     mechanicalTtsEnabled: true,
     readAllChat: false,
+    readRatePerMin: 0,
     warmupEnabled: false,
     warmupIdleSec: 90,
     warmupLowViewerThreshold: 10,

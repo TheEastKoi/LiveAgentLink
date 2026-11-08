@@ -110,6 +110,8 @@ pub struct AssistantConfig {
     pub ai_tts_enabled: bool,
     pub mechanical_tts_enabled: bool,
     pub read_all_chat: bool,
+    /// 弹幕播报最大频率（条/分钟），0 表示不限制
+    pub read_rate_per_min: usize,
     pub warmup_enabled: bool,
     pub warmup_idle_sec: u64,
     pub warmup_low_viewer_threshold: u64,
@@ -158,6 +160,7 @@ impl Default for AssistantConfig {
             ai_tts_enabled: true,
             mechanical_tts_enabled: true,
             read_all_chat: false,
+            read_rate_per_min: 0,
             warmup_enabled: false,
             warmup_idle_sec: 90,
             warmup_low_viewer_threshold: 10,
@@ -258,6 +261,12 @@ struct RateState {
     sequence: HashMap<String, usize>,
     echoes: VecDeque<(String, i64)>,
     seen: HashSet<String>,
+    /// 弹幕播报去重：规范化内容 → 上次播报时间
+    read_dedup: HashMap<String, i64>,
+    /// 弹幕播报限速：最近一分钟内实际播报的时间戳
+    read_times: VecDeque<i64>,
+    /// 点赞聚合：user_id → (窗口内累计次数, 窗口起始, 本窗口是否已统一回复过)
+    like_windows: HashMap<String, (u64, i64, bool)>,
 }
 
 pub struct AssistantEngine {
@@ -385,7 +394,6 @@ impl AssistantEngine {
     pub fn should_read_chat(&self, event: &AssistantEvent, now_ms: i64) -> bool {
         let config = self.config();
         if !config.read_all_chat
-            || !config.tts_enabled
             || event.event_type != AssistantEventType::Chat
             || event
                 .content
@@ -396,8 +404,47 @@ impl AssistantEngine {
         {
             return false;
         }
-        let state = self.state.lock().expect("assistant state lock poisoned");
-        eligible(event, &config, &state, now_ms)
+        let mut state = self.state.lock().expect("assistant state lock poisoned");
+        if !eligible(event, &config, &state, now_ms) {
+            return false;
+        }
+        // 重复内容去重：30 秒内相同弹幕只读一条（防刷屏复读）
+        let key: String = event
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        if !key.is_empty()
+            && state
+                .read_dedup
+                .get(&key)
+                .is_some_and(|&at| now_ms - at < 30_000)
+        {
+            return false;
+        }
+        // 播报频率限制：滑动一分钟窗口内不超过 read_rate_per_min 条（0 为不限制）
+        let limit = config.read_rate_per_min;
+        if limit > 0 {
+            while state
+                .read_times
+                .front()
+                .is_some_and(|&at| now_ms - at >= 60_000)
+            {
+                state.read_times.pop_front();
+            }
+            if state.read_times.len() >= limit {
+                return false;
+            }
+            state.read_times.push_back(now_ms);
+        }
+        if !key.is_empty() {
+            if state.read_dedup.len() > 64 {
+                state.read_dedup.retain(|_, &mut at| now_ms - at < 30_000);
+            }
+            state.read_dedup.insert(key, now_ms);
+        }
+        true
     }
 
     pub async fn reply_with_ai(&self, event: &AssistantEvent) -> Result<(ReplyPlan, u64), String> {
@@ -513,6 +560,9 @@ fn prune_state(state: &mut RateState, now: i64) {
     state
         .echoes
         .retain(|(_, timestamp)| now - timestamp < 60_000);
+    state
+        .like_windows
+        .retain(|_, (_, start, _)| now - *start < 120_000);
 }
 
 fn check_limit(
@@ -780,11 +830,45 @@ fn plan_event_with(
         return result;
     }
     let user_id = event_user_id(event);
+    // 点赞聚合：同一观众 30 秒窗口内的多次点赞合并计数，规则只触发一次（统一报），
+    // 触发后本窗口不再重复；事件上的 count 改写为累计值，模板 {count} 可用。
+    const LIKE_WINDOW_MS: i64 = 30_000;
+    let aggregated_event;
+    let event = if event.event_type == AssistantEventType::Like {
+        let entry = state
+            .like_windows
+            .entry(user_id.clone())
+            .or_insert((0, now, false));
+        if now - entry.1 > LIKE_WINDOW_MS {
+            *entry = (0, now, false);
+        }
+        entry.0 += event.like.as_ref().map(|like| like.count.max(1)).unwrap_or(1);
+        aggregated_event = {
+            let mut cloned = event.clone();
+            if let Some(like) = cloned.like.as_mut() {
+                like.count = entry.0;
+            }
+            cloned
+        };
+        &aggregated_event
+    } else {
+        event
+    };
     for rule in &config.rules {
         if result.plans.len() >= config.max_rules_per_event.max(1) {
             break;
         }
         if !rule_matches(rule, event) {
+            continue;
+        }
+        if event.event_type == AssistantEventType::Like
+            && state
+                .like_windows
+                .get(&user_id)
+                .map(|entry| entry.2)
+                .unwrap_or(false)
+        {
+            // 本窗口已统一回复过该观众的点赞，跳过
             continue;
         }
         if let Some(reason) = check_limit(state, config, Some(rule), &user_id, now) {
@@ -807,6 +891,11 @@ fn plan_event_with(
         let text = render_template(&rule.replies[index], event, now);
         let text: String = text.chars().take(config.max_reply_chars).collect();
         reserve(state, config, Some(rule), &user_id, now);
+        if event.event_type == AssistantEventType::Like {
+            if let Some(entry) = state.like_windows.get_mut(&user_id) {
+                entry.2 = true;
+            }
+        }
         result.plans.push(ReplyPlan {
             rule_id: rule.id.clone(),
             rule_name: rule.name.clone(),
@@ -908,7 +997,7 @@ async fn generate_ai(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::AssistantUser;
+    use crate::protocol::{AssistantUser, LikeInfo};
 
     fn event(content: &str) -> AssistantEvent {
         AssistantEvent {
@@ -1064,5 +1153,89 @@ mod tests {
         assert!(!engine.should_read_chat(&empty, now_ms()));
         empty.content = Some("多少钱".to_owned());
         assert!(!engine.should_read_chat(&empty, now_ms()));
+    }
+
+    #[test]
+    fn read_all_chat_dedupes_repeated_content_within_window() {
+        let mut config = config();
+        config.read_all_chat = true;
+        let engine = AssistantEngine::new(config);
+        assert!(engine.should_read_chat(&event("主播好"), now_ms()));
+        assert!(!engine.should_read_chat(&event("主播好"), now_ms()));
+        assert!(engine.should_read_chat(&event("几点下播"), now_ms()));
+    }
+
+    #[test]
+    fn read_all_chat_respects_rate_limit() {
+        let mut config = config();
+        config.read_all_chat = true;
+        config.read_rate_per_min = 1;
+        let engine = AssistantEngine::new(config);
+        assert!(engine.should_read_chat(&event("第一条"), now_ms()));
+        assert!(!engine.should_read_chat(&event("第二条"), now_ms()));
+    }
+
+    fn like_event(count: u64) -> AssistantEvent {
+        AssistantEvent {
+            id: format!("like:{count}"),
+            event_type: AssistantEventType::Like,
+            method: "WebcastLikeMessage".to_owned(),
+            ts: now_ms(),
+            room_id: "12345".to_owned(),
+            user: Some(AssistantUser {
+                id: "u1".to_owned(),
+                nickname: "小明".to_owned(),
+                avatar: String::new(),
+                level: 1,
+                follow_status: 0,
+                fans_club: None,
+            }),
+            content: None,
+            can_reply: true,
+            gift: None,
+            member: None,
+            like: Some(LikeInfo { count, total: count }),
+            stats: None,
+            control_status: None,
+        }
+    }
+
+    #[test]
+    fn like_events_aggregate_per_user_within_window() {
+        let mut config = config();
+        config.reply_cooldown_ms = 0;
+        config.max_replies_per_min = 0;
+        config.max_replies_per_user_per_min = 0;
+        config.rules[0].scope = RuleScope::Like;
+        config.rules[0].match_mode = MatchMode::Any;
+        config.rules[0].patterns = vec![];
+        config.rules[0].cooldown_sec = 0;
+        config.rules[0].max_per_min = 0;
+        config.rules[0].min_like_count = 1;
+        config.rules[0].replies = vec!["谢谢 {nickname} 的 {count} 次点赞".to_owned()];
+        let mut state = RateState::default();
+        let base = now_ms();
+
+        // 同一观众 30 秒内连续点赞：累计进模板，但只回复一次
+        let first = plan_event_with(&config, &mut state, &like_event(1), base);
+        assert_eq!(first.plans.len(), 1);
+        assert_eq!(first.plans[0].text, "谢谢 小明 的 1 次点赞");
+        let second = plan_event_with(&config, &mut state, &like_event(1), base + 10_000);
+        assert!(second.plans.is_empty());
+
+        // 超过 30 秒窗口后再次点赞，重新触发一次
+        let third = plan_event_with(&config, &mut state, &like_event(1), base + 40_000);
+        assert_eq!(third.plans.len(), 1);
+
+        // 窗口内累计次数达到 min_like_count 才触发：阈值 3 时前两次不报
+        let mut state = RateState::default();
+        config.rules[0].min_like_count = 3;
+        let base = now_ms();
+        assert!(plan_event_with(&config, &mut state, &like_event(1), base)
+            .plans
+            .is_empty());
+        let reached = plan_event_with(&config, &mut state, &like_event(2), base + 10_000);
+        assert_eq!(reached.plans.len(), 1);
+        assert_eq!(reached.plans[0].text, "谢谢 小明 的 3 次点赞");
     }
 }

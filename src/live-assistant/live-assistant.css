@@ -41,6 +41,16 @@
 .setup-steps code { color: #6074b5; }
 .page-input-status { padding: 9px; border-radius: 7px; background: #f8f5ef; color: #a18b66; font-size: 9px; text-align: center; }
 .page-input-status.ok { background: #edf8f3; color: #4b9278; }
+.bind-status { display: grid; grid-template-columns: 8px 1fr; column-gap: 9px; align-items: center; margin-top: 12px; padding: 11px 13px; border-radius: 9px; background: #f8f5ef; }
+.bind-status .bind-dot { grid-row: 1 / 3; width: 8px; height: 8px; border-radius: 50%; background: #d3b78a; }
+.bind-status.bound { background: #f0f4fd; }
+.bind-status.bound .bind-dot { background: #7c9ae8; }
+.bind-status.online { background: #edf8f3; }
+.bind-status.online .bind-dot { background: #40b98b; box-shadow: 0 0 0 4px #dcf3ea; }
+.bind-status-text strong { display: block; color: #a18b66; font-size: 11px; }
+.bind-status.bound .bind-status-text strong { color: #5676c9; }
+.bind-status.online .bind-status-text strong { color: #338c6c; }
+.bind-status-text small { display: block; margin-top: 4px; overflow: hidden; color: #9aa5b7; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .simulation-buttons { display: grid; grid-template-columns: repeat(3,1fr); gap: 4px; }
 .simulation-buttons .el-button { width: 100%; margin: 0; padding-inline: 6px; }
 .assistant-rule-list { padding: 0 18px 12px; }

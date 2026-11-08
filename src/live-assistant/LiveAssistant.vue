@@ -57,7 +57,11 @@ const pageTitle = ref("");
 const pageHasInput = ref(false);
 const eventFilter = ref<"all" | AssistantEvent["type"]>("all");
 const clock = ref(Date.now());
-let frameChain: Promise<void> = Promise.resolve();
+let frameDrainRunning = false;
+let pendingFrames: DecodedFrame[] = [];
+let lastAudienceRefresh = 0;
+/** 积压帧超过该值时丢弃最旧的，只保留最新（大主播直播间事件洪泛保护） */
+const FRAME_BACKLOG_LIMIT = 5;
 let saveTimer = 0;
 let clockTimer = 0;
 let warmupTimer = 0;
@@ -65,6 +69,8 @@ let unlistenFrame: UnlistenFn | undefined;
 let unlistenPage: UnlistenFn | undefined;
 let unlistenResult: UnlistenFn | undefined;
 let unlistenTts: UnlistenFn | undefined;
+let unlistenRoom: UnlistenFn | undefined;
+let unlistenBound: UnlistenFn | undefined;
 
 const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
 const filteredEvents = computed(() =>
@@ -72,7 +78,7 @@ const filteredEvents = computed(() =>
 );
 const activeRules = computed(() => config.value.rules.filter((rule) => rule.enabled).length);
 const speechQueue = new SpeechQueue({
-  onStart: () => {},
+  onStart: (text) => addRecord("info", "TTS 播报", text),
   onIdle: () => {},
   onError: (message) => addRecord("error", "TTS 播报失败", message),
 });
@@ -123,13 +129,6 @@ function eventText(event: AssistantEvent): string {
 
 async function processEvent(event: AssistantEvent, tabId: number, simulated = false): Promise<void> {
   currentTabId.value = tabId || currentTabId.value;
-  events.value.unshift(event);
-  if (events.value.length > 200) events.value.length = 200;
-  if (event.stats) {
-    online.value = event.stats.online || online.value;
-    cumulative.value = event.stats.cumulative || cumulative.value;
-  }
-  if (event.controlStatus === 0) addRecord("event", "直播控制", "检测到直播结束状态");
   try {
     const result = await api.processAssistantEvent(event, tabId, simulated);
     tokenUsed.value = result.tokenUsed;
@@ -137,21 +136,77 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
       addRecord(record.status, record.ruleName, record.text || record.detail);
       if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
     }
-    audience.value = await api.listAudience();
+    void refreshAudienceThrottled();
   } catch (error) {
     addRecord("error", "事件处理失败", String(error));
   }
 }
 
-function processFrame(frame: DecodedFrame): Promise<void> {
+/** 观众列表刷新限流：事件洪泛时不允许每个事件都跑一次 IPC */
+async function refreshAudienceThrottled(): Promise<void> {
+  const now = Date.now();
+  if (now - lastAudienceRefresh < 3000) return;
+  lastAudienceRefresh = now;
+  try {
+    audience.value = await api.listAudience();
+  } catch {
+    // 观众列表刷新失败不阻塞事件流
+  }
+}
+
+function mergeFrames(frames: DecodedFrame[]): DecodedFrame {
+  const latest = frames[frames.length - 1];
+  return {
+    ...latest,
+    events: frames.flatMap((frame) => frame.events),
+    unknown: frames.flatMap((frame) => frame.unknown),
+  };
+}
+
+/** 帧消费主循环：把积压帧合并成批次串行处理；单帧异常不会终止整个管道 */
+async function drainFrames(): Promise<void> {
+  frameDrainRunning = true;
+  try {
+    while (pendingFrames.length) {
+      let batch = pendingFrames;
+      pendingFrames = [];
+      if (batch.length > FRAME_BACKLOG_LIMIT) {
+        const dropped = batch.length - 2;
+        batch = batch.slice(-2);
+        addRecord("warning", "事件洪泛保护", `直播间事件过多，已丢弃 ${dropped} 个积压帧，仅处理最新`);
+      }
+      try {
+        await processFrame(mergeFrames(batch));
+      } catch (error) {
+        addRecord("error", "帧处理失败", String(error));
+      }
+    }
+  } finally {
+    frameDrainRunning = false;
+  }
+}
+
+async function processFrame(frame: DecodedFrame): Promise<void> {
   pageTitle.value = frame.title;
   currentTabId.value = frame.tabId;
   if (frame.events.length) lastFrameAt.value = Date.now();
   for (const method of frame.unknown) addRecord("warning", "未知协议消息已跳过", method);
-  return frame.events.reduce(
-    (chain, event) => chain.then(() => processEvent(event, frame.tabId)),
-    Promise.resolve(),
-  );
+  // 超过 20 秒的过期事件直接丢弃：后端反正也会按过期拒绝，没必要再花 IPC 往返
+  const fresh = frame.events.filter((event) => event.ts > 0 && Date.now() - event.ts <= 20_000);
+  if (!fresh.length) return;
+  // 整帧一次性插入，只触发一次响应式更新（逐条 unshift 在洪泛时会把界面刷死）
+  events.value = [...fresh.reverse(), ...events.value].slice(0, 200);
+  const statsEvent = [...fresh].reverse().find((event) => event.stats);
+  if (statsEvent?.stats) {
+    online.value = statsEvent.stats.online || online.value;
+    cumulative.value = statsEvent.stats.cumulative || cumulative.value;
+  }
+  if (fresh.some((event) => event.controlStatus === 0)) {
+    addRecord("event", "直播控制", "检测到直播结束状态");
+  }
+  for (const event of fresh) {
+    await processEvent(event, frame.tabId);
+  }
 }
 
 function simulate(type: AssistantEvent["type"]): void {
@@ -170,6 +225,7 @@ function simulate(type: AssistantEvent["type"]): void {
     stats: null,
     controlStatus: null,
   };
+  events.value = [event, ...events.value].slice(0, 200);
   void processEvent(event, currentTabId.value, true);
 }
 
@@ -318,7 +374,8 @@ onMounted(async () => {
     config.value = { ...createDefaultAssistantConfig(), ...(saved as AssistantConfig) };
     ready.value = true;
     unlistenFrame = await listen<DecodedFrame>("assistant-events", (event) => {
-      frameChain = frameChain.then(() => processFrame(event.payload));
+      pendingFrames.push(event.payload);
+      if (!frameDrainRunning) void drainFrames();
     });
     unlistenPage = await listen<PageEnvelope>("assistant-page", (event) => {
       pageTitle.value = event.payload.title;
@@ -330,6 +387,22 @@ onMounted(async () => {
       else addRecord("error", "公屏回复 · 发送失败", event.payload.error || "未知错误");
     });
     unlistenTts = await listen<string>("assistant-tts", (event) => speechQueue.enqueue(event.payload));
+    unlistenRoom = await listen<{ roomId: string }>("assistant-room-detected", (event) => {
+      const roomId = event.payload?.roomId;
+      if (!roomId) return;
+      // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
+      config.value.roomUrl = `https://live.douyin.com/${roomId}`;
+      addRecord("info", "已自动识别真实房间号", `绑定已切换到 ${roomId}，无需手动换算`);
+      ElMessage.success(`已自动识别真实房间号并更新绑定：${roomId}`);
+    });
+    unlistenBound = await listen<{ roomUrl: string }>("assistant-room-bound", (event) => {
+      const roomUrl = event.payload?.roomUrl;
+      if (!roomUrl) return;
+      // 扩展「链接直播间」：桥接已更新绑定并持久化，这里只同步绑定框（deep watch 会再次保存，值一致）
+      config.value.roomUrl = roomUrl;
+      addRecord("info", "已从扩展链接直播间", `绑定已更新为 ${roomUrl}`);
+      ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
+    });
     clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
   } catch (error) {
@@ -346,27 +419,25 @@ onBeforeUnmount(() => {
   unlistenPage?.();
   unlistenResult?.();
   unlistenTts?.();
+  unlistenRoom?.();
+  unlistenBound?.();
 });
 </script>
 
 <template>
   <div class="assistant-shell">
-    <div class="assistant-summary">
-      <div class="assistant-connection" :class="{ online: connected }"><span /><strong>{{ connected ? "真实直播间已连接" : "等待直播间事件" }}</strong><small>{{ pageTitle || "请先安装扩展并打开绑定的直播间" }}</small></div>
-      <div class="assistant-switches"><label>演练模式 <el-switch :model-value="rehearsal" @change="emit('update:rehearsal', Boolean($event))" /></label><label>TTS <el-switch v-model="config.ttsEnabled" /></label></div>
-    </div>
     <div class="assistant-section-tabs"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button><span>{{ activeRules }} 条规则启用</span></div>
 
     <template v-if="section === 'live'">
       <div class="assistant-stats"><div><span>在线观众</span><strong>{{ fmtNumber(online) }}</strong></div><div><span>累计观看</span><strong>{{ fmtNumber(cumulative) }}</strong></div><div><span>收到事件</span><strong>{{ events.length }}</strong></div><div><span>已回复</span><strong>{{ replied }}</strong></div></div>
       <div class="assistant-live-grid">
         <section class="panel assistant-events-panel">
-          <div class="panel-header"><div><h2 class="panel-title">实时弹幕流</h2><p class="panel-subtitle">只处理绑定的我的直播间，超过 20 秒的旧消息不会自动回复</p></div><div class="stream-controls"><el-switch v-model="config.readAllChat" active-text="AI弹幕播报" /><el-select v-model="eventFilter" size="small" style="width: 112px"><el-option value="all" label="全部事件" /><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /></el-select><el-button size="small" @click="exportEvents">导出 CSV</el-button></div></div>
+          <div class="panel-header"><div><h2 class="panel-title">实时弹幕流</h2><p class="panel-subtitle">只处理绑定的我的直播间，超过 20 秒的旧消息不会自动回复</p></div><div class="stream-controls"><el-switch v-model="config.readAllChat" active-text="弹幕播报" /><el-select v-model="config.readRatePerMin" size="small" style="width: 136px" :disabled="!config.readAllChat"><el-option :value="0" label="播报不限速" /><el-option :value="10" label="每分钟最多 10 条" /><el-option :value="20" label="每分钟最多 20 条" /><el-option :value="30" label="每分钟最多 30 条" /><el-option :value="60" label="每分钟最多 60 条" /></el-select><el-select v-model="eventFilter" size="small" style="width: 112px"><el-option value="all" label="全部事件" /><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /></el-select><el-button size="small" @click="exportEvents">导出 CSV</el-button></div></div>
           <div v-if="filteredEvents.length" class="assistant-event-list"><div v-for="event in filteredEvents" :key="event.id" class="assistant-event" :class="`type-${event.type}`"><span class="event-time">{{ fmtClock(event.ts) }}</span><div class="event-avatar">{{ event.user?.nickname?.slice(0, 1) || "间" }}</div><div><div class="event-user"><strong>{{ event.user?.nickname || "直播间" }}</strong><span>{{ event.type }}</span></div><p>{{ eventText(event) }}</p></div></div></div>
           <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证规则</p></div>
         </section>
         <aside class="assistant-side">
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="https://live.douyin.com/房间号" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框" }}</div></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: connected }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ config.roomUrl ? (connected ? '已绑定 · 已连接' : '已绑定 · 未连接') : '未连接' }}</strong><small>{{ config.roomUrl ? `当前绑定：${config.roomUrl}` : '在上方输入链接点绑定，或在扩展弹窗点「链接直播间」' }}</small></div></div><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框" }}</div></div></section>
           <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实规则、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
         </aside>
       </div>

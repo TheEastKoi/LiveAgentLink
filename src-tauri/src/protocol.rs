@@ -381,6 +381,155 @@ fn normalize_user(user: Option<&User>) -> Option<AssistantUser> {
     })
 }
 
+/// 把用户昵称转换成适合 TTS 朗读的形式。
+///
+/// 规则：
+/// 1. 去掉 emoji 和符号（TTS 读不出或读错），字母/汉字/数字保留；
+/// 2. 中英文、数字切换处插入空格断词，避免粘连误读（如 `Alex大鱼` → `Alex 大鱼`）；
+/// 3. 系统生成的「用户 + 长数字」匿名昵称（读数字无意义且冗长）→ 「这位观众」；
+/// 4. 有效字符超过 8 个 → 截断并加「等」，控制播报时长。
+pub fn tts_nickname(raw: &str) -> String {
+    fn class(character: char) -> u8 {
+        if character.is_ascii_alphabetic() {
+            1
+        } else if character.is_ascii_digit() {
+            2
+        } else {
+            0 // CJK 及其他字母文字
+        }
+    }
+    let normalized: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let compact: String = normalized.split_whitespace().collect::<Vec<_>>().join("");
+    if compact.is_empty() {
+        return "这位观众".to_owned();
+    }
+    let digits = compact.trim_start_matches("用户");
+    if !digits.is_empty()
+        && digits.len() < compact.len()
+        && digits.chars().all(|character| character.is_ascii_digit())
+        && digits.chars().count() >= 5
+    {
+        return "这位观众".to_owned();
+    }
+    const SEPARATOR: u8 = 3;
+    let mut output = String::new();
+    let mut previous: Option<u8> = None;
+    let mut count = 0usize;
+    for character in raw.chars() {
+        let current = if character.is_alphanumeric() {
+            class(character)
+        } else {
+            SEPARATOR
+        };
+        if current == SEPARATOR {
+            previous = Some(SEPARATOR);
+            continue;
+        }
+        if previous.is_some_and(|value| value != current) {
+            output.push(' ');
+        }
+        previous = Some(current);
+        count += 1;
+        if count > 8 {
+            output.push_str(" 等");
+            break;
+        }
+        output.push(character);
+    }
+    let output = output.trim();
+    if output.is_empty() {
+        "这位观众".to_owned()
+    } else {
+        output.to_owned()
+    }
+}
+
+/// 把弹幕内容清理成适合 TTS 朗读的文本。
+///
+/// 规则：
+/// 1. 去掉方括号表情码（抖音小表情是 `[捂脸]`/`【比心】` 这种形式，整组丢弃，不读表情名）；
+/// 2. 去掉 emoji 和符号（保留汉字/字母/数字与常用标点，URL 这类 ASCII 文本可正常读）；
+/// 3. 同一字符连续出现超过 3 次时截断为 3 个（防 "666666"、刷屏复读拉长播报）；
+/// 4. 清理后为空（整句都是表情）时返回空串，调用方应跳过播报。
+pub fn tts_content(raw: &str) -> String {
+    fn readable(character: char) -> bool {
+        character.is_alphanumeric()
+            || character.is_ascii_punctuation()
+            || character == ' '
+            || matches!(
+                character,
+                '，' | '。' | '！' | '？' | '、' | '；' | '：' | '…' | '—' | '～'
+                    | '「' | '」' | '『' | '』' | '（' | '）' | '《' | '》' | '·'
+            )
+    }
+    // 第一遍：整组丢掉方括号表情码（`[捂脸]`、`【比心】`），里面的表情名不读出来。
+    // 判定：括号内容 1~8 个字符、不含字母/数字/空格，视为表情码；否则原样保留
+    // （ readable() 后续仍会丢掉括号本身，但内容会正常朗读）。
+    let mut stage1 = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let open = chars[index];
+        let close = if open == '[' {
+            Some(']')
+        } else if open == '【' {
+            Some('】')
+        } else {
+            None
+        };
+        if let Some(close) = close {
+            let mut end = index + 1;
+            while end < chars.len() && chars[end] != close && end - index <= 9 {
+                end += 1;
+            }
+            let inner = &chars[index + 1..end];
+            let is_emoji_code = end < chars.len()
+                && chars[end] == close
+                && !inner.is_empty()
+                && inner.len() <= 8
+                && inner
+                    .iter()
+                    .all(|character| !character.is_ascii_alphanumeric() && *character != ' ');
+            if is_emoji_code {
+                index = end + 1;
+                continue;
+            }
+        }
+        stage1.push(open);
+        index += 1;
+    }
+    let mut output = String::new();
+    let mut previous: Option<char> = None;
+    let mut run = 0usize;
+    for character in stage1.chars() {
+        if !readable(character) {
+            previous = None;
+            run = 0;
+            continue;
+        }
+        if previous == Some(character) {
+            run += 1;
+            if run > 2 {
+                continue;
+            }
+        } else {
+            previous = Some(character);
+            run = 0;
+        }
+        output.push(character);
+    }
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn event(
     method: &str,
     common: Option<&Common>,
@@ -789,5 +938,57 @@ mod tests {
             "12345"
         );
         assert_eq!(room_id_from_url("wss://example/ws"), "");
+    }
+
+    #[test]
+    fn tts_nickname_handles_mixed_scripts() {
+        assert_eq!(tts_nickname("Alex大鱼"), "Alex 大鱼");
+        assert_eq!(tts_nickname("版本不操心v2"), "版本不操心 v 2");
+        assert_eq!(tts_nickname("用户520快乐"), "用户 520 快乐");
+        assert_eq!(tts_nickname("Big🐟Fish!!"), "Big Fish");
+    }
+
+    #[test]
+    fn tts_nickname_handles_anonymous_and_long_names() {
+        assert_eq!(tts_nickname("用户9710801669204"), "这位观众");
+        assert_eq!(tts_nickname(""), "这位观众");
+        assert_eq!(tts_nickname("🎉🎉"), "这位观众");
+        assert_eq!(
+            tts_nickname("这是一个特别特别长的昵称"),
+            "这是一个特别特别 等"
+        );
+        assert_eq!(tts_nickname("鑫鹏"), "鑫鹏");
+    }
+
+    #[test]
+    fn tts_content_strips_emojis_and_symbols() {
+        assert_eq!(tts_content("外星人👽👽👽"), "外星人");
+        assert_eq!(tts_content("好👍的🎉"), "好的");
+        assert_eq!(tts_content("👽👽👽"), "");
+        assert_eq!(tts_content("来看★直播™"), "来看直播");
+    }
+
+    #[test]
+    fn tts_content_caps_repeated_characters() {
+        assert_eq!(tts_content("哈哈哈哈哈哈哈哈"), "哈哈哈");
+        assert_eq!(tts_content("66666666"), "666");
+        assert_eq!(tts_content("真的吗？？？？？"), "真的吗？？？");
+    }
+
+    #[test]
+    fn tts_content_keeps_punctuation_and_urls() {
+        assert_eq!(tts_content("主播好，几点下播？!"), "主播好，几点下播？!");
+        assert_eq!(tts_content("网址 www.baidu.com/abc"), "网址 www.baidu.com/abc");
+    }
+
+    #[test]
+    fn tts_content_strips_bracket_emoji_codes() {
+        // 抖音小表情是 [捂脸] 这种表情码，整组丢弃，不读表情名
+        assert_eq!(tts_content("隔壁阿伟有钢化[捂脸][捂脸][捂脸][捂脸]"), "隔壁阿伟有钢化");
+        assert_eq!(tts_content("主播好[比心]【玫瑰】"), "主播好");
+        assert_eq!(tts_content("[捂脸][笑哭]"), "");
+        // 方括号里是带字母/数字/空格或超长的内容时不当作表情码，原样保留（括号本就可读）
+        assert_eq!(tts_content("坐标[33,44]"), "坐标[33,44]");
+        assert_eq!(tts_content("这有个[超长超长的括号内容]哦"), "这有个[超长超长的括号内容]哦");
     }
 }

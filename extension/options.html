@@ -13,6 +13,9 @@
       button { width: 100%; margin-top: 8px; padding: 9px; border: 0; border-radius: 7px; background: #5b6ee8; color: white; cursor: pointer; }
       button.secondary { background: #e9eefb; color: #5c6d9e; }
       #status { min-height: 18px; margin-top: 10px; color: #73809a; font-size: 11px; }
+      hr { border: 0; border-top: 1px solid #e3e8f4; margin: 16px 0 4px; }
+      #roomResult { display: none; margin-top: 8px; padding: 8px 10px; border-radius: 7px; background: #eef2ff; font-size: 12px; word-break: break-all; }
+      #roomResult .rid { color: #3347c8; font-weight: bold; font-size: 14px; letter-spacing: 0.5px; }
     </style>
   </head>
   <body>
@@ -25,6 +28,12 @@
     <button id="save">保存设置</button>
     <button id="test" class="secondary" type="button">测试连接</button>
     <div id="status"></div>
+    <hr />
+    <label for="roomQuery">链接直播间</label>
+    <input id="roomQuery" type="text" placeholder="已自动带出当前直播间；也可粘贴其他链接" />
+    <button id="bind" type="button">链接直播间</button>
+    <button id="resolve" class="secondary" type="button">仅获取真实房间号</button>
+    <div id="roomResult"></div>
     <script src="options.js"></script>
   </body>
 </html>

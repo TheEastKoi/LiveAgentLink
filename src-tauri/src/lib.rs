@@ -383,6 +383,8 @@ fn tick_assistant(
         DispatchContext {
             tab_id,
             simulated: false,
+            mechanical_voice_only: false,
+            ai_voice_only: false,
             config: &config,
             settings: &settings,
             state: &state,
@@ -451,6 +453,15 @@ async fn process_assistant_event(
         .integrations
         .record_event(&event, &state.assistant.config());
     state.warmup.on_event(&event, now_ms());
+    let settings = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .clone();
+    let config = state.assistant.config();
+    let mechanical_voice_only = !config.mechanical_enabled && config.mechanical_tts_enabled;
+    let ai_voice_only = !config.ai_enabled && config.ai_tts_enabled;
+    let mut early_records: Vec<AssistantDispatch> = Vec::new();
     if let Some(update) = state.audience.record_event(&event, now_ms()) {
         let audience: std::collections::HashMap<_, _> = state
             .audience
@@ -465,17 +476,34 @@ async fn process_assistant_event(
                 &serde_json::to_value(audience).map_err(|error| error.to_string())?,
             )
             .map_err(|error| error.to_string())?;
-        if update.level_up && state.assistant.config().tts_enabled {
-            let _ = app.emit(
-                "assistant-tts",
-                format!(
-                    "{} 亲密度升到 {} 级 {} 啦",
-                    update.record.nickname, update.record.level, update.record.title
-                ),
-            );
+        if update.level_up && settings.enabled && config.mechanical_enabled {
+            let nickname = protocol::tts_nickname(&update.record.nickname);
+            let nickname: String = nickname.chars().take(12).collect();
+            early_records.push(dispatch_assistant_reply(
+                ReplyPlan {
+                    rule_id: "viewer-level-up".to_owned(),
+                    rule_name: "亲密度升级".to_owned(),
+                    text: format!(
+                        "恭喜{} 和主播亲密度升到 {} 级了",
+                        nickname, update.record.level
+                    ),
+                    user_id: update.record.user_id.clone(),
+                    event_id: event.id.clone(),
+                },
+                DispatchContext {
+                    tab_id,
+                    simulated,
+                    config: &config,
+                    settings: &settings,
+                    state: &state,
+                    bridge: &bridge,
+                    app: &app,
+                    mechanical_voice_only,
+                    ai_voice_only,
+                },
+            ));
         }
     }
-    let config = state.assistant.config();
     if event.event_type == protocol::AssistantEventType::Gift {
         if let (Some(gift), Some(user)) = (&event.gift, &event.user) {
             if config
@@ -486,25 +514,32 @@ async fn process_assistant_event(
             {
                 let _ = app.emit(
                     "assistant-tts",
-                    format!("{} 的点歌已加入优先队列", user.nickname),
+                    format!(
+                        "{} 的点歌已加入优先队列",
+                        protocol::tts_nickname(&user.nickname)
+                    ),
                 );
             }
         }
     }
-    let settings = state
-        .settings
-        .read()
-        .expect("settings lock poisoned")
-        .clone();
     if !settings.enabled {
         return Ok(AssistantProcessResult {
-            records: Vec::new(),
+            records: early_records,
             token_used: state.assistant.tokens(),
         });
     }
     if state.assistant.should_read_chat(&event, now_ms()) {
         if let Some(content) = &event.content {
-            let _ = app.emit("assistant-tts", content.clone());
+            let content = protocol::tts_content(content);
+            if !content.is_empty() {
+                let nickname = event
+                    .user
+                    .as_ref()
+                    .map(|user| protocol::tts_nickname(&user.nickname))
+                    .filter(|nickname| !nickname.is_empty())
+                    .unwrap_or_else(|| "这位观众".to_owned());
+                let _ = app.emit("assistant-tts", format!("{nickname} 说，{content}"));
+            }
         }
     }
     if config.pet_enabled && event.event_type == protocol::AssistantEventType::Chat {
@@ -557,7 +592,12 @@ async fn process_assistant_event(
             token_used: state.assistant.tokens(),
         });
     }
-    if !config.ai_enabled && !config.mechanical_enabled && !simulated {
+    if !config.ai_enabled
+        && !config.mechanical_enabled
+        && !mechanical_voice_only
+        && !ai_voice_only
+        && !simulated
+    {
         return Ok(AssistantProcessResult {
             records: Vec::new(),
             token_used: state.assistant.tokens(),
@@ -597,7 +637,7 @@ async fn process_assistant_event(
             }
         }
     }
-    if config.mechanical_enabled && plans.is_empty() {
+    if (config.mechanical_enabled || mechanical_voice_only) && plans.is_empty() {
         let planned = state.assistant.plan_event(&event, now_ms());
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
             rule_name: "规则限流".to_owned(),
@@ -606,19 +646,20 @@ async fn process_assistant_event(
             detail: reason,
         }));
         plans = planned.plans;
-        if config.ai_enabled
-            && plans.is_empty()
-            && event.event_type == protocol::AssistantEventType::Chat
-        {
-            match state.assistant.reply_with_ai(&event).await {
-                Ok((plan, _)) => plans.push(plan),
-                Err(error) => records.push(AssistantDispatch {
-                    rule_name: "AI 回复".to_owned(),
-                    text: String::new(),
-                    status: "error".to_owned(),
-                    detail: error,
-                }),
-            }
+    }
+    records.extend(early_records);
+    if (config.ai_enabled || ai_voice_only)
+        && plans.is_empty()
+        && event.event_type == protocol::AssistantEventType::Chat
+    {
+        match state.assistant.reply_with_ai(&event).await {
+            Ok((plan, _)) => plans.push(plan),
+            Err(error) => records.push(AssistantDispatch {
+                rule_name: "AI 回复".to_owned(),
+                text: String::new(),
+                status: "error".to_owned(),
+                detail: error,
+            }),
         }
     }
 
@@ -633,6 +674,8 @@ async fn process_assistant_event(
                 state: &state,
                 bridge: &bridge,
                 app: &app,
+                mechanical_voice_only,
+                ai_voice_only,
             },
         ));
     }
@@ -645,6 +688,8 @@ async fn process_assistant_event(
 struct DispatchContext<'a> {
     tab_id: i32,
     simulated: bool,
+    mechanical_voice_only: bool,
+    ai_voice_only: bool,
     config: &'a AssistantConfig,
     settings: &'a AppSettings,
     state: &'a AppState,
@@ -656,21 +701,37 @@ fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> As
     let DispatchContext {
         tab_id,
         simulated,
+        mechanical_voice_only,
+        ai_voice_only,
         config,
         settings,
         state,
         bridge,
         app,
     } = context;
-    state.assistant.note_sent(&plan.text, now_ms());
     state.integrations.record_reply(&plan.text, config);
-    let voice_enabled = if plan.rule_id == "ai" {
+    let is_ai = plan.rule_id == "ai";
+    let voice_enabled = if is_ai {
         config.ai_tts_enabled
     } else {
         config.mechanical_tts_enabled
     };
-    if config.tts_enabled && voice_enabled {
+    if voice_enabled {
         let _ = app.emit("assistant-tts", plan.text.clone());
+    }
+    let voice_only = if is_ai {
+        ai_voice_only
+    } else {
+        mechanical_voice_only
+    };
+    if voice_only {
+        let source = if is_ai { "AI 回复" } else { "机械回复" };
+        return AssistantDispatch {
+            rule_name: plan.rule_name,
+            text: plan.text,
+            status: "info".to_owned(),
+            detail: format!("{source}开关已关闭，仅语音播报，未发送公屏"),
+        };
     }
     if simulated && !settings.rehearsal {
         return AssistantDispatch {
@@ -689,11 +750,14 @@ fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> As
         };
     }
     match bridge.enqueue(tab_id, plan.text.clone()) {
-        Ok(command) => AssistantDispatch {
-            rule_name: plan.rule_name,
-            text: plan.text,
-            status: "queued".to_owned(),
-            detail: format!("已进入发送队列：{}", command.id),
+        Ok(command) => {
+            state.assistant.note_sent(&plan.text, now_ms());
+            AssistantDispatch {
+                rule_name: plan.rule_name,
+                text: plan.text,
+                status: "queued".to_owned(),
+                detail: format!("已进入发送队列：{}", command.id),
+            }
         },
         Err(error) => AssistantDispatch {
             rule_name: plan.rule_name,

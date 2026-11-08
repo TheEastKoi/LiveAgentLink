@@ -449,7 +449,7 @@ onBeforeUnmount(() => {
       </div>
 
       <LiveAssistant
-        v-if="activeTab === 'assistant'"
+        v-show="activeTab === 'assistant'"
         :global-enabled="settings.enabled"
         :rehearsal="settings.rehearsal"
         @update:rehearsal="updateRehearsal"
