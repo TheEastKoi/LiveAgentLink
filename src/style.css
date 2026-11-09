@@ -107,6 +107,10 @@ button {
 .runtime-dot.neutral {
   background: #bdc5d2;
 }
+.runtime-dot.warning {
+  background: #e8a13d;
+  box-shadow: 0 0 7px rgba(232, 161, 61, 0.35);
+}
 .runtime-item small {
   display: block;
   color: #9ba4b5;

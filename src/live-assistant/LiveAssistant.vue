@@ -23,17 +23,16 @@ import { defaultRule, downloadText, fmtClock, fmtNumber, normalizeRoomUrl, split
 const props = defineProps<{ globalEnabled: boolean; rehearsal: boolean }>();
 const emit = defineEmits<{
   "update:rehearsal": [value: boolean];
-  status: [value: { connected: boolean; online: number; tokens: number; replied: number }];
+  status: [value: { connected: boolean; bound: boolean; online: number; tokens: number; replied: number }];
 }>();
 
-const section = ref<"live" | "rules" | "songs" | "games" | "audience" | "integrations" | "settings">("live");
+const section = ref<"live" | "rules" | "songs" | "games" | "audience" | "settings">("live");
 const sections = [
   { id: "live" as const, label: "直播事件" },
   { id: "rules" as const, label: "回复规则" },
+  { id: "audience" as const, label: "观众与暖场" },
   { id: "songs" as const, label: "弹幕点歌" },
   { id: "games" as const, label: "互动玩法" },
-  { id: "audience" as const, label: "观众与暖场" },
-  { id: "integrations" as const, label: "OBS 与桌宠" },
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = ref<AssistantConfig>(createDefaultAssistantConfig());
@@ -157,8 +156,6 @@ function updateAudienceTableHeight(): void {
 const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, lastError: "" });
 const songQuery = ref("晴天");
 const songBusy = ref(false);
-const pets = ref<string[]>([]);
-const integrationMessage = ref("");
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -185,6 +182,7 @@ let unlistenRoom: UnlistenFn | undefined;
 let unlistenBound: UnlistenFn | undefined;
 
 const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
+const bound = computed(() => !!config.value.roomUrl.trim());
 const filteredEvents = computed(() =>
   eventFilter.value === "all" ? events.value : events.value.filter((event) => event.type === eventFilter.value),
 );
@@ -372,36 +370,6 @@ async function skipSong(): Promise<void> {
   }
 }
 
-async function copyBoardUrl(): Promise<void> {
-  await navigator.clipboard.writeText(`${bridge.value.address}/board`);
-  integrationMessage.value = "OBS 浏览器源地址已复制";
-}
-
-async function testPet(): Promise<void> {
-  try {
-    integrationMessage.value = await api.testPet();
-  } catch (error) {
-    integrationMessage.value = String(error);
-  }
-}
-
-async function loadPets(): Promise<void> {
-  try {
-    pets.value = await api.listPets();
-    integrationMessage.value = `读取到 ${pets.value.length} 个桌宠`;
-  } catch (error) {
-    integrationMessage.value = String(error);
-  }
-}
-
-async function testObs(): Promise<void> {
-  try {
-    integrationMessage.value = await api.ensureObsVirtualCamera();
-  } catch (error) {
-    integrationMessage.value = String(error);
-  }
-}
-
 async function runAssistantTick(): Promise<void> {
   try {
     const [result, songs] = await Promise.all([
@@ -468,8 +436,14 @@ function exportConfig(): void {
 }
 
 watch(config, saveConfig, { deep: true });
-watch([connected, online, tokenUsed, replied], () => {
-  emit("status", { connected: connected.value, online: online.value, tokens: tokenUsed.value, replied: replied.value });
+watch([connected, bound, online, tokenUsed, replied], () => {
+  emit("status", {
+    connected: connected.value,
+    bound: bound.value,
+    online: online.value,
+    tokens: tokenUsed.value,
+    replied: replied.value,
+  });
 });
 
 onMounted(async () => {
@@ -586,15 +560,6 @@ onBeforeUnmount(() => {
         </div>
         <section class="panel audience-panel" ref="audiencePanelEl"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">共 {{ audienceTotal }} 人</span></div><div class="audience-toolbar"><div class="audience-batch"><el-button size="small" type="danger" plain :disabled="!audienceSelection.length" @click="removeAudienceRows(audienceSelection)">删除所选{{ audienceSelection.length ? `（${audienceSelection.length}）` : "" }}</el-button><el-button size="small" type="danger" plain :disabled="!audienceTotal" @click="clearAudienceData">清空全部</el-button></div><el-input v-model="audienceSearch" placeholder="搜索观众昵称" clearable class="audience-search" size="small"><template #prefix><span class="search-icon">⌕</span></template></el-input></div><el-table :data="audienceRows" class="audience-table" :height="audienceTableHeight" @sort-change="onAudienceSortChange" @selection-change="onAudienceSelectionChange"><el-table-column type="selection" width="38" /><el-table-column label="观众" min-width="150"><template #default="{ row }"><div class="audience-cell"><span class="event-avatar">{{ row.nickname.slice(0, 1) || "观" }}</span><strong class="audience-name">{{ row.nickname }}</strong></div></template></el-table-column><el-table-column label="等级" prop="level" width="130" sortable="custom"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="100" sortable="custom" /><el-table-column label="连续到场" prop="streak" width="110" sortable="custom"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="200"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column><el-table-column width="60" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="removeAudienceRows([row])">删除</el-button></template></el-table-column><template #empty><div class="assistant-empty compact">{{ audienceSearch ? "没有匹配的观众" : "暂无观众数据" }}</div></template></el-table><div class="audience-pagination"><el-pagination v-model:current-page="audiencePage" v-model:page-size="audiencePageSize" :total="audienceTotal" :page-sizes="[10, 25, 50]" layout="total, sizes, prev, pager, next" size="small" background /></div></section>
       </div>
-    </template>
-
-    <template v-if="section === 'integrations'">
-      <div class="assistant-settings-grid">
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">OBS 浏览器背景板</h2><p class="panel-subtitle">Vue 页面由 Rust 本机服务提供，实时显示弹幕、玩法和点歌</p></div><el-switch v-model="config.boardEnabled" active-text="启用" /></div><div class="panel-body"><div class="bridge-info"><span>OBS 浏览器源地址</span><code>{{ bridge.address }}/board</code><el-button @click="copyBoardUrl">复制地址</el-button></div><p class="field-help">横屏建议 1920×1080；竖屏使用 /board/vertical。背景板只在启用后用于 OBS 展示，不改变直播设置。</p></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">DSH 桌宠</h2><p class="panel-subtitle">Rust 直接调用本机 dsh-pet HTTP 接口，不需要 Node 桥接</p></div><el-switch v-model="config.petEnabled" active-text="启用" /></div><div class="panel-body"><div class="form-block"><label class="form-label">DSH 地址</label><el-input v-model="config.petBaseUrl" placeholder="http://127.0.0.1:64864" /></div><div class="form-block"><label class="form-label">宠物 ID</label><el-select v-model="config.petId" filterable allow-create><el-option v-for="pet in pets" :key="pet" :value="pet" :label="pet" /><el-option value="main" label="main" /></el-select></div><el-button @click="loadPets">读取宠物列表</el-button><el-button type="primary" @click="testPet">测试气泡</el-button></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">OBS 虚拟摄像头与 Webhook</h2><p class="panel-subtitle">OBS WebSocket 和事件转发均由 Rust 实现</p></div></div><div class="panel-body"><div class="settings-form"><label>OBS 端口<el-input-number v-model="config.obsPort" :min="1024" :max="65535" /></label></div><div class="form-block"><label class="form-label">OBS WebSocket 密码</label><el-input v-model="config.obsPassword" type="password" show-password /></div><el-switch v-model="config.obsEnabled" active-text="启用虚拟摄像头自愈" /><el-button class="test-ai" @click="testObs">检查并启动</el-button><div class="form-block" style="margin-top:18px"><label class="form-label">Webhook 地址</label><el-input v-model="config.webhookUrl" placeholder="http://127.0.0.1:8788/events" /></div><el-switch v-model="config.webhookEnabled" active-text="转发事件 JSON" /></div></section>
-      </div>
-      <div v-if="integrationMessage" class="integration-message">{{ integrationMessage }}</div>
     </template>
 
     <template v-if="section === 'settings'">

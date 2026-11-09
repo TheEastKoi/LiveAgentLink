@@ -93,7 +93,7 @@ const expressionMappings = reactive([
 ]);
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
-const assistantRuntime = reactive({ connected: false, online: 0, tokens: 0, replied: 0 });
+const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
 
 interface LogEntry {
   id: string;
@@ -202,7 +202,7 @@ async function quickEvent(eventType: EventType): Promise<void> {
   await sendSimulatedEvent();
 }
 
-function updateAssistantStatus(status: { connected: boolean; online: number; tokens: number; replied: number }): void {
+function updateAssistantStatus(status: { connected: boolean; bound: boolean; online: number; tokens: number; replied: number }): void {
   Object.assign(assistantRuntime, status);
 }
 
@@ -391,16 +391,28 @@ onBeforeUnmount(() => {
       </div>
       <div class="runtime-statuses">
         <div class="runtime-item">
-          <span class="runtime-dot" :class="assistantRuntime.connected ? 'connected' : 'neutral'" />
-          <div><small>弹幕连接</small><strong>{{ assistantRuntime.connected ? "我的直播间" : "未连接" }}</strong></div>
-        </div>
-        <div class="runtime-item">
-          <span class="runtime-dot neutral" />
-          <div><small>GPU 显存</small><strong>未检测</strong></div>
+          <span
+            class="runtime-dot"
+            :class="assistantRuntime.connected ? 'connected' : assistantRuntime.bound ? 'warning' : 'neutral'"
+          />
+          <div>
+            <small>直播间链接</small
+            ><strong>{{
+              assistantRuntime.connected
+                ? "已连接"
+                : assistantRuntime.bound
+                  ? "已绑定 · 未连接"
+                  : "未绑定"
+            }}</strong>
+          </div>
         </div>
         <div class="runtime-item">
           <span class="runtime-dot neutral" />
           <div><small>Token 消耗</small><strong>本次 {{ assistantRuntime.tokens }}</strong></div>
+        </div>
+        <div class="runtime-item">
+          <span class="runtime-dot connected" />
+          <div><small>本地核心</small><strong>运行中</strong></div>
         </div>
       </div>
       <div class="global-control">
@@ -438,14 +450,11 @@ onBeforeUnmount(() => {
     </nav>
 
     <main class="content-body">
-      <div class="page-heading">
+      <div v-if="activeTab !== 'assistant'" class="page-heading">
         <div>
           <h1>{{ currentPage.title }}</h1>
           <p>{{ currentPage.description }}</p>
         </div>
-        <span class="page-local"
-          ><span class="status-dot" />本地核心运行中</span
-        >
       </div>
 
       <LiveAssistant
