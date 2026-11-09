@@ -21,17 +21,7 @@ const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "live2d", label: "Live2D", short: "2D" },
   { id: "logs", label: "运行日志", short: "LOG" },
 ];
-const pageMeta: Record<TabId, { title: string; description: string }> = {
-  assistant: { title: "直播弹幕助手", description: "真实直播采集、规则回复、AI、语音与风控的一体化工作台" },
-  capture: { title: "直播采集", description: "管理直播间连接，并通过模拟器验证事件链路" },
-  ai: { title: "AI 配置", description: "统一管理 OpenAI 兼容接口、模型、密钥和真实连接测试" },
-  voice: { title: "语音与实时变声", description: "管理 Edge-TTS 播报和 RVC 音频链路" },
-  live2d: { title: "Live2D 皮套控制", description: "管理悬浮窗口、模型参数、动作映射与情绪调试" },
-  rules: { title: "规则场控", description: "配置触发条件、播报话术与直播风控策略" },
-  logs: { title: "运行日志", description: "查看事件、动作和错误，定位直播运行问题" },
-};
 const activeTab = ref<TabId>("assistant");
-const currentPage = computed(() => pageMeta[activeTab.value]);
 const eventTypeLabels = ref<Record<EventType, string>>({
   enter: "观众进场",
   follow: "新增关注",
@@ -451,13 +441,6 @@ onBeforeUnmount(() => {
     </nav>
 
     <main class="content-body">
-      <div v-if="activeTab !== 'assistant'" class="page-heading">
-        <div>
-          <h1>{{ currentPage.title }}</h1>
-          <p>{{ currentPage.description }}</p>
-        </div>
-      </div>
-
       <LiveAssistant
         v-show="activeTab === 'assistant'"
         :global-enabled="settings.enabled"

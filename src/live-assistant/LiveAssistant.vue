@@ -518,7 +518,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="assistant-shell">
-    <div class="assistant-section-tabs"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button><span>{{ activeRules }} 条规则启用</span></div>
+    <div class="assistant-section-tabs"><div class="assistant-section-pills"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button></div><span>{{ activeRules }} 条规则启用</span></div>
 
     <template v-if="section === 'live'">
       <div class="assistant-stats"><div><span>在线观众</span><strong>{{ fmtNumber(online) }}</strong></div><div><span>累计观看</span><strong>{{ fmtNumber(cumulative) }}</strong></div><div><span>收到事件</span><strong>{{ events.length }}</strong></div><div><span>已回复</span><strong>{{ replied }}</strong></div></div>
