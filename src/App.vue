@@ -6,6 +6,7 @@ import { Window } from "@tauri-apps/api/window";
 
 import { api } from "./api";
 import { SpeechQueue } from "./speech";
+import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import type { AppSettings, EventType, LiveEvent, TriggerRule } from "./types";
@@ -386,7 +387,7 @@ onBeforeUnmount(() => {
   <div class="control-center">
     <header class="global-statusbar">
       <div class="status-brand">
-        <div class="brand-mark">LA</div>
+        <img class="brand-mark" :src="brandIcon" alt="LiveAgentLink" />
         <div><strong>LiveAgentLink</strong><span>本地直播智能体</span></div>
       </div>
       <div class="runtime-statuses">

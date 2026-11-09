@@ -58,16 +58,13 @@ button {
   min-width: 215px;
 }
 .brand-mark {
-  display: grid;
+  display: block;
   width: 36px;
   height: 36px;
-  place-items: center;
+  object-fit: contain;
   border: 1px solid #dce3fa;
   border-radius: 11px;
-  background: #edf1ff;
-  color: #6074d1;
-  font-size: 12px;
-  font-weight: 800;
+  background: #ffffff;
 }
 .status-brand strong {
   display: block;
