@@ -4,7 +4,6 @@ mod domain;
 mod engagement;
 mod engine;
 mod games;
-mod integrations;
 mod protocol;
 mod songs;
 mod storage;
@@ -18,7 +17,6 @@ use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
 use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
 use games::{GameEngine, GameSnapshot};
-use integrations::IntegrationEngine;
 use protocol::AssistantEvent;
 use serde::Serialize;
 use songs::{SongManager, SongSnapshot};
@@ -35,7 +33,6 @@ struct AppState {
     audience: AudienceEngine,
     songs: SongManager,
     games: GameEngine,
-    integrations: IntegrationEngine,
     tts: TtsService,
 }
 
@@ -204,32 +201,6 @@ fn queue_assistant_reply(
         id: command.id,
         status: "queued".to_owned(),
     })
-}
-
-#[tauri::command]
-async fn test_pet(state: State<'_, AppState>) -> Result<String, String> {
-    state.integrations.test_pet(&state.assistant.config()).await
-}
-
-#[tauri::command]
-async fn list_pets(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    state
-        .integrations
-        .list_pets(&state.assistant.config())
-        .await
-}
-
-#[tauri::command]
-async fn pet_action(name: String, state: State<'_, AppState>) -> Result<String, String> {
-    state
-        .integrations
-        .pet_action(&state.assistant.config(), &name)
-        .await
-}
-
-#[tauri::command]
-async fn ensure_obs_virtual_camera(state: State<'_, AppState>) -> Result<String, String> {
-    integrations::ensure_obs_virtual_camera(&state.assistant.config()).await
 }
 
 async fn generate_story_node(
@@ -589,9 +560,6 @@ async fn process_assistant_event(
             token_used: state.assistant.tokens(),
         });
     }
-    state
-        .integrations
-        .record_event(&event, &state.assistant.config());
     state.warmup.on_event(&event, now_ms());
     let settings = state
         .settings
@@ -679,29 +647,6 @@ async fn process_assistant_event(
                     .filter(|nickname| !nickname.is_empty())
                     .unwrap_or_else(|| "这位观众".to_owned());
                 let _ = app.emit("assistant-tts", format!("{nickname} 说，{content}"));
-            }
-        }
-    }
-    if config.pet_enabled && event.event_type == protocol::AssistantEventType::Chat {
-        if let Some(content) = &event.content {
-            if let Some(name) = content.trim().strip_prefix("动作") {
-                let name = name.trim();
-                if !name.is_empty() {
-                    let result = state.integrations.pet_action(&config, name).await;
-                    return Ok(AssistantProcessResult {
-                        records: vec![AssistantDispatch {
-                            rule_name: "桌宠动作".to_owned(),
-                            text: name.to_owned(),
-                            status: if result.is_ok() {
-                                "pet-action".to_owned()
-                            } else {
-                                "error".to_owned()
-                            },
-                            detail: result.unwrap_or_else(|error| error),
-                        }],
-                        token_used: state.assistant.tokens(),
-                    });
-                }
             }
         }
     }
@@ -849,7 +794,6 @@ fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> As
         bridge,
         app,
     } = context;
-    state.integrations.record_reply(&plan.text, config);
     let is_ai = plan.rule_id == "ai";
     let voice_enabled = if is_ai {
         config.ai_tts_enabled
@@ -1073,7 +1017,6 @@ pub fn run() {
                 audience: AudienceEngine::new(audience),
                 songs: SongManager::new().map_err(std::io::Error::other)?,
                 games: GameEngine::default(),
-                integrations: IntegrationEngine::new().map_err(std::io::Error::other)?,
                 tts,
             });
             app.manage(bridge);
@@ -1106,11 +1049,7 @@ pub fn run() {
             tick_games,
             start_draw,
             stop_games,
-            game_snapshot,
-            test_pet,
-            list_pets,
-            pet_action,
-            ensure_obs_virtual_camera
+            game_snapshot
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiveAgentLink");

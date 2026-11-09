@@ -134,15 +134,6 @@ pub struct AssistantConfig {
     pub song_prefix: String,
     pub song_min_play_sec: u64,
     pub song_priority_gifts: String,
-    pub board_enabled: bool,
-    pub pet_enabled: bool,
-    pub pet_base_url: String,
-    pub pet_id: String,
-    pub webhook_enabled: bool,
-    pub webhook_url: String,
-    pub obs_enabled: bool,
-    pub obs_port: u16,
-    pub obs_password: String,
 }
 
 impl Default for AssistantConfig {
@@ -187,15 +178,6 @@ impl Default for AssistantConfig {
             song_prefix: "点歌".to_owned(),
             song_min_play_sec: 60,
             song_priority_gifts: "小心心".to_owned(),
-            board_enabled: false,
-            pet_enabled: false,
-            pet_base_url: "http://127.0.0.1:64864".to_owned(),
-            pet_id: "main".to_owned(),
-            webhook_enabled: false,
-            webhook_url: String::new(),
-            obs_enabled: false,
-            obs_port: 4455,
-            obs_password: String::new(),
         }
     }
 }

@@ -55,8 +55,4 @@ export const api = {
   startDraw: () => invoke<GameSnapshot>("start_draw"),
   stopGames: () => invoke<GameSnapshot>("stop_games"),
   gameSnapshot: () => invoke<GameSnapshot>("game_snapshot"),
-  testPet: () => invoke<string>("test_pet"),
-  listPets: () => invoke<string[]>("list_pets"),
-  petAction: (name: string) => invoke<string>("pet_action", { name }),
-  ensureObsVirtualCamera: () => invoke<string>("ensure_obs_virtual_camera"),
 };

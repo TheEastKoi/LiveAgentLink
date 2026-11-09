@@ -109,15 +109,6 @@ export interface AssistantConfig {
   songPrefix: string;
   songMinPlaySec: number;
   songPriorityGifts: string;
-  boardEnabled: boolean;
-  petEnabled: boolean;
-  petBaseUrl: string;
-  petId: string;
-  webhookEnabled: boolean;
-  webhookUrl: string;
-  obsEnabled: boolean;
-  obsPort: number;
-  obsPassword: string;
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -161,15 +152,6 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songPrefix: "点歌",
     songMinPlaySec: 60,
     songPriorityGifts: "小心心",
-    boardEnabled: false,
-    petEnabled: false,
-    petBaseUrl: "http://127.0.0.1:64864",
-    petId: "main",
-    webhookEnabled: false,
-    webhookUrl: "",
-    obsEnabled: false,
-    obsPort: 4455,
-    obsPassword: "",
   };
 }
 
