@@ -49,3 +49,20 @@ export interface SpeechAudio {
   audioBase64: string;
   mimeType: string;
 }
+
+export interface Live2dModelInfo {
+  id: string;
+  name: string;
+  modelFile: string;
+  icon: string | null;
+  motions: string[];
+  expressions: string[];
+}
+
+export interface Live2dUiState {
+  root: string;
+  bridgeBase: string;
+  currentModelId: string;
+  linkage: unknown;
+  models: Live2dModelInfo[];
+}

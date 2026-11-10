@@ -4,6 +4,7 @@ mod domain;
 mod engagement;
 mod engine;
 mod games;
+mod live2d;
 mod protocol;
 mod songs;
 mod storage;
@@ -34,6 +35,7 @@ struct AppState {
     songs: SongManager,
     games: GameEngine,
     tts: TtsService,
+    live2d_root: live2d::SharedLive2dRoot,
 }
 
 #[derive(Debug, Serialize)]
@@ -939,8 +941,99 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+fn live2d_saved_state(state: &AppState) -> serde_json::Value {
+    state
+        .repository
+        .load_json_setting("live2d_state")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn build_live2d_ui_state(
+    state: &AppState,
+    bridge: &BridgeService,
+) -> live2d::Live2dUiState {
+    let saved = live2d_saved_state(state);
+    let root = state
+        .live2d_root
+        .read()
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let models = live2d::scan_models(std::path::Path::new(&root));
+    live2d::Live2dUiState {
+        root,
+        bridge_base: bridge.info().address,
+        current_model_id: saved
+            .get("currentModelId")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        linkage: saved
+            .get("linkage")
+            .cloned()
+            .unwrap_or_else(live2d::default_linkage),
+        models,
+    }
+}
+
+#[tauri::command]
+fn get_live2d_state(
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> live2d::Live2dUiState {
+    build_live2d_ui_state(&state, &bridge)
+}
+
+#[tauri::command]
+fn save_live2d_state(
+    current_model_id: String,
+    linkage: serde_json::Value,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut saved = live2d_saved_state(&state);
+    saved["currentModelId"] = serde_json::Value::String(current_model_id);
+    saved["linkage"] = linkage;
+    state
+        .repository
+        .save_json_setting("live2d_state", &saved)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_live2d_root(
+    path: String,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<live2d::Live2dUiState, String> {
+    let root = std::path::PathBuf::from(path.trim());
+    if !root.is_dir() {
+        return Err("目录不存在，请填写 Live2D 模型根目录的完整路径".to_owned());
+    }
+    *state
+        .live2d_root
+        .write()
+        .map_err(|error| error.to_string())? = root.clone();
+    let mut saved = live2d_saved_state(&state);
+    saved["root"] = serde_json::Value::String(root.to_string_lossy().into_owned());
+    state
+        .repository
+        .save_json_setting("live2d_state", &saved)
+        .map_err(|error| error.to_string())?;
+    Ok(build_live2d_ui_state(&state, &bridge))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 关闭 WebView2 的遮挡/后台节流：
+    // 皮套窗口被其他窗口遮住或主窗口最小化时，渲染仍会冻结（RAF 停止），
+    // OBS 窗口采集需要的是「窗口存在即可采」，所以必须禁用这些节流。
+    // 需在首个 WebView2 环境创建前设置。
+    #[cfg(windows)]
+    std::env::set_var(
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling",
+    );
     tauri::Builder::default()
         .setup(|app| {
             let database_path = app.path().app_data_dir()?.join("live-agent-link.db");
@@ -991,7 +1084,22 @@ pub fn run() {
                 },
                 ..assistant_config
             };
-            let bridge = BridgeService::new(app.handle().clone(), bridge_token)
+            let tts = TtsService::new().map_err(std::io::Error::other)?;
+            let live2d_saved = repository
+                .load_json_setting("live2d_state")
+                .map_err(std::io::Error::other)?;
+            let live2d_root: live2d::SharedLive2dRoot =
+                std::sync::Arc::new(std::sync::RwLock::new(
+                    live2d_saved
+                        .as_ref()
+                        .and_then(|value| value.get("root"))
+                        .and_then(|value| value.as_str())
+                        .map(std::path::PathBuf::from)
+                        .filter(|path| path.is_dir())
+                        .or_else(live2d::default_root)
+                        .unwrap_or_else(|| std::path::PathBuf::from("live2D")),
+                ));
+            let bridge = BridgeService::new(app.handle().clone(), bridge_token, live2d_root.clone())
                 .start()
                 .map_err(std::io::Error::other)?;
             bridge
@@ -1007,7 +1115,6 @@ pub fn run() {
                     .ok()
                 })
                 .unwrap_or_default();
-            let tts = TtsService::new().map_err(std::io::Error::other)?;
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
@@ -1018,8 +1125,20 @@ pub fn run() {
                 songs: SongManager::new().map_err(std::io::Error::other)?,
                 games: GameEngine::default(),
                 tts,
+                live2d_root,
             });
             app.manage(bridge);
+            // 上次选过 Live2D 皮肤时，启动即显示皮套窗口
+            let avatar_autoshow = live2d_saved
+                .as_ref()
+                .and_then(|value| value.get("currentModelId"))
+                .and_then(|value| value.as_str())
+                .is_some_and(|id| !id.is_empty());
+            if avatar_autoshow {
+                if let Some(window) = app.get_webview_window("avatar") {
+                    let _ = window.show();
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1049,7 +1168,10 @@ pub fn run() {
             tick_games,
             start_draw,
             stop_games,
-            game_snapshot
+            game_snapshot,
+            get_live2d_state,
+            save_live2d_state,
+            set_live2d_root
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiveAgentLink");

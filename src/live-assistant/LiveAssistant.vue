@@ -5,6 +5,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import { SpeechQueue } from "../speech";
+import {
+  fireAiReplyExpression,
+  fireEventExpression,
+  loadLive2dState,
+  setAvatarSpeaking,
+} from "../avatar/link";
 import GamesPanel from "./GamesPanel.vue";
 import {
   createDefaultAssistantConfig,
@@ -188,8 +194,13 @@ const filteredEvents = computed(() =>
 );
 const activeRules = computed(() => config.value.rules.filter((rule) => rule.enabled).length);
 const speechQueue = new SpeechQueue({
-  onStart: (text) => addRecord("info", "TTS 播报", text),
-  onIdle: () => {},
+  onStart: (text) => {
+    addRecord("info", "TTS 播报", text);
+    void setAvatarSpeaking(true);
+  },
+  onIdle: () => {
+    void setAvatarSpeaking(false);
+  },
   onError: (message) => addRecord("error", "TTS 播报失败", message),
 });
 
@@ -242,10 +253,17 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
   try {
     const result = await api.processAssistantEvent(event, tabId, simulated);
     tokenUsed.value = result.tokenUsed;
+    let aiReplied = false;
     for (const record of result.records) {
       addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
+      if (["rehearsal", "queued"].includes(record.status)) {
+        replied.value += 1;
+        if (record.ruleName.includes("AI")) aiReplied = true;
+      }
     }
+    // Live2D 联动：直播事件按映射触发表情，AI 回复优先使用专属表情
+    if (aiReplied) void fireAiReplyExpression();
+    else void fireEventExpression(event.type);
     void refreshAudienceThrottled();
   } catch (error) {
     addRecord("error", "事件处理失败", String(error));
@@ -382,6 +400,10 @@ async function runAssistantTick(): Promise<void> {
       addRecord(record.status, record.ruleName, record.text || record.detail);
       if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
     }
+    // 暖场也走 Live2D 联动：AI 暖场触发专属表情
+    if (result.records.some((record) => record.ruleName.includes("AI"))) {
+      void fireAiReplyExpression();
+    }
   } catch (error) {
     addRecord("error", "暖场调度失败", String(error));
   }
@@ -447,6 +469,7 @@ watch([connected, bound, online, tokenUsed, replied], () => {
 });
 
 onMounted(async () => {
+  void loadLive2dState();
   try {
     const [saved, bridgeInfo, savedSongs] = await Promise.all([
       api.getAssistantConfig(),

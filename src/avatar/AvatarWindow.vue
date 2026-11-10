@@ -1,46 +1,186 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type * as PixiModule from "pixi.js";
+import type { Live2DModel as Live2DModelType } from "pixi-live2d-display/cubism4";
 
-export type Emotion = "neutral" | "happy" | "surprised" | "thinking";
+import { api } from "../api";
+import { modelFileUrl, stemOf } from "./link";
+import type { Live2dModelInfo, Live2dUiState } from "../types";
 
-interface AvatarPayload {
-  emotion: Emotion;
-  intensity: number;
-  mouthOpen: number;
-}
+type LoadStatus = "idle" | "loading" | "ready" | "error";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
 const currentWindow = isTauri ? getCurrentWindow() : null;
-const state = reactive<AvatarPayload>({
-  emotion: "neutral",
-  intensity: 65,
-  mouthOpen: 0,
-});
 const locked = ref(false);
 const menuOpen = ref(false);
 const resizing = ref(false);
-const emotionLabels: Record<Emotion, string> = {
-  neutral: "平静",
-  happy: "开心",
-  surprised: "惊讶",
-  thinking: "思考",
-};
-const emotionLabel = computed(() => emotionLabels[state.emotion]);
-const mouthHeight = computed(() => 3 + state.mouthOpen * 0.16);
-const expressionTransform = computed(
-  () => `scale(${1 + (state.intensity - 50) / 1200})`,
-);
+const speaking = ref(false);
+const loadStatus = ref<LoadStatus>("idle");
+const errorMessage = ref("");
+const modelName = ref("");
+const motionNotice = ref("");
+const stageHost = ref<HTMLElement>();
 
-let startX = 0;
-let startY = 0;
-let startWidth = 420;
-let startHeight = 560;
-let unlistenState: UnlistenFn | undefined;
-let unlistenReset: UnlistenFn | undefined;
-let unlistenClose: UnlistenFn | undefined;
+const badgeText = computed(() => {
+  if (loadStatus.value === "loading") return "皮肤加载中…";
+  if (loadStatus.value === "error") return "皮肤加载失败";
+  if (loadStatus.value === "ready") {
+    const talk = speaking.value ? " · 说话中" : "";
+    return motionNotice.value || `${modelName.value}${talk}`;
+  }
+  return "未加载皮肤";
+});
+
+let motionNoticeTimer = 0;
+
+/** 动作播放结果短暂提示（成功/失败原因），2.5 秒后自动消隐 */
+function flashMotionNotice(text: string): void {
+  motionNotice.value = text;
+  window.clearTimeout(motionNoticeTimer);
+  motionNoticeTimer = window.setTimeout(() => {
+    motionNotice.value = "";
+  }, 2500);
+}
+
+// pixi / pixi-live2d-display 体积大且只在皮套窗口使用，全部按需动态加载
+let PIXI: typeof PixiModule | null = null;
+let Live2DModelCtor: typeof Live2DModelType | null = null;
+let MotionPriorityRef: { IDLE: number; FORCE?: number } | null = null;
+let pixiApp: PixiModule.Application | null = null;
+let model: Live2DModelType | null = null;
+let modelBaseWidth = 0;
+let modelBaseHeight = 0;
+let mouthValue = 0;
+let speakPhase = 0;
+let unlistenFns: UnlistenFn[] = [];
+let cachedState: Live2dUiState | null = null;
+
+/** Cubism Core 是 emscripten UMD，用传统 script 标签注入全局最稳妥 */
+async function ensureCubismCore(): Promise<void> {
+  const scope = window as unknown as { Live2DCubismCore?: unknown };
+  if (scope.Live2DCubismCore) return;
+  await new Promise<void>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "live2dcubismcore.min.js";
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Cubism Core 运行时加载失败"));
+    document.head.appendChild(script);
+  });
+  if (!scope.Live2DCubismCore) {
+    throw new Error("Cubism Core 未注册到全局环境");
+  }
+}
+
+function fitModel(): void {
+  if (!pixiApp || !model || modelBaseWidth <= 0 || modelBaseHeight <= 0) return;
+  const { width, height } = pixiApp.screen;
+  const scale = Math.min(width / modelBaseWidth, height / modelBaseHeight) * 0.95;
+  model.scale.set(scale);
+  model.x = (width - modelBaseWidth * scale) / 2;
+  model.y = height - modelBaseHeight * scale;
+}
+
+function destroyModel(): void {
+  if (model) {
+    pixiApp?.stage.removeChild(model);
+    model.destroy();
+    model = null;
+  }
+}
+
+async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<void> {
+  if (!pixiApp || !Live2DModelCtor || !MotionPriorityRef) return;
+  loadStatus.value = "loading";
+  errorMessage.value = "";
+  destroyModel();
+  try {
+    const settingsUrl = modelFileUrl(state, info, info.modelFile);
+    const response = await fetch(settingsUrl);
+    if (!response.ok) throw new Error(`模型描述文件读取失败（HTTP ${response.status}）`);
+    const settings = (await response.json()) as Record<string, unknown> & {
+      FileReferences?: Record<string, unknown>;
+    };
+    // VTube Studio 模型的动作/表情不写在 model3.json 里，这里按目录扫描结果注入
+    const refs = (settings.FileReferences = settings.FileReferences ?? {});
+    const motions: Record<string, { File: string }[]> = {};
+    for (const rel of info.motions) motions[stemOf(rel)] = [{ File: rel }];
+    refs.Motions = motions;
+    refs.Expressions = info.expressions.map((rel) => ({ Name: stemOf(rel), File: rel }));
+    (settings as { url?: string }).url = settingsUrl;
+
+    const next = await Live2DModelCtor.from(settings as never, {
+      autoInteract: false,
+      crossOrigin: "anonymous",
+    });
+    model = next;
+    modelBaseWidth = next.width;
+    modelBaseHeight = next.height;
+    pixiApp.stage.addChild(next);
+    fitModel();
+    modelName.value = info.name;
+    loadStatus.value = "ready";
+    resetHotkeyParams();
+    // 待机动作（VTube 标配 IDLE，存在才播）
+    const idleGroup = Object.keys(motions).find((group) => group.toUpperCase() === "IDLE");
+    if (idleGroup) {
+      void next
+        .motion(idleGroup, 0, MotionPriorityRef.IDLE as never)
+        .then((ok) => {
+          if (ok === false) flashMotionNotice("待机动作未能播放");
+        })
+        .catch(() => flashMotionNotice("待机动作加载出错"));
+    }
+    // 预加载全部动作文件：加载阶段就暴露问题（点击失败会在徽章悬浮提示原因）
+    const motionManager = (next as unknown as {
+      internalModel?: { motionManager?: { loadMotion?: (g: string, i: number) => Promise<unknown> } };
+    }).internalModel?.motionManager;
+    for (const [group] of Object.entries(motions)) {
+      void motionManager
+        ?.loadMotion?.(group, 0)
+        .then((loaded) => {
+          if (!loaded) flashMotionNotice(`动作「${group}」加载失败`);
+        })
+        .catch((e: unknown) =>
+          flashMotionNotice(`动作「${group}」加载出错：${String(e).slice(0, 60)}`),
+        );
+    }
+  } catch (error) {
+    loadStatus.value = "error";
+    errorMessage.value = error instanceof Error ? error.message : String(error);
+    modelName.value = "";
+  }
+}
+
+async function loadById(id: string): Promise<void> {
+  const state = cachedState ?? (cachedState = await api.getLive2dState());
+  const info = state.models.find((item) => item.id === id);
+  if (!info) {
+    loadStatus.value = "error";
+    errorMessage.value = "皮肤目录里找不到该模型，请到 Live2D 页重新扫描";
+    return;
+  }
+  await loadModel(state, info);
+}
+
+async function loadInitial(): Promise<void> {
+  try {
+    cachedState = await api.getLive2dState();
+    const state = cachedState;
+    const current = state.models.find((item) => item.id === state.currentModelId);
+    const fallback = current ?? state.models[0];
+    if (fallback) {
+      await loadModel(state, fallback);
+    } else {
+      loadStatus.value = "idle";
+    }
+  } catch (error) {
+    loadStatus.value = "error";
+    errorMessage.value = error instanceof Error ? error.message : String(error);
+  }
+}
 
 async function hideWindow(): Promise<void> {
   menuOpen.value = false;
@@ -49,17 +189,15 @@ async function hideWindow(): Promise<void> {
   await currentWindow.hide();
 }
 
-function resetPose(): void {
-  state.emotion = "neutral";
-  state.intensity = 65;
-  state.mouthOpen = 0;
-  menuOpen.value = false;
-}
-
 async function startDragging(event: PointerEvent): Promise<void> {
   if (locked.value || event.button !== 0 || !currentWindow) return;
   await currentWindow.startDragging();
 }
+
+let startX = 0;
+let startY = 0;
+let startWidth = 420;
+let startHeight = 560;
 
 async function startResize(event: PointerEvent): Promise<void> {
   if (locked.value || event.button !== 0 || !currentWindow) return;
@@ -85,29 +223,128 @@ function stopResize(): void {
   resizing.value = false;
 }
 
+function setMouthParam(value: number): void {
+  if (!model) return;
+  (model.internalModel.coreModel as { setParameterValueById?: (id: string, v: number) => void })
+    .setParameterValueById?.("ParamMouthOpenY", value);
+}
+
+/**
+ * VTube 热键挂件（黑脸/脸红/眼镜等 key* 参数）在 moc3 里的存档值常常是「开」，
+ * VTube Studio 运行时会每帧按用户开关覆写，我们这里统一关掉，避免脸上挂黑色方块
+ */
+function resetHotkeyParams(): void {
+  if (!model) return;
+  const core = model.internalModel.coreModel as {
+    _model?: {
+      parameters?: { ids?: ArrayLike<string>; minimumValues?: ArrayLike<number>; count?: number };
+    };
+    setParameterValueById?: (id: string, v: number) => void;
+  };
+  const params = core._model?.parameters;
+  if (!params?.ids || !core.setParameterValueById) return;
+  const count = params.count ?? params.ids.length;
+  for (let i = 0; i < count; i += 1) {
+    const id = params.ids[i];
+    if (/^key\d*$/i.test(id)) {
+      core.setParameterValueById(id, params.minimumValues?.[i] ?? 0);
+    }
+  }
+}
+
+function resetPose(): void {
+  menuOpen.value = false;
+  mouthValue = 0;
+  void model?.expression().catch(() => undefined);
+  setMouthParam(0);
+}
+
 onMounted(async () => {
+  const host = stageHost.value;
+  if (!host) return;
+  try {
+    loadStatus.value = "loading";
+    await ensureCubismCore();
+    PIXI = await import("pixi.js");
+    const cubism4 = await import("pixi-live2d-display/cubism4");
+    Live2DModelCtor = cubism4.Live2DModel;
+    MotionPriorityRef = cubism4.MotionPriority;
+  } catch (error) {
+    loadStatus.value = "error";
+    errorMessage.value = error instanceof Error ? error.message : String(error);
+    return;
+  }
+  pixiApp = new PIXI.Application({
+    backgroundAlpha: 0,
+    resizeTo: host,
+    autoDensity: true,
+    antialias: true,
+  });
+  host.appendChild(pixiApp.view as HTMLCanvasElement);
+  pixiApp.renderer.on("resize", fitModel);
+  // 口型驱动：挂在共享 ticker 的 LOW 优先级，保证在模型动作/表情更新之后写入
+  PIXI.Ticker.shared.add(
+    () => {
+      if (!model) return;
+      let target = 0;
+      if (speaking.value) {
+        speakPhase += 0.32 + Math.random() * 0.08;
+        target = 0.2 + 0.6 * Math.abs(Math.sin(speakPhase));
+      }
+      mouthValue += (target - mouthValue) * 0.45;
+      setMouthParam(mouthValue);
+    },
+    undefined,
+    PIXI.UPDATE_PRIORITY.LOW,
+  );
+  await loadInitial();
   if (!currentWindow) return;
-  unlistenState = await listen<AvatarPayload>("avatar-emotion", (event) => {
-    Object.assign(state, event.payload);
-  });
-  unlistenReset = await listen("avatar-reset", resetPose);
-  unlistenClose = await currentWindow.onCloseRequested(async (event) => {
-    event.preventDefault();
-    await hideWindow();
-  });
+  unlistenFns = [
+    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
+    await listen<string>("avatar-expression", (event) => {
+      if (!model) return;
+      const name = event.payload;
+      if (name) {
+        void model.expression(name).catch(() => undefined);
+      } else {
+        void model.expression().catch(() => undefined);
+      }
+    }),
+    await listen<string>("avatar-motion", (event) => {
+      if (!model || !event.payload) return;
+      // FORCE 优先级：打断待机/当前动作，确保点击立即有反应
+      const priority = (MotionPriorityRef?.FORCE ?? 3) as never;
+      void model
+        .motion(event.payload, 0, priority)
+        .then((ok) => {
+          if (ok === false) flashMotionNotice(`动作「${event.payload}」未能播放`);
+        })
+        .catch(() => flashMotionNotice(`动作「${event.payload}」加载出错`));
+    }),
+    await listen<boolean>("avatar-speaking", (event) => {
+      speaking.value = event.payload;
+    }),
+    await listen("avatar-reset", resetPose),
+    await currentWindow.onCloseRequested(async (event) => {
+      event.preventDefault();
+      await hideWindow();
+    }),
+  ];
 });
 
 onBeforeUnmount(() => {
-  unlistenState?.();
-  unlistenReset?.();
-  unlistenClose?.();
+  unlistenFns.forEach((unlisten) => unlisten());
+  unlistenFns = [];
+  destroyModel();
+  pixiApp?.destroy(true);
+  pixiApp = null;
 });
 </script>
 
 <template>
   <div
     class="avatar-window"
-    :class="[`emotion-${state.emotion}`, { locked, resizing }]"
+    :class="{ locked, resizing, speaking }"
     @contextmenu.prevent="menuOpen = true"
     @click="menuOpen = false"
   >
@@ -124,132 +361,29 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="avatar-emotion-badge">
-      <span />{{ emotionLabel }} · 预览模型
+      <span />{{ badgeText }}
     </div>
 
-    <div class="avatar-character" :style="{ transform: expressionTransform }">
-      <svg viewBox="0 0 360 430" role="img" aria-label="内置虚拟形象预览">
-        <defs>
-          <linearGradient id="avatar-hair" x1="90" y1="70" x2="270" y2="320">
-            <stop stop-color="#707fb8" />
-            <stop offset="1" stop-color="#303b68" />
-          </linearGradient>
-          <linearGradient
-            id="avatar-jacket"
-            x1="100"
-            y1="310"
-            x2="260"
-            y2="430"
-          >
-            <stop stop-color="#7e8fe1" />
-            <stop offset="1" stop-color="#6654ad" />
-          </linearGradient>
-        </defs>
-        <ellipse cx="180" cy="414" rx="112" ry="12" fill="rgba(45,52,91,.12)" />
-        <path
-          d="M73 195C65 82 116 36 181 36s119 52 108 168l-24 110H94z"
-          fill="url(#avatar-hair)"
-        />
-        <path
-          d="M92 416c4-82 39-111 88-111s86 31 89 111"
-          fill="url(#avatar-jacket)"
-        />
-        <path d="M151 283h58v54c-17 18-40 18-58 0z" fill="#f1c8bc" />
-        <path d="M151 312l29 29 29-29 20 17-21 87h-56l-21-87z" fill="#f6f7ff" />
-        <path d="M180 341l-13 19 13 43 13-43z" fill="#7888d6" />
-        <ellipse cx="180" cy="184" rx="91" ry="113" fill="#f8d8cd" />
-        <path
-          d="M89 165C80 74 131 53 181 53c62 0 102 40 94 119-28-15-47-43-56-67-26 37-65 57-130 60z"
-          fill="url(#avatar-hair)"
-        />
-        <path
-          d="M99 142c-8 46-5 79 8 105-23-12-29-45-19-77zM264 137c13 43 10 81-3 110 24-13 30-48 18-80z"
-          fill="#35416f"
-        />
-        <path
-          d="M117 147q20-12 39 0M204 147q20-12 39 0"
-          fill="none"
-          stroke="#756072"
-          stroke-width="5"
-          stroke-linecap="round"
-        />
-        <template v-if="state.emotion === 'happy'">
-          <path
-            d="M119 181q18-20 36 0M205 181q18-20 36 0"
-            fill="none"
-            stroke="#404665"
-            stroke-width="7"
-            stroke-linecap="round"
-          />
-        </template>
-        <template v-else-if="state.emotion === 'thinking'">
-          <ellipse cx="139" cy="180" rx="8" ry="13" fill="#444b70" />
-          <path
-            d="M207 180q17-12 33 0"
-            fill="none"
-            stroke="#444b70"
-            stroke-width="6"
-            stroke-linecap="round"
-          />
-        </template>
-        <template v-else>
-          <ellipse
-            cx="139"
-            cy="180"
-            :rx="state.emotion === 'surprised' ? 11 : 8"
-            :ry="state.emotion === 'surprised' ? 17 : 13"
-            fill="#444b70"
-          />
-          <ellipse
-            cx="221"
-            cy="180"
-            :rx="state.emotion === 'surprised' ? 11 : 8"
-            :ry="state.emotion === 'surprised' ? 17 : 13"
-            fill="#444b70"
-          />
-          <circle cx="136" cy="176" r="3" fill="#fff" />
-          <circle cx="218" cy="176" r="3" fill="#fff" />
-        </template>
-        <ellipse
-          cx="116"
-          cy="220"
-          rx="19"
-          ry="9"
-          fill="#efa9a9"
-          :opacity="state.emotion === 'happy' ? 0.65 : 0.3"
-        />
-        <ellipse
-          cx="244"
-          cy="220"
-          rx="19"
-          ry="9"
-          fill="#efa9a9"
-          :opacity="state.emotion === 'happy' ? 0.65 : 0.3"
-        />
-        <path
-          d="M178 190l-5 22 12 2"
-          fill="none"
-          stroke="#d7a79f"
-          stroke-width="3"
-          stroke-linecap="round"
-        />
-        <ellipse
-          cx="180"
-          cy="240"
-          :rx="state.emotion === 'surprised' ? 12 : 17"
-          :ry="mouthHeight"
-          fill="#9f5865"
-        />
-        <path
-          d="M108 341l-30 69M252 341l30 69"
-          stroke="#7685cf"
-          stroke-width="26"
-          stroke-linecap="round"
-        />
-      </svg>
+    <div
+      ref="stageHost"
+      class="avatar-stage"
+      title="按住拖动移动窗口"
+      @pointerdown="startDragging"
+    />
+
+    <div v-if="loadStatus !== 'ready'" class="avatar-overlay">
+      <strong v-if="loadStatus === 'loading'">正在加载 Live2D 皮肤…</strong>
+      <template v-else-if="loadStatus === 'error'">
+        <strong>皮肤加载失败</strong>
+        <p>{{ errorMessage }}</p>
+      </template>
+      <template v-else>
+        <strong>还没有可用的 Live2D 皮肤</strong>
+        <p>在主窗口「Live2D」页选择皮肤目录并加载皮肤</p>
+      </template>
     </div>
 
-    <div class="avatar-footer-hint">右键调整窗口 · OBS 窗口采集</div>
+    <div class="avatar-footer-hint">右键菜单 · OBS 窗口采集</div>
 
     <div
       class="avatar-resize-handle"
@@ -276,8 +410,7 @@ onBeforeUnmount(() => {
       >
         {{ locked ? "解锁位置与缩放" : "锁定位置与缩放" }}
       </button>
-      <button type="button" @click="resetPose">重置模型姿态</button>
-      <button type="button" disabled>开启虚拟摄像头（待接入）</button>
+      <button type="button" @click="resetPose">重置表情与口型</button>
       <div class="context-divider" />
       <button type="button" @click="hideWindow">隐藏窗口</button>
     </div>

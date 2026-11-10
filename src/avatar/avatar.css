@@ -106,56 +106,47 @@ body.avatar-mode {
   background: #8e9cec;
 }
 
-.avatar-character {
+.avatar-stage {
   position: absolute;
-  inset: 52px 0 20px;
+  inset: 0;
+  z-index: 1;
+}
+
+.avatar-stage canvas {
+  display: block;
+}
+
+.speaking .avatar-emotion-badge > span {
+  background: #6fd6a5;
+  box-shadow: 0 0 6px rgba(111, 214, 165, 0.9);
+}
+
+.avatar-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
-  transform-origin: center bottom;
-  transition: transform 250ms ease;
-  animation: avatar-breathe 3.6s ease-in-out infinite;
+  gap: 8px;
+  padding: 32px;
+  color: rgba(228, 234, 250, 0.85);
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
 }
 
-.avatar-character svg {
-  width: min(94%, 410px);
-  height: 100%;
-  overflow: visible;
-  filter: drop-shadow(0 15px 18px rgba(39, 46, 82, 0.12));
+.avatar-overlay strong {
+  font-size: 13px;
 }
 
-.emotion-happy .avatar-character {
-  animation: avatar-happy 1.8s ease-in-out infinite;
-}
-
-.emotion-surprised .avatar-character {
-  animation: avatar-surprised 420ms ease-out;
-}
-
-.emotion-thinking .avatar-character {
-  transform-origin: 50% 90%;
-  rotate: -2deg;
-}
-
-@keyframes avatar-breathe {
-  50% {
-    translate: 0 -4px;
-  }
-}
-
-@keyframes avatar-happy {
-  50% {
-    translate: 0 -9px;
-  }
-}
-
-@keyframes avatar-surprised {
-  0% {
-    scale: 0.96;
-  }
-  60% {
-    scale: 1.02;
-  }
+.avatar-overlay p {
+  margin: 0;
+  color: rgba(200, 208, 232, 0.6);
+  font-size: 10px;
+  line-height: 1.6;
+  word-break: break-all;
 }
 
 .avatar-footer-hint {

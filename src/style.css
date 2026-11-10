@@ -1112,3 +1112,153 @@ button {
     gap: 10px;
   }
 }
+
+/* Live2D 皮肤管理 */
+.root-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.root-input-row .el-input {
+  flex: 1;
+}
+
+.skin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.skin-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 10px 12px;
+  border: 1px solid rgba(120, 134, 180, 0.22);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.5);
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.skin-card:hover:not(:disabled) {
+  border-color: rgba(103, 124, 220, 0.55);
+  box-shadow: 0 8px 20px rgba(63, 79, 140, 0.12);
+  transform: translateY(-2px);
+}
+
+.skin-card.active {
+  border-color: #5f74d8;
+  box-shadow: 0 0 0 2px rgba(95, 116, 216, 0.25);
+}
+
+.skin-card:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.skin-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 84px;
+  height: 84px;
+  border-radius: 10px;
+  background: linear-gradient(160deg, #eef1fb, #dde3f5);
+  overflow: hidden;
+  color: #7d8fc9;
+  font-weight: 700;
+}
+
+.skin-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.skin-card strong {
+  font-size: 12px;
+  color: #2e3654;
+}
+
+.skin-card small {
+  color: #8b95b5;
+  font-size: 10px;
+}
+
+.skin-current {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #5f74d8;
+  color: #fff;
+  font-size: 9px;
+}
+
+.chip-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip-gap {
+  display: block;
+  margin-top: 14px;
+}
+
+.action-chip {
+  padding: 6px 12px;
+  border: 1px solid rgba(120, 134, 180, 0.3);
+  border-radius: 999px;
+  background: #fff;
+  color: #45507a;
+  cursor: pointer;
+  font-size: 11px;
+  transition: all 140ms ease;
+}
+
+.action-chip:hover {
+  border-color: #5f74d8;
+  color: #4157c9;
+  background: #f1f4ff;
+}
+
+.action-chip.motion {
+  border-style: dashed;
+}
+
+.linkage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px dashed rgba(130, 142, 180, 0.18);
+}
+
+.linkage-row:last-child {
+  border-bottom: 0;
+}
+
+.linkage-row strong {
+  font-size: 12px;
+  color: #333d61;
+}
+
+.linkage-row .field-help {
+  margin-top: 2px;
+}
+
+.linkage-select {
+  width: 200px;
+  flex-shrink: 0;
+}
+
+.empty-state.compact {
+  padding: 22px 0;
+}

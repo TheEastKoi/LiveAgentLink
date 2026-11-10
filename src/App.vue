@@ -1,18 +1,33 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Window } from "@tauri-apps/api/window";
 
 import { api } from "./api";
 import { SpeechQueue } from "./speech";
+import {
+  currentLinkage,
+  fireEventExpression,
+  live2dStore,
+  loadAvatarModel,
+  loadLive2dState,
+  modelFileUrl,
+  normalizeLinkage,
+  persistLive2d,
+  resetExpression,
+  setAvatarSpeaking,
+  stemOf,
+  triggerExpression,
+  triggerMotion,
+  type Live2dLinkage,
+} from "./avatar/link";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
-import type { AppSettings, EventType, LiveEvent, TriggerRule } from "./types";
+import type { AppSettings, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
 
 type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "rules" | "logs";
-type Emotion = "neutral" | "happy" | "surprised" | "thinking";
 
 const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "assistant", label: "直播弹幕助手", short: "LIVE" },
@@ -41,12 +56,6 @@ const voices = [
   { value: "zh-CN-liaoning-XiaobeiNeural", label: "晓北 · 东北方言" },
   { value: "zh-CN-shaanxi-XiaoniNeural", label: "小妮 · 陕西方言" },
 ];
-const emotions = ref<{ value: Emotion; label: string }[]>([
-  { value: "neutral", label: "平静" },
-  { value: "happy", label: "开心" },
-  { value: "surprised", label: "惊讶" },
-  { value: "thinking", label: "思考" },
-]);
 
 const settings = ref<AppSettings>({
   enabled: true,
@@ -72,16 +81,30 @@ const simulator = reactive({
 });
 const bridge = reactive({ type: "web", address: "127.0.0.1", port: 8765, token: "" });
 const rvc = ref({ pitch: 0, chunk: 160, lowLatency: true, monitor: false });
-const modelName = ref("");
-const modelInput = ref<HTMLInputElement>();
 const avatarWindowVisible = ref(false);
-const avatarState = ref({ emotion: "neutral" as Emotion, intensity: 65, mouthOpen: 0 });
-const physics = ref({ breathing: 35, swing: 45, smoothing: 70 });
-const expressionMappings = reactive([
-  { event: "观众进场", emotion: "happy", motion: "greeting" },
-  { event: "收到礼物", emotion: "surprised", motion: "surprise" },
-  { event: "AI 回复", emotion: "neutral", motion: "talk" },
-]);
+const live2dLoading = ref(false);
+const rootInput = ref("");
+const selectingSkin = ref("");
+const linkageDraft = reactive<Live2dLinkage>({
+  mouthSync: true,
+  aiReplyExpression: "",
+  eventExpressions: {},
+});
+const eventExpressionRows: { key: string; label: string }[] = [
+  { key: "member", label: "观众进场" },
+  { key: "follow", label: "新增关注" },
+  { key: "gift", label: "收到礼物" },
+  { key: "like", label: "观众点赞" },
+];
+const currentModel = computed<Live2dModelInfo | null>(
+  () =>
+    live2dStore.state?.models.find(
+      (item) => item.id === live2dStore.state?.currentModelId,
+    ) ?? null,
+);
+const expressionOptions = computed(() =>
+  (currentModel.value?.expressions ?? []).map((rel) => stemOf(rel)),
+);
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
 const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
@@ -106,10 +129,12 @@ const speechQueue = new SpeechQueue({
   onStart: (text) => {
     currentSpeech.value = text;
     pendingSpeech.value = speechQueue.pendingCount;
+    void setAvatarSpeaking(true);
   },
   onIdle: () => {
     currentSpeech.value = "";
     pendingSpeech.value = 0;
+    void setAvatarSpeaking(false);
   },
   onError: (message) => addLog("error", "播报失败", message),
 });
@@ -166,6 +191,8 @@ async function sendSimulatedEvent(): Promise<void> {
     const result = await api.simulateEvent(event);
     totalEvents.value += 1;
     addLog("event", eventTypeLabels.value[event.eventType], `${event.nick} · ${describeEvent(event)}`);
+    const expressionKey = { enter: "member", follow: "follow", gift: "gift" }[event.eventType as string];
+    if (expressionKey) void fireEventExpression(expressionKey);
     if (!settings.value.enabled) {
       addLog("event", "全局总开关已关闭", "事件已记录，规则与动作未执行");
     } else if (result.matchedRules.length > 0) {
@@ -236,7 +263,6 @@ async function openAvatarWindow(): Promise<void> {
     await window.show();
     await window.setFocus();
     avatarWindowVisible.value = true;
-    await updateAvatarState();
   } catch (error) {
     ElMessage.error(`皮套窗口打开失败：${String(error)}`);
   }
@@ -248,29 +274,70 @@ async function hideAvatarWindow(): Promise<void> {
   avatarWindowVisible.value = false;
 }
 
-async function updateAvatarState(): Promise<void> {
-  await emit("avatar-emotion", { ...avatarState.value });
+function syncLinkageDraft(): void {
+  Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage));
 }
 
-async function setEmotion(emotion: Emotion): Promise<void> {
-  avatarState.value.emotion = emotion;
-  await updateAvatarState();
+async function refreshLive2d(): Promise<void> {
+  live2dLoading.value = true;
+  try {
+    await loadLive2dState(true);
+    rootInput.value = live2dStore.state?.root ?? "";
+    syncLinkageDraft();
+  } catch (error) {
+    ElMessage.error(`皮肤目录读取失败：${String(error)}`);
+  } finally {
+    live2dLoading.value = false;
+  }
 }
 
-async function resetAvatarPose(): Promise<void> {
-  Object.assign(avatarState.value, { emotion: "neutral", intensity: 65, mouthOpen: 0 });
-  await emit("avatar-reset");
+async function applyRoot(): Promise<void> {
+  if (!rootInput.value.trim()) {
+    ElMessage.warning("请填写 Live2D 模型根目录的完整路径");
+    return;
+  }
+  live2dLoading.value = true;
+  try {
+    live2dStore.state = await api.setLive2dRoot(rootInput.value.trim());
+    rootInput.value = live2dStore.state.root;
+    syncLinkageDraft();
+    ElMessage.success(`已切换皮肤目录，发现 ${live2dStore.state.models.length} 个皮肤`);
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    live2dLoading.value = false;
+  }
 }
 
-function chooseModel(): void {
-  modelInput.value?.click();
+async function selectSkin(id: string): Promise<void> {
+  selectingSkin.value = id;
+  try {
+    await persistLive2d(id, currentLinkage());
+    await loadAvatarModel(id);
+    if (!avatarWindowVisible.value) await openAvatarWindow();
+  } catch (error) {
+    ElMessage.error(`皮肤加载失败：${String(error)}`);
+  } finally {
+    selectingSkin.value = "";
+  }
 }
 
-function modelSelected(event: Event): void {
-  const file = (event.target as HTMLInputElement).files?.[0];
-  if (!file) return;
-  modelName.value = file.name;
-  ElMessage.info("已记录模型文件；Live2D 渲染器将在后续迭代接入");
+let linkageSaveTimer = 0;
+
+function saveLinkage(): void {
+  window.clearTimeout(linkageSaveTimer);
+  linkageSaveTimer = window.setTimeout(() => {
+    void persistLive2d(live2dStore.state?.currentModelId ?? "", { ...linkageDraft })
+      .catch((error) => ElMessage.error(`联动设置保存失败：${String(error)}`));
+  }, 300);
+}
+
+async function previewExpression(name: string): Promise<void> {
+  await triggerExpression(name, true);
+}
+
+async function previewMotion(rel: string): Promise<void> {
+  await triggerMotion(stemOf(rel));
 }
 
 function openRuleDialog(rule?: TriggerRule): void {
@@ -359,6 +426,7 @@ onMounted(async () => {
   } catch (error) {
     addLog("error", "初始化失败", String(error));
   }
+  void refreshLive2d();
   const avatar = await Window.getByLabel("avatar");
   avatarWindowVisible.value = (await avatar?.isVisible()) ?? false;
   unlistenAvatarVisibility = await listen<{ visible: boolean }>(
@@ -801,10 +869,81 @@ onBeforeUnmount(() => {
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">皮套与悬浮窗口</h2>
+                <h2 class="panel-title">皮肤管理</h2>
+                <p class="panel-subtitle">
+                  扫描模型目录中的 Cubism 皮肤（model3.json），点击即可换装
+                </p>
+              </div>
+              <span class="soft-badge">{{
+                live2dStore.state
+                  ? `${live2dStore.state.models.length} 个皮肤`
+                  : "读取中"
+              }}</span>
+            </div>
+            <div class="panel-body">
+              <div class="form-block">
+                <label class="form-label">皮肤根目录</label>
+                <div class="root-input-row">
+                  <el-input
+                    v-model="rootInput"
+                    placeholder="例如 D:\AdminXue\Project\LiveAgentLink\live2D"
+                  /><el-button :loading="live2dLoading" @click="applyRoot"
+                    >应用</el-button
+                  ><el-button :loading="live2dLoading" @click="refreshLive2d"
+                    >重新扫描</el-button
+                  >
+                </div>
+              </div>
+              <div
+                v-if="live2dStore.state && live2dStore.state.models.length"
+                class="skin-grid"
+              >
+                <button
+                  v-for="model in live2dStore.state.models"
+                  :key="model.id"
+                  type="button"
+                  class="skin-card"
+                  :class="{
+                    active: model.id === live2dStore.state?.currentModelId,
+                  }"
+                  :disabled="selectingSkin === model.id"
+                  @click="selectSkin(model.id)"
+                >
+                  <span class="skin-thumb">
+                    <img
+                      v-if="model.icon && live2dStore.state"
+                      :src="modelFileUrl(live2dStore.state, model, model.icon)"
+                      :alt="model.name"
+                    />
+                    <span v-else>2D</span>
+                  </span>
+                  <strong>{{ model.name }}</strong>
+                  <small
+                    >{{ model.expressions.length }} 表情 ·
+                    {{ model.motions.length }} 动作</small
+                  >
+                  <span
+                    v-if="model.id === live2dStore.state?.currentModelId"
+                    class="skin-current"
+                    >当前皮肤</span
+                  >
+                </button>
+              </div>
+              <div v-else class="empty-state compact">
+                <strong>未发现 Live2D 皮肤</strong>
+                <p>把包含 .model3.json 的皮肤文件夹放进上面的根目录，然后重新扫描</p>
+              </div>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">皮套窗口</h2>
                 <p class="panel-subtitle">独立透明窗口是 OBS 的采集来源</p>
               </div>
-              <span class="soft-badge">窗口已可用</span>
+              <span class="soft-badge">{{
+                avatarWindowVisible ? "显示中" : "已隐藏"
+              }}</span>
             </div>
             <div class="panel-body">
               <div class="avatar-window-control">
@@ -826,150 +965,137 @@ onBeforeUnmount(() => {
                   >
                 </div>
               </div>
-              <div class="model-import">
-                <label class="form-label">Live2D 模型</label>
-                <div>
-                  <el-input
-                    :model-value="modelName"
-                    readonly
-                    placeholder="选择 .model3.json 文件"
-                  /><el-button @click="chooseModel">选择模型</el-button
-                  ><input
-                    ref="modelInput"
-                    class="visually-hidden"
-                    type="file"
-                    accept=".json"
-                    @change="modelSelected"
-                  />
-                </div>
-                <p class="field-help">
-                  当前悬浮窗使用内置矢量预览形象，Cubism 渲染器待接入。
-                </p>
-              </div>
-              <div class="physics-settings">
-                <label class="form-label">物理与姿态参数</label>
-                <div class="slider-block">
-                  <div class="slider-label">
-                    <span>呼吸幅度</span><span>{{ physics.breathing }}%</span>
-                  </div>
-                  <el-slider v-model="physics.breathing" :min="0" :max="100" />
-                </div>
-                <div class="slider-block">
-                  <div class="slider-label">
-                    <span>摆动幅度</span><span>{{ physics.swing }}%</span>
-                  </div>
-                  <el-slider v-model="physics.swing" :min="0" :max="100" />
-                </div>
-                <div class="slider-block">
-                  <div class="slider-label">
-                    <span>口型平滑</span><span>{{ physics.smoothing }}%</span>
-                  </div>
-                  <el-slider v-model="physics.smoothing" :min="0" :max="100" />
-                </div>
-              </div>
-              <el-button text @click="resetAvatarPose">重置模型姿态</el-button>
-            </div>
-          </section>
-          <section class="panel emotion-panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">情绪可视化调试</h2>
-                <p class="panel-subtitle">实时向皮套窗口发送情绪和口型参数</p>
-              </div>
-              <span class="debug-badge">DEBUG</span>
-            </div>
-            <div class="panel-body">
-              <div class="emotion-output">
-                <span>当前情绪标签</span><code>{{ avatarState.emotion }}</code
-                ><strong>{{
-                  emotions.find((item) => item.value === avatarState.emotion)
-                    ?.label
-                }}</strong>
-              </div>
-              <div class="emotion-buttons">
-                <button
-                  v-for="emotion in emotions"
-                  :key="emotion.value"
-                  type="button"
-                  :class="{ active: avatarState.emotion === emotion.value }"
-                  @click="setEmotion(emotion.value)"
-                >
-                  {{ emotion.label }}
-                </button>
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">情绪强度</label
-                  ><span>{{ avatarState.intensity }}%</span>
-                </div>
-                <el-slider
-                  v-model="avatarState.intensity"
-                  :min="0"
-                  :max="100"
-                  @input="updateAvatarState"
-                />
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">口型开合</label
-                  ><span>{{ avatarState.mouthOpen }}%</span>
-                </div>
-                <el-slider
-                  v-model="avatarState.mouthOpen"
-                  :min="0"
-                  :max="100"
-                  @input="updateAvatarState"
-                />
-              </div>
-              <div class="debug-stream">
-                <div>
-                  <span>emotion</span><code>{{ avatarState.emotion }}</code>
-                </div>
-                <div>
-                  <span>mouth_open_y</span
-                  ><code>{{ (avatarState.mouthOpen / 100).toFixed(2) }}</code>
-                </div>
-                <div>
-                  <span>intensity</span
-                  ><code>{{ (avatarState.intensity / 100).toFixed(2) }}</code>
-                </div>
-              </div>
-              <el-button class="full-width" @click="openAvatarWindow"
-                >在悬浮窗中查看效果</el-button
-              >
+              <p class="field-help">
+                窗口内按住模型拖动改变位置，右下角拖拽缩放，右键呼出菜单锁定。
+              </p>
             </div>
           </section>
         </div>
-        <section class="panel mapping-panel">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">事件表情与动作映射</h2>
-              <p class="panel-subtitle">
-                映射配置预览，模型动作名需与导入资源一致
-              </p>
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">动作与表情</h2>
+                <p class="panel-subtitle">
+                  {{ currentModel ? `当前皮肤：${currentModel.name}` : "先在上方选择一个皮肤" }}
+                </p>
+              </div>
+              <el-button
+                size="small"
+                text
+                :disabled="!currentModel"
+                @click="resetExpression"
+                >重置表情</el-button
+              >
             </div>
-          </div>
-          <el-table :data="expressionMappings"
-            ><el-table-column
-              prop="event"
-              label="触发事件"
-              min-width="160" /><el-table-column
-              label="情绪标签"
-              min-width="160"
-              ><template #default="{ row }"
-                ><el-select v-model="row.emotion"
-                  ><el-option
-                    v-for="emotion in emotions"
-                    :key="emotion.value"
-                    :value="emotion.value"
-                    :label="
-                      emotion.label
-                    " /></el-select></template></el-table-column
-            ><el-table-column label="Live2D 动作组" min-width="200"
-              ><template #default="{ row }"
-                ><el-input v-model="row.motion" /></template></el-table-column
-          ></el-table>
-        </section>
+            <div class="panel-body">
+              <template v-if="currentModel">
+                <label class="form-label">表情（{{ currentModel.expressions.length }}）</label>
+                <div class="chip-group">
+                  <button
+                    v-for="rel in currentModel.expressions"
+                    :key="rel"
+                    type="button"
+                    class="action-chip"
+                    @click="previewExpression(stemOf(rel))"
+                  >
+                    {{ stemOf(rel) }}
+                  </button>
+                  <span
+                    v-if="!currentModel.expressions.length"
+                    class="field-help"
+                    >该皮肤没有表情文件（.exp3.json）</span
+                  >
+                </div>
+                <label class="form-label chip-gap">动作（{{ currentModel.motions.length }}）</label>
+                <div class="chip-group">
+                  <button
+                    v-for="rel in currentModel.motions"
+                    :key="rel"
+                    type="button"
+                    class="action-chip motion"
+                    @click="previewMotion(rel)"
+                  >
+                    {{ stemOf(rel) }}
+                  </button>
+                  <span v-if="!currentModel.motions.length" class="field-help"
+                    >该皮肤没有动作文件（.motion3.json）</span
+                  >
+                </div>
+              </template>
+              <div v-else class="empty-state compact">
+                <strong>未选择皮肤</strong>
+                <p>选择皮肤后即可在这里点按预览每个表情和动作</p>
+              </div>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">AI 与直播联动</h2>
+                <p class="panel-subtitle">
+                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
+                </p>
+              </div>
+              <span class="soft-badge">已生效于皮套窗口</span>
+            </div>
+            <div class="panel-body">
+              <div class="linkage-row">
+                <div>
+                  <strong>说话时同步口型</strong>
+                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
+                </div>
+                <el-switch
+                  v-model="linkageDraft.mouthSync"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>AI 回复表情</strong>
+                  <p class="field-help">AI 生成回复时触发一次该表情</p>
+                </div>
+                <el-select
+                  v-model="linkageDraft.aiReplyExpression"
+                  class="linkage-select"
+                  :disabled="!currentModel"
+                  @change="saveLinkage"
+                >
+                  <el-option value="" label="不触发" />
+                  <el-option
+                    v-for="name in expressionOptions"
+                    :key="name"
+                    :value="name"
+                    :label="name"
+                  />
+                </el-select>
+              </div>
+              <div
+                v-for="row in eventExpressionRows"
+                :key="row.key"
+                class="linkage-row"
+              >
+                <div>
+                  <strong>{{ row.label }}</strong>
+                </div>
+                <el-select
+                  v-model="linkageDraft.eventExpressions[row.key]"
+                  class="linkage-select"
+                  :disabled="!currentModel"
+                  @change="saveLinkage"
+                >
+                  <el-option value="" label="不触发" />
+                  <el-option
+                    v-for="name in expressionOptions"
+                    :key="name"
+                    :value="name"
+                    :label="name"
+                  />
+                </el-select>
+              </div>
+            </div>
+          </section>
+        </div>
       </template>
 
       <template v-if="activeTab === 'rules'">

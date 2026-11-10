@@ -2,8 +2,8 @@ use std::{collections::VecDeque, net::TcpListener, sync::Mutex, time::Duration};
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Json,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Json, Response},
     routing::{get, post},
     Router,
 };
@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::{
+    live2d::SharedLive2dRoot,
     protocol::{self, DecodeResult},
     AppState,
 };
@@ -101,10 +102,11 @@ pub struct BridgeService {
     commands: std::sync::Arc<Mutex<VecDeque<OutgoingCommand>>>,
     notify: std::sync::Arc<Notify>,
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
+    live2d_root: SharedLive2dRoot,
 }
 
 impl BridgeService {
-    pub fn new(app: AppHandle, token: String) -> Self {
+    pub fn new(app: AppHandle, token: String, live2d_root: SharedLive2dRoot) -> Self {
         Self {
             info: BridgeInfo {
                 address: String::new(),
@@ -114,6 +116,7 @@ impl BridgeService {
             commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             notify: std::sync::Arc::new(Notify::new()),
             room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
+            live2d_root,
         }
     }
 
@@ -140,6 +143,7 @@ impl BridgeService {
                 .route("/v1/bind", post(bind_room))
                 .route("/v1/commands", get(take_command))
                 .route("/v1/results", post(receive_result))
+                .route("/live2d/{*path}", get(serve_live2d))
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
                 .with_state(service);
             if let Err(error) = axum::serve(listener, router).await {
@@ -276,6 +280,58 @@ fn normalize_room_id(input: &str) -> Result<String, String> {
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "name": "LiveAgentLink", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+/// Live2D 模型文件静态服务：仅 GET、仅本机回环、仅模型根目录内文件。
+/// WebView 跨源 fetch / WebGL 贴图需要 CORS 头。
+async fn serve_live2d(
+    State(service): State<BridgeService>,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
+    let not_found = || {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(axum::body::Body::empty())
+            .expect("static response")
+    };
+    if rel
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "..")
+    {
+        return not_found();
+    }
+    let root = match service.live2d_root.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return not_found(),
+    };
+    let path = root.join(&rel);
+    if !path.is_file() {
+        return not_found();
+    }
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return not_found();
+    };
+    let mime = match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "moc3" => "application/octet-stream",
+        _ => "application/octet-stream",
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .body(axum::body::Body::from(bytes))
+        .expect("static response")
 }
 
 fn authorize(service: &BridgeService, headers: &HeaderMap) -> Result<(), StatusCode> {

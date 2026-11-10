@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type {
   AppSettings,
+  Live2dUiState,
   LiveEvent,
   ProcessResult,
   SpeechAudio,
@@ -55,4 +56,9 @@ export const api = {
   startDraw: () => invoke<GameSnapshot>("start_draw"),
   stopGames: () => invoke<GameSnapshot>("stop_games"),
   gameSnapshot: () => invoke<GameSnapshot>("game_snapshot"),
+  getLive2dState: () => invoke<Live2dUiState>("get_live2d_state"),
+  saveLive2dState: (currentModelId: string, linkage: unknown) =>
+    invoke<void>("save_live2d_state", { currentModelId, linkage }),
+  setLive2dRoot: (path: string) =>
+    invoke<Live2dUiState>("set_live2d_root", { path }),
 };
