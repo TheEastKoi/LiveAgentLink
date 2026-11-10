@@ -727,6 +727,10 @@ button {
   grid-template-columns: minmax(470px, 1.1fr) minmax(380px, 0.9fr);
   gap: 18px;
 }
+
+.live2d-grid + .live2d-grid {
+  margin-top: 18px;
+}
 .avatar-window-control {
   display: grid;
   grid-template-columns: 135px 1fr;

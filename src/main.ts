@@ -8,7 +8,7 @@ import "./avatar/avatar.css";
 import "./live-assistant/live-assistant.css";
 
 const view = new URLSearchParams(window.location.search).get("view");
-// 皮套窗口依赖 pixi/Cubism 等大库，独立成 chunk 按需加载，避免拖垮主窗口
+// 皮套窗口依赖 live2d-renderer/Cubism 等大库，独立成 chunk 按需加载，避免拖垮主窗口
 const AvatarWindow = defineAsyncComponent(() => import("./avatar/AvatarWindow.vue"));
 const rootComponent = view === "avatar" ? AvatarWindow : App;
 if (view === "avatar") {

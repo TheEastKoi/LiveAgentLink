@@ -3,11 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type * as PixiModule from "pixi.js";
-import type { Live2DModel as Live2DModelType } from "pixi-live2d-display/cubism4";
+import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
 import { modelFileUrl, stemOf } from "./link";
+import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource } from "./live2d";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
@@ -45,109 +45,122 @@ function flashMotionNotice(text: string): void {
   }, 2500);
 }
 
-// pixi / pixi-live2d-display 体积大且只在皮套窗口使用，全部按需动态加载
-let PIXI: typeof PixiModule | null = null;
-let Live2DModelCtor: typeof Live2DModelType | null = null;
-let MotionPriorityRef: { IDLE: number; FORCE?: number } | null = null;
-let pixiApp: PixiModule.Application | null = null;
-let model: Live2DModelType | null = null;
-let modelBaseWidth = 0;
-let modelBaseHeight = 0;
+// live2d-renderer/Cubism 体积大且只在皮套窗口使用，随 AvatarWindow 异步 chunk 加载
+let l2d: AvatarLive2DModel | null = null;
+let canvasEl: HTMLCanvasElement | null = null;
+let audioContext: AudioContext | null = null;
 let mouthValue = 0;
 let speakPhase = 0;
 let unlistenFns: UnlistenFn[] = [];
 let cachedState: Live2dUiState | null = null;
+/** 加载序号：快速连续切换皮肤时，过期的加载结果直接丢弃，避免覆盖新模型 */
+let loadToken = 0;
 
-/** Cubism Core 是 emscripten UMD，用传统 script 标签注入全局最稳妥 */
-async function ensureCubismCore(): Promise<void> {
-  const scope = window as unknown as { Live2DCubismCore?: unknown };
-  if (scope.Live2DCubismCore) return;
-  await new Promise<void>((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = "live2dcubismcore.min.js";
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Cubism Core 运行时加载失败"));
-    document.head.appendChild(script);
-  });
-  if (!scope.Live2DCubismCore) {
-    throw new Error("Cubism Core 未注册到全局环境");
+/** 口型驱动：包进模型 update 的最前面，保证写在动作/表情求值之前（与官方 lipsync 同一时机） */
+function driveMouth(model: AvatarLive2DModel): void {
+  let target = 0;
+  if (speaking.value) {
+    speakPhase += 0.32 + Math.random() * 0.08;
+    target = 0.2 + 0.6 * Math.abs(Math.sin(speakPhase));
   }
+  mouthValue += (target - mouthValue) * 0.45;
+  model.setParameter("ParamMouthOpenY", mouthValue);
 }
 
+/** 让模型按窗口尺寸适配：scale=1 时角色高度正好铺满画布，据此按宽高比收放 */
 function fitModel(): void {
-  if (!pixiApp || !model || modelBaseWidth <= 0 || modelBaseHeight <= 0) return;
-  const { width, height } = pixiApp.screen;
-  const scale = Math.min(width / modelBaseWidth, height / modelBaseHeight) * 0.95;
-  model.scale.set(scale);
-  model.x = (width - modelBaseWidth * scale) / 2;
-  model.y = height - modelBaseHeight * scale;
+  const host = stageHost.value;
+  if (!l2d || !canvasEl || !host) return;
+  const width = host.clientWidth;
+  const height = host.clientHeight;
+  if (width <= 0 || height <= 0) return;
+  if (canvasEl.width !== width || canvasEl.height !== height) {
+    canvasEl.width = width;
+    canvasEl.height = height;
+    l2d.resize();
+  }
+  const aspect = modelAspect(l2d);
+  l2d.scale = Math.min(1, ((width / height) * 0.98) / aspect);
+  l2d.x = width / 2;
+  l2d.y = 0;
+  l2d.centerModel();
 }
 
 function destroyModel(): void {
-  if (model) {
-    pixiApp?.stage.removeChild(model);
-    model.destroy();
-    model = null;
+  if (l2d) {
+    try {
+      l2d.destroy();
+    } catch {
+      // 已释放或渲染上下文丢失时忽略，保证能继续加载下一个皮肤
+    }
+    l2d = null;
   }
+  canvasEl?.remove();
+  canvasEl = null;
+}
+
+function sharedAudioContext(): AudioContext {
+  audioContext ??= new AudioContext();
+  return audioContext;
 }
 
 async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<void> {
-  if (!pixiApp || !Live2DModelCtor || !MotionPriorityRef) return;
+  const host = stageHost.value;
+  if (!host) return;
+  const token = ++loadToken;
   loadStatus.value = "loading";
   errorMessage.value = "";
   destroyModel();
+  let canvas: HTMLCanvasElement | null = null;
   try {
-    const settingsUrl = modelFileUrl(state, info, info.modelFile);
-    const response = await fetch(settingsUrl);
-    if (!response.ok) throw new Error(`模型描述文件读取失败（HTTP ${response.status}）`);
-    const settings = (await response.json()) as Record<string, unknown> & {
-      FileReferences?: Record<string, unknown>;
+    const source = await prepareModelSource(state, info);
+    canvas = document.createElement("canvas");
+    host.appendChild(canvas);
+    canvasEl = canvas;
+    const options: Live2DModelOptions = {
+      autoAnimate: true,
+      autoInteraction: false,
+      tapInteraction: false,
+      randomMotion: false,
+      enableLipsync: false, // 口型由 TTS 事件驱动（driveMouth），不走内置音频分析
+      zoomEnabled: false,
+      enablePan: false,
+      doubleClickReset: false,
+      audioContext: sharedAudioContext(),
+      cubismCorePath: "live2dcubismcore.min.js",
     };
-    // VTube Studio 模型的动作/表情不写在 model3.json 里，这里按目录扫描结果注入
-    const refs = (settings.FileReferences = settings.FileReferences ?? {});
-    const motions: Record<string, { File: string }[]> = {};
-    for (const rel of info.motions) motions[stemOf(rel)] = [{ File: rel }];
-    refs.Motions = motions;
-    refs.Expressions = info.expressions.map((rel) => ({ Name: stemOf(rel), File: rel }));
-    (settings as { url?: string }).url = settingsUrl;
-
-    const next = await Live2DModelCtor.from(settings as never, {
-      autoInteract: false,
-      crossOrigin: "anonymous",
-    });
-    model = next;
-    modelBaseWidth = next.width;
-    modelBaseHeight = next.height;
-    pixiApp.stage.addChild(next);
-    fitModel();
+    const next = new AvatarLive2DModel(canvas, options, source);
+    // 文件清单已在 source 里，上游的 link 参数用不到（loadBuffers 被整体覆写）
+    await next.load("");
+    // 期间又切换了皮肤：丢弃这次过期结果
+    if (token !== loadToken) {
+      next.destroy();
+      canvas.remove();
+      return;
+    }
+    // 关键：高精度遮罩。默认经典路径不会把遮罩画进缓冲，口腔/额头等裁剪全失效
+    enableHighPrecisionMask(next);
+    const baseUpdate = next.update.bind(next);
+    next.update = () => {
+      driveMouth(next);
+      baseUpdate();
+    };
+    l2d = next;
     modelName.value = info.name;
     loadStatus.value = "ready";
+    fitModel();
     resetHotkeyParams();
     // 待机动作（VTube 标配 IDLE，存在才播）
-    const idleGroup = Object.keys(motions).find((group) => group.toUpperCase() === "IDLE");
-    if (idleGroup) {
-      void next
-        .motion(idleGroup, 0, MotionPriorityRef.IDLE as never)
-        .then((ok) => {
-          if (ok === false) flashMotionNotice("待机动作未能播放");
-        })
-        .catch(() => flashMotionNotice("待机动作加载出错"));
-    }
-    // 预加载全部动作文件：加载阶段就暴露问题（点击失败会在徽章悬浮提示原因）
-    const motionManager = (next as unknown as {
-      internalModel?: { motionManager?: { loadMotion?: (g: string, i: number) => Promise<unknown> } };
-    }).internalModel?.motionManager;
-    for (const [group] of Object.entries(motions)) {
-      void motionManager
-        ?.loadMotion?.(group, 0)
-        .then((loaded) => {
-          if (!loaded) flashMotionNotice(`动作「${group}」加载失败`);
-        })
-        .catch((e: unknown) =>
-          flashMotionNotice(`动作「${group}」加载出错：${String(e).slice(0, 60)}`),
-        );
+    const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
+    if (idle) {
+      const handle = await next.startMotion(stemOf(idle), 0, 1);
+      if (handle === undefined) flashMotionNotice("待机动作未能播放");
     }
   } catch (error) {
+    canvas?.remove();
+    if (canvasEl === canvas) canvasEl = null;
+    if (token !== loadToken) return;
+    if (l2d) return; // 更新一次的加载已把状态置好
     loadStatus.value = "error";
     errorMessage.value = error instanceof Error ? error.message : String(error);
     modelName.value = "";
@@ -223,31 +236,22 @@ function stopResize(): void {
   resizing.value = false;
 }
 
-function setMouthParam(value: number): void {
-  if (!model) return;
-  (model.internalModel.coreModel as { setParameterValueById?: (id: string, v: number) => void })
-    .setParameterValueById?.("ParamMouthOpenY", value);
-}
-
 /**
  * VTube 热键挂件（黑脸/脸红/眼镜等 key* 参数）在 moc3 里的存档值常常是「开」，
  * VTube Studio 运行时会每帧按用户开关覆写，我们这里统一关掉，避免脸上挂黑色方块
  */
 function resetHotkeyParams(): void {
-  if (!model) return;
-  const core = model.internalModel.coreModel as {
-    _model?: {
-      parameters?: { ids?: ArrayLike<string>; minimumValues?: ArrayLike<number>; count?: number };
-    };
-    setParameterValueById?: (id: string, v: number) => void;
+  if (!l2d) return;
+  const core = l2d.model as unknown as {
+    getModel?: () => { parameters?: { ids?: ArrayLike<string>; minimumValues?: ArrayLike<number>; count?: number } };
   };
-  const params = core._model?.parameters;
-  if (!params?.ids || !core.setParameterValueById) return;
+  const params = core.getModel?.().parameters;
+  if (!params?.ids) return;
   const count = params.count ?? params.ids.length;
   for (let i = 0; i < count; i += 1) {
     const id = params.ids[i];
     if (/^key\d*$/i.test(id)) {
-      core.setParameterValueById(id, params.minimumValues?.[i] ?? 0);
+      l2d.setParameter(id, params.minimumValues?.[i] ?? 0);
     }
   }
 }
@@ -255,71 +259,37 @@ function resetHotkeyParams(): void {
 function resetPose(): void {
   menuOpen.value = false;
   mouthValue = 0;
-  void model?.expression().catch(() => undefined);
-  setMouthParam(0);
+  if (!l2d) return;
+  // 表情是常驻 motion 队列，重置=清空表情队列；口型参数归零
+  const manager = l2d.expressionManager as unknown as { stopAllMotions?: () => void } | null;
+  manager?.stopAllMotions?.();
+  l2d.setParameter("ParamMouthOpenY", 0);
+}
+
+function onWindowResize(): void {
+  fitModel();
 }
 
 onMounted(async () => {
-  const host = stageHost.value;
-  if (!host) return;
-  try {
-    loadStatus.value = "loading";
-    await ensureCubismCore();
-    PIXI = await import("pixi.js");
-    const cubism4 = await import("pixi-live2d-display/cubism4");
-    Live2DModelCtor = cubism4.Live2DModel;
-    MotionPriorityRef = cubism4.MotionPriority;
-  } catch (error) {
-    loadStatus.value = "error";
-    errorMessage.value = error instanceof Error ? error.message : String(error);
-    return;
-  }
-  pixiApp = new PIXI.Application({
-    backgroundAlpha: 0,
-    resizeTo: host,
-    autoDensity: true,
-    antialias: true,
-  });
-  host.appendChild(pixiApp.view as HTMLCanvasElement);
-  pixiApp.renderer.on("resize", fitModel);
-  // 口型驱动：挂在共享 ticker 的 LOW 优先级，保证在模型动作/表情更新之后写入
-  PIXI.Ticker.shared.add(
-    () => {
-      if (!model) return;
-      let target = 0;
-      if (speaking.value) {
-        speakPhase += 0.32 + Math.random() * 0.08;
-        target = 0.2 + 0.6 * Math.abs(Math.sin(speakPhase));
-      }
-      mouthValue += (target - mouthValue) * 0.45;
-      setMouthParam(mouthValue);
-    },
-    undefined,
-    PIXI.UPDATE_PRIORITY.LOW,
-  );
   await loadInitial();
+  window.addEventListener("resize", onWindowResize);
   if (!currentWindow) return;
   unlistenFns = [
-    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
-    await listen<string>("avatar-expression", (event) => {
-      if (!model) return;
+    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<string>("avatar-expression", (event) => {
+      if (!l2d) return;
       const name = event.payload;
       if (name) {
-        void model.expression(name).catch(() => undefined);
+        l2d.setExpression(name);
       } else {
-        void model.expression().catch(() => undefined);
+        const manager = l2d.expressionManager as unknown as { stopAllMotions?: () => void } | null;
+        manager?.stopAllMotions?.();
       }
     }),
-    await listen<string>("avatar-motion", (event) => {
-      if (!model || !event.payload) return;
+    await listen<string>("avatar-motion", async (event) => {
+      if (!l2d || !event.payload) return;
       // FORCE 优先级：打断待机/当前动作，确保点击立即有反应
-      const priority = (MotionPriorityRef?.FORCE ?? 3) as never;
-      void model
-        .motion(event.payload, 0, priority)
-        .then((ok) => {
-          if (ok === false) flashMotionNotice(`动作「${event.payload}」未能播放`);
-        })
-        .catch(() => flashMotionNotice(`动作「${event.payload}」加载出错`));
+      const handle = await l2d.startMotion(event.payload, 0, 3);
+      if (handle === undefined) flashMotionNotice(`动作「${event.payload}」未能播放`);
     }),
     await listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
@@ -330,14 +300,15 @@ onMounted(async () => {
       await hideWindow();
     }),
   ];
+  // 兜底：部分环境窗口缩放不触发 webview 的 resize 事件
+  unlistenFns.push(await currentWindow.onResized(() => fitModel()));
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("resize", onWindowResize);
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
   destroyModel();
-  pixiApp?.destroy(true);
-  pixiApp = null;
 });
 </script>
 
