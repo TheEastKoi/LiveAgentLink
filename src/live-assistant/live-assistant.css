@@ -56,6 +56,10 @@
 .bind-status.bound .bind-dot { background: #7c9ae8; }
 .bind-status.online { background: #edf8f3; }
 .bind-status.online .bind-dot { background: #40b98b; box-shadow: 0 0 0 4px #dcf3ea; }
+.bind-status.connecting { background: #f0f6ff; }
+.bind-status.connecting .bind-dot { background: #6a9ae8; box-shadow: 0 0 0 4px #e2edff; animation: bind-pulse 1.2s ease-in-out infinite; }
+.bind-status.connecting .bind-status-text strong { color: #4a6fc9; }
+@keyframes bind-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .bind-status-text strong { display: block; color: #a18b66; font-size: 11px; }
 .bind-status.bound .bind-status-text strong { color: #5676c9; }
 .bind-status.online .bind-status-text strong { color: #338c6c; }

@@ -189,6 +189,23 @@ let unlistenBound: UnlistenFn | undefined;
 
 const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
 const bound = computed(() => !!config.value.roomUrl.trim());
+/** 绑定成功后的连接宽限期：这段时间没收到帧也显示「连接中…」，超时才算未连接 */
+const bindGraceUntil = ref(0);
+const connecting = computed(
+  () => bound.value && !connected.value && clock.value < bindGraceUntil.value,
+);
+const bindStateLabel = computed(() => {
+  if (!bound.value) return "未连接";
+  if (connected.value) return "已绑定 · 已连接";
+  if (connecting.value) return "已绑定 · 连接中…";
+  return "已绑定 · 未连接";
+});
+const bindStateHint = computed(() => {
+  if (!config.value.roomUrl) return "在上方输入链接点绑定，或在扩展弹窗点「链接直播间」";
+  if (connected.value) return `当前绑定：${config.value.roomUrl}`;
+  if (connecting.value) return "正在等待直播间数据流入，正常几秒内完成";
+  return `当前绑定：${config.value.roomUrl}；未收到数据，请刷新直播间标签页`;
+});
 const filteredEvents = computed(() =>
   eventFilter.value === "all" ? events.value : events.value.filter((event) => event.type === eventFilter.value),
 );
@@ -224,6 +241,7 @@ async function bindRoom(): Promise<void> {
     return;
   }
   config.value.roomUrl = normalized;
+  bindGraceUntil.value = Date.now() + 15000;
   try {
     await api.saveAssistantConfig(config.value);
     ElMessage.success("已绑定我的直播间；其他房间的事件会被忽略");
@@ -500,6 +518,7 @@ onMounted(async () => {
       if (!roomId) return;
       // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
       config.value.roomUrl = `https://live.douyin.com/${roomId}`;
+      bindGraceUntil.value = Date.now() + 15000;
       addRecord("info", "已自动识别真实房间号", `绑定已切换到 ${roomId}，无需手动换算`);
       ElMessage.success(`已自动识别真实房间号并更新绑定：${roomId}`);
     });
@@ -508,6 +527,7 @@ onMounted(async () => {
       if (!roomUrl) return;
       // 扩展「链接直播间」：桥接已更新绑定并持久化，这里只同步绑定框（deep watch 会再次保存，值一致）
       config.value.roomUrl = roomUrl;
+      bindGraceUntil.value = Date.now() + 15000;
       addRecord("info", "已从扩展链接直播间", `绑定已更新为 ${roomUrl}`);
       ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
     });
@@ -552,7 +572,7 @@ onBeforeUnmount(() => {
           <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证规则</p></div>
         </section>
         <aside class="assistant-side">
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: connected }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ config.roomUrl ? (connected ? '已绑定 · 已连接' : '已绑定 · 未连接') : '未连接' }}</strong><small>{{ config.roomUrl ? `当前绑定：${config.roomUrl}` : '在上方输入链接点绑定，或在扩展弹窗点「链接直播间」' }}</small></div></div><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框" }}</div></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框" }}</div></div></section>
           <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实规则、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
         </aside>
       </div>

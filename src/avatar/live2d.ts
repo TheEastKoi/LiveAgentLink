@@ -109,15 +109,12 @@ export class AvatarLive2DModel extends Live2DCubismModel {
 
     const textureImages: HTMLImageElement[] = [];
     for (let i = 0; i < this.settings.getTextureCount(); i += 1) {
-      const response = await fetch(fileUrl(this.settings.getTextureFileName(i)));
+      const rel = this.settings.getTextureFileName(i);
+      const response = await fetch(fileUrl(rel));
       if (!response.ok) {
-        throw new Error(`模型贴图读取失败（HTTP ${response.status}）`);
+        throw new Error(`模型贴图 ${rel} 读取失败（HTTP ${response.status}）`);
       }
-      const image = new Image();
-      image.src = URL.createObjectURL(await response.blob());
-      await image.decode();
-      URL.revokeObjectURL(image.src);
-      textureImages.push(image);
+      textureImages.push(await decodeTextureImage(await response.blob(), rel));
     }
 
     this.buffers = {
@@ -131,6 +128,70 @@ export class AvatarLive2DModel extends Live2DCubismModel {
     };
     return this.buffers;
   };
+}
+
+/**
+ * 解码单张贴图，多路径兜底：
+ * 1. `<img>.decode()` 常规路径；
+ * 2. `createImageBitmap` —— Chromium 里它走独立的 GPU 进程解码管线，很多 `<img>` 解码失败的环境它能成功；
+ * 3. 逐次减半尺寸再 createImageBitmap —— 部分 WebView2 环境无法按原尺寸分配超大贴图（如 8192×8192），
+ *    半尺寸通常能过；贴图坐标是归一化 UV，缩小后模型照常渲染，只是略糊。
+ * 返回类型保持 HTMLImageElement 以兼容上游 buffers 类型，实际可能是 ImageBitmap（texImage2D 均接受）。
+ */
+async function decodeTextureImage(blob: Blob, rel: string): Promise<HTMLImageElement> {
+  const attempts: string[] = [];
+  try {
+    const image = new Image();
+    image.src = URL.createObjectURL(blob);
+    await image.decode();
+    URL.revokeObjectURL(image.src);
+    return image;
+  } catch (error) {
+    attempts.push(`img.decode: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const pngSize = (() => {
+    // PNG 头固定布局：16-19 宽、20-23 高（大端）
+    try {
+      return blob.slice(0, 24).arrayBuffer().then((buffer) => {
+        const view = new DataView(buffer);
+        return view.byteLength >= 24 && view.getUint32(0) === 0x89504e47
+          ? { width: view.getUint32(16), height: view.getUint32(20) }
+          : null;
+      });
+    } catch {
+      return Promise.resolve(null);
+    }
+  })();
+
+  // 注意：Live2D 模型是预乘 alpha 渲染（UNPACK_PREMULTIPLY_ALPHA_WEBGL 对 ImageBitmap 源不生效，
+  // 预乘必须在解码时做进去），否则半透明辉光材质（尾巴等）颜色失真
+  try {
+    const bitmap = await createImageBitmap(blob, { premultiplyAlpha: "premultiply" });
+    console.warn(`[live2d] 贴图 ${rel} 经 createImageBitmap 兜底解码`);
+    return bitmap as unknown as HTMLImageElement;
+  } catch (error) {
+    attempts.push(`createImageBitmap: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const size = await pngSize;
+  if (size) {
+    for (let scale = 2; scale <= 16; scale *= 2) {
+      try {
+        const bitmap = await createImageBitmap(blob, {
+          resizeWidth: Math.max(1, Math.round(size.width / scale)),
+          resizeHeight: Math.max(1, Math.round(size.height / scale)),
+          resizeQuality: "high",
+          premultiplyAlpha: "premultiply",
+        });
+        console.warn(`[live2d] 贴图 ${rel} 已按 1/${scale} 尺寸解码（原 ${size.width}×${size.height}）`);
+        return bitmap as unknown as HTMLImageElement;
+      } catch {
+        // 继续缩小
+      }
+    }
+  }
+  throw new Error(`模型贴图 ${rel} 解码失败（${attempts.join("；")}）`);
 }
 
 /** 高精度遮罩：不把遮罩画进缓冲的经典路径会让口腔/额头等裁剪全部失效（见 docs/live2d修复.md） */

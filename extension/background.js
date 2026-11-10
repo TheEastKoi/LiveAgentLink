@@ -3,9 +3,13 @@ let polling = false;
 
 async function config() {
   const data = await chrome.storage.local.get('liveAgentLink.bridge');
+  const rawToken = String(data['liveAgentLink.bridge']?.token || '').trim();
+  // 容错：用户可能把「地址：xxx 令牌：yyy」整段粘进令牌栏，这里提取第一段 32~64 位十六进制，
+  // 而不是简单删掉非十六进制字符（那会把地址里的数字拼进令牌，越改越错）
+  const tokenMatch = rawToken.match(/[0-9a-fA-F]{32,64}/);
   return {
     address: String(data['liveAgentLink.bridge']?.address || DEFAULT_ADDRESS).replace(/\/+$/, ''),
-    token: String(data['liveAgentLink.bridge']?.token || '').trim().replace(/[^0-9a-fA-F]/g, ''),
+    token: tokenMatch ? tokenMatch[0] : rawToken.replace(/[^0-9a-fA-F]/g, ''),
   };
 }
 

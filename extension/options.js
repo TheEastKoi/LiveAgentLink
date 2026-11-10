@@ -9,11 +9,28 @@ async function load() {
   token.value = value.token || '';
 }
 
+/** 从任意粘贴内容中提取桥接地址和令牌：支持「地址：xxx 令牌：yyy」整段粘贴进任一栏 */
+function extractBridge(addressText, tokenText) {
+  const addr = (addressText || '').trim();
+  const tok = (tokenText || '').trim();
+  const combined = `${addr}\n${tok}`;
+  // 地址：优先取地址栏里已有的 URL；否则从整段内容里抓第一个 http(s) 链接
+  const urlMatch = addr.match(/https?:\/\/[^\s，,；;]+/) || combined.match(/https?:\/\/[^\s，,；;]+/);
+  const address = (urlMatch ? urlMatch[0] : addr).replace(/\/+$/, '');
+  // 令牌：抓第一段连续的 32~64 位十六进制（整段文字里也能准确定位令牌本体）
+  const tokenMatch = combined.match(/[0-9a-fA-F]{32,64}/);
+  const token = tokenMatch ? tokenMatch[0] : tok.replace(/[^0-9a-fA-F]/g, '');
+  return { address, token };
+}
+
 document.querySelector('#save').addEventListener('click', async () => {
-  await chrome.storage.local.set({
-    'liveAgentLink.bridge': { address: address.value.trim().replace(/\/+$/, ''), token: token.value.trim() },
-  });
-  status.textContent = '已保存。请刷新已打开的抖音直播间。';
+  const parsed = extractBridge(address.value, token.value);
+  await chrome.storage.local.set({ 'liveAgentLink.bridge': parsed });
+  address.value = parsed.address;
+  token.value = parsed.token;
+  status.textContent = parsed.token.length >= 32
+    ? '已保存。请刷新已打开的抖音直播间。'
+    : '已保存，但没识别出 32 位以上的令牌，请检查令牌是否粘贴完整。';
 });
 
 document.querySelector('#test').addEventListener('click', async () => {
