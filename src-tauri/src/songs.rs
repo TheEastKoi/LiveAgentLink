@@ -187,7 +187,7 @@ async fn resolve_qq_play_url(client: &reqwest::Client, songmid: &str) -> Result<
     Ok(format!("http://ws.stream.qqmusic.qq.com/{purl}"))
 }
 
-/// so-vits-svc 4.1 HTTP API：POST {base}/wav，表单字段 spk / f0_up_key + wav 文件，返回 wav
+/// 演唱引擎（Applio/RVC 适配层，so-vits-svc 兼容协议）：POST {base}/wav，表单字段 spk / f0_up_key + wav 文件，返回 wav
 async fn convert_with_svc(
     client: &reqwest::Client,
     svc: &SingConfig,

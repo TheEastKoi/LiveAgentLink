@@ -51,12 +51,14 @@ async function checkEngine(): Promise<void> {
   <section class="panel svc-panel">
     <div class="panel-header">
       <div>
-        <h2 class="panel-title">AI 演唱引擎（SVC）</h2>
+        <h2 class="panel-title">AI 演唱引擎（RVC）</h2>
         <p class="panel-subtitle">
-          弹幕点歌 Live2D 演唱模式的音色转换；修改后自动保存
+          弹幕点歌 Live2D 演唱模式的音色转换；修改后自动保存。需先双击运行
+          Applio 目录下的「启动演唱引擎.bat」，音色模型把 .pth 放入 Applio 的
+          logs 文件夹即可
         </p>
       </div>
-      <span class="soft-badge">so-vits-svc 4.1</span>
+      <span class="soft-badge">Applio（RVC）</span>
     </div>
     <div class="panel-body">
       <div class="form-block">
@@ -72,7 +74,7 @@ async function checkEngine(): Promise<void> {
       </div>
       <div class="form-block">
         <label class="form-label">说话人（spk，可点下方按钮自动获取）</label>
-        <el-input v-model="svcSpk" placeholder="例如：Kirito" />
+        <el-input v-model="svcSpk" placeholder="例如：maobailing_rvc" />
       </div>
       <el-button :loading="checking" @click="checkEngine">检查演唱引擎</el-button>
       <p v-if="speakers.length" class="field-help">

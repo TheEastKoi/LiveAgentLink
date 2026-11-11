@@ -138,7 +138,7 @@ pub struct AssistantConfig {
     pub song_min_play_sec: u64,
     /// 点歌播放模式：player=调用本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱口型
     pub song_mode: String,
-    /// 演唱引擎地址（so-vits-svc 4.1 HTTP API），留空则播原唱只对口型
+    /// 演唱引擎地址（Applio/RVC 适配层，so-vits-svc 兼容协议），留空则播原唱只对口型
     pub svc_base_url: String,
     /// 演唱引擎说话人（spk）
     pub svc_spk: String,

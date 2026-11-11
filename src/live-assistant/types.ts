@@ -112,7 +112,7 @@ export interface AssistantConfig {
   songMinPlaySec: number;
   /** 播放模式：player=本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱 */
   songMode: "player" | "sing";
-  /** 演唱引擎地址（so-vits-svc 4.1），留空则播原唱只对口型 */
+  /** 演唱引擎地址（Applio/RVC 适配层，兼容原 so-vits-svc 协议），留空则播原唱只对口型 */
   svcBaseUrl: string;
   /** 演唱说话人 */
   svcSpk: string;

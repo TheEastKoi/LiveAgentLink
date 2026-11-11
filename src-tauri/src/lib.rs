@@ -377,7 +377,7 @@ fn start_song_playback(
     state.songs.play_current().map(|_| ())
 }
 
-/// 检查演唱引擎连通性（so-vits-svc 4.1 /control/model/change/info），返回可用说话人列表
+/// 检查演唱引擎连通性（Applio/RVC 适配层 /control/model/change/info），返回可用说话人列表
 #[tauri::command]
 async fn check_sing_engine(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let config = state.assistant.config();
