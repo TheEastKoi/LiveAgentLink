@@ -27,7 +27,8 @@ test('默认助手配置保持演练所需的安全边界', () => {
   assert.equal(config.autoReply, false);
   assert.equal(config.replyCooldownMs, 3000);
   assert.equal(config.maxRepliesPerMin, 12);
-  assert.equal(config.aiEnabled, false);
+  // AI 回复不再有总开关：API 配置好后默认允许（AI 配置面板只留语音播报开关）
+  assert.equal(config.aiTtsEnabled, true);
 });
 
 test('新规则默认包含安全限流参数', () => {

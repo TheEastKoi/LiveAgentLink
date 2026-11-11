@@ -84,6 +84,8 @@
 .settings-form { display: grid; gap: 12px; margin-bottom: 15px; }
 .settings-form label { display: grid; grid-template-columns: 1fr 130px 35px; align-items: center; color: #768298; font-size: 10px; }
 .settings-form .el-input-number { width: 130px; }
+/* 音调升降行：滑杆需要更宽的中间列，避免溢出覆盖单位文字 */
+.settings-form label.pitch-row { grid-template-columns: 1fr 220px 48px; }
 .records-panel { margin-top: 16px; }
 .assistant-records { max-height: 350px; overflow-y: auto; }
 .assistant-records > div { display: grid; grid-template-columns: 65px 1fr; gap: 12px; padding: 11px 18px; border-bottom: 1px solid #eff2f6; }
@@ -176,12 +178,10 @@
 .audience-table .el-table__header .caret-wrapper { vertical-align: middle; }
 .audience-pagination { display: flex; justify-content: flex-end; padding: 12px 18px 16px; }
 
-/* 观众与暖场：左侧暖场面板列 + 右侧观众表格 */
-.audience-layout { display: grid; grid-template-columns: 400px minmax(0,1fr); gap: 16px; align-items: start; }
-.audience-warmup { display: grid; gap: 16px; }
-@media (max-width: 1240px) { .audience-layout { grid-template-columns: 1fr; } }
+/* 暖场配置页签：左调度参数 + 右机械/AI 暖场（纵向堆叠）；观众信息独立页签全宽表格 */
+.warmup-stack { display: grid; gap: 16px; align-content: start; }
 
-/* 观众面板高度由 JS 实测左侧暖场列后设定（左侧固定），表格超出部分内部滚动 */
+/* 观众信息独立页签：表格固定高度，超出部分内部滚动 */
 .audience-panel .audience-table { margin-bottom: 0; }
 
 /* 观众表格批量操作 */

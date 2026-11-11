@@ -9,8 +9,12 @@ export interface Live2dLinkage {
   mouthSync: boolean;
   /** AI 生成回复时触发的表情（表情文件名去后缀，空为不触发） */
   aiReplyExpression: string;
-  /** 直播事件 → 表情映射（member / follow / gift / like，空为不触发） */
+  /** AI 生成回复时触发的动作（动作文件名去后缀，空为不触发） */
+  aiReplyMotion: string;
+  /** 直播事件 → 表情映射（member / follow / gift / like / chat，空为不触发） */
   eventExpressions: Record<string, string>;
+  /** 直播事件 → 动作映射（member / follow / gift / like / chat，空为不触发） */
+  eventMotions: Record<string, string>;
 }
 
 export const live2dStore = reactive({
@@ -23,7 +27,9 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
   return {
     mouthSync: value.mouthSync !== false,
     aiReplyExpression: value.aiReplyExpression ?? "",
+    aiReplyMotion: value.aiReplyMotion ?? "",
     eventExpressions: { ...(value.eventExpressions ?? {}) },
+    eventMotions: { ...(value.eventMotions ?? {}) },
   };
 }
 
@@ -94,14 +100,16 @@ export async function setAvatarSpeaking(speaking: boolean): Promise<void> {
   await emit("avatar-speaking", speaking);
 }
 
-/** 直播事件触发映射表情（member / follow / gift / like） */
+/** 直播事件触发映射表情与动作（member / follow / gift / like / chat） */
 export async function fireEventExpression(eventType: string): Promise<void> {
-  const name = currentLinkage().eventExpressions[eventType];
-  if (name) await triggerExpression(name);
+  const linkage = currentLinkage();
+  if (linkage.eventExpressions[eventType]) await triggerExpression(linkage.eventExpressions[eventType]);
+  if (linkage.eventMotions[eventType]) await triggerMotion(linkage.eventMotions[eventType]);
 }
 
-/** AI 生成回复时触发表情 */
+/** AI 生成回复时触发映射的表情与动作 */
 export async function fireAiReplyExpression(): Promise<void> {
-  const name = currentLinkage().aiReplyExpression;
-  if (name) await triggerExpression(name, true);
+  const linkage = currentLinkage();
+  if (linkage.aiReplyExpression) await triggerExpression(linkage.aiReplyExpression, true);
+  if (linkage.aiReplyMotion) await triggerMotion(linkage.aiReplyMotion);
 }

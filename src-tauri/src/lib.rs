@@ -155,11 +155,13 @@ fn get_assistant_config(state: State<'_, AppState>) -> AssistantConfig {
 
 #[tauri::command]
 fn save_assistant_config(
-    config: AssistantConfig,
+    mut config: AssistantConfig,
     state: State<'_, AppState>,
     bridge: State<'_, BridgeService>,
 ) -> Result<(), String> {
     bridge.set_room_url(&config.room_url)?;
+    // 产品决策：AI 回复「API 配置好后默认允许」，界面不再提供总开关，保存时强制开启
+    config.ai_enabled = true;
     state
         .repository
         .save_json_setting(
@@ -172,8 +174,63 @@ fn save_assistant_config(
 }
 
 #[tauri::command]
-fn set_assistant_api_key(key: String, state: State<'_, AppState>) {
-    state.assistant.set_api_key(key);
+fn set_assistant_api_key(key: String, state: State<'_, AppState>) -> Result<(), String> {
+    state.assistant.set_api_key(key.clone());
+    // 暂无用户系统：API Key 作为本机长期记忆写入本地 SQLite，重启后无需重新配置；
+    // 仅本机保存，不随配置导出
+    state
+        .repository
+        .save_json_setting("assistant_api_key", &serde_json::Value::String(key))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_assistant_api_key(state: State<'_, AppState>) -> String {
+    state
+        .assistant
+        .api_key()
+}
+
+/// 按直播场景用 AI 批量生成暖场词（每行一条），供循环播报/发送
+#[tauri::command]
+async fn generate_warmup_lines(
+    scenario: String,
+    count: u32,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let count = count.clamp(3, 30) as usize;
+    let scenario = scenario.trim();
+    if scenario.is_empty() {
+        return Err("请先填写直播场景，例如：深夜电台唱歌聊天、游戏实况、带货美妆".to_owned());
+    }
+    let system = "你是直播间暖场话术写手。根据用户给出的直播场景，生成适合该场景循环播报的暖场弹幕。要求：口语化、亲切自然、能带动互动；每条不超过 20 字；内容互不重复；只输出暖场话本身，每行一条，不要序号、不要引号、不要任何解释。".to_owned();
+    let user = format!("直播场景：{scenario}\n\n请生成 {count} 条暖场话，每行一条。");
+    // 估算输出长度：每条 20 字 + 换行，再留一部分余量
+    let budget = count * 30 + 120;
+    let text = state.assistant.generate_content(system, user, budget).await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw
+            .trim()
+            .trim_start_matches(
+                |c: char| c.is_ascii_digit() || c == '.' || c == '、' || c == ')' || c == '）',
+            )
+            .trim()
+            .trim_start_matches(['-', '*', '•', '·'])
+            .trim();
+        if line.is_empty() || line.chars().count() > 40 || !seen.insert(line.to_owned()) {
+            continue;
+        }
+        lines.push(line.to_owned());
+        if lines.len() >= count {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return Err("AI 没有返回可用的暖场词，请重试".to_owned());
+    }
+    Ok(lines)
 }
 
 #[tauri::command]
@@ -273,25 +330,114 @@ async fn request_song(
     user_id: String,
     nickname: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<SongSnapshot, String> {
     let mut song = state.songs.search_qq(&query).await?;
     song.requester_id = user_id;
     song.requested_by = nickname;
     let snapshot = state.songs.add_song(song, now_ms())?;
     if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
-        state.songs.play_current()?;
+        start_song_playback(&app, state.inner(), &snapshot)?;
     }
     Ok(snapshot)
 }
 
 #[tauri::command]
-fn skip_song(state: State<'_, AppState>) -> Result<SongSnapshot, String> {
+fn skip_song(state: State<'_, AppState>, app: AppHandle) -> Result<SongSnapshot, String> {
     let config = state.assistant.config();
     let snapshot = state.songs.skip(now_ms(), true, config.song_min_play_sec)?;
     if snapshot.current.is_some() {
-        state.songs.play_current()?;
+        start_song_playback(&app, state.inner(), &snapshot)?;
     }
     Ok(snapshot)
+}
+
+/// 歌曲开始播放的分发：sing 模式发事件交给前端应用内播放（含 Live2D 口型），
+/// player 模式拉起本机音乐进程播原唱
+fn start_song_playback(
+    app: &AppHandle,
+    state: &AppState,
+    snapshot: &SongSnapshot,
+) -> Result<(), String> {
+    let Some(current) = &snapshot.current else {
+        return Ok(());
+    };
+    if state.assistant.config().song_mode == "sing" {
+        let _ = app.emit(
+            "assistant-sing-song",
+            serde_json::json!({
+                "songmid": current.songmid,
+                "title": current.title,
+                "artist": current.artist,
+                "requestedBy": current.requested_by,
+            }),
+        );
+        return Ok(());
+    }
+    state.songs.play_current().map(|_| ())
+}
+
+/// 检查演唱引擎连通性（so-vits-svc 4.1 /control/model/change/info），返回可用说话人列表
+#[tauri::command]
+async fn check_sing_engine(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let config = state.assistant.config();
+    let base = config.svc_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请先填写演唱引擎地址".to_owned());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{base}/control/model/change/info"))
+        .send()
+        .await
+        .map_err(|error| format!("无法连接演唱引擎：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("演唱引擎返回 {}", response.status()));
+    }
+    let data: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("演唱引擎响应无效：{error}"))?;
+    let speakers = data
+        .pointer("/names")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| data.pointer("/spk_list").and_then(serde_json::Value::as_array))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({ "ok": true, "speakers": speakers }))
+}
+
+/// 准备指定歌曲的演唱音频（解析试听地址下载，配置 SVC 后做音色转换），结果进缓存
+#[tauri::command]
+async fn prepare_sing_audio(
+    songmid: String,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<songs::SingAudio, String> {
+    let snapshot = state.songs.snapshot(now_ms());
+    let song = snapshot
+        .current
+        .iter()
+        .chain(snapshot.queue.iter())
+        .find(|song| song.songmid == songmid)
+        .cloned()
+        .ok_or_else(|| "点歌队列中找不到这首歌".to_owned())?;
+    let config = state.assistant.config();
+    let svc = songs::SingConfig {
+        base_url: config.svc_base_url,
+        spk: config.svc_spk,
+        pitch: config.svc_pitch,
+    };
+    songs::prepare_sing(&song, &svc, &bridge.sing_root()).await
 }
 
 #[tauri::command]
@@ -381,7 +527,7 @@ async fn tick_assistant(
     app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     if state.songs.tick(now_ms()) {
-        state.songs.play_current()?;
+        start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
     }
     let config = state.assistant.config();
     let settings = state
@@ -614,24 +760,6 @@ async fn process_assistant_event(
             }
         }
     }
-    if event.event_type == protocol::AssistantEventType::Gift {
-        if let (Some(gift), Some(user)) = (&event.gift, &event.user) {
-            if config
-                .song_priority_gifts
-                .split(',')
-                .any(|name| name.trim() == gift.name)
-                && state.songs.prioritize_user(&user.id, now_ms())
-            {
-                let _ = app.emit(
-                    "assistant-tts",
-                    format!(
-                        "{} 的点歌已加入优先队列",
-                        protocol::tts_nickname(&user.nickname)
-                    ),
-                );
-            }
-        }
-    }
     if !settings.enabled {
         return Ok(AssistantProcessResult {
             records: early_records,
@@ -708,7 +836,7 @@ async fn process_assistant_event(
         }
     }
     if config.mechanical_enabled && plans.is_empty() {
-        match song_plan_from_event(&event, &config, &state).await {
+        match song_plan_from_event(&event, &config, &state, &app).await {
             Ok(Some(plan)) => plans.push(plan),
             Ok(None) => {}
             Err(error) => {
@@ -735,7 +863,9 @@ async fn process_assistant_event(
         plans = planned.plans;
     }
     records.extend(early_records);
+    let ai_configured = !config.ai_base_url.trim().is_empty() && !config.ai_model.trim().is_empty();
     if (config.ai_enabled || ai_voice_only)
+        && ai_configured
         && plans.is_empty()
         && event.event_type == protocol::AssistantEventType::Chat
     {
@@ -868,6 +998,7 @@ async fn song_plan_from_event(
     event: &AssistantEvent,
     config: &AssistantConfig,
     state: &AppState,
+    app: &AppHandle,
 ) -> Result<Option<ReplyPlan>, String> {
     if !config.song_enabled || event.event_type != protocol::AssistantEventType::Chat {
         return Ok(None);
@@ -889,7 +1020,7 @@ async fn song_plan_from_event(
     song.requested_by = user.nickname.clone();
     let snapshot = state.songs.add_song(song.clone(), now_ms())?;
     if snapshot.elapsed_ms == 0 {
-        state.songs.play_current()?;
+        start_song_playback(app, state, &snapshot)?;
     }
     state.assistant.reserve_external(&user.id)?;
     let position = if snapshot
@@ -1027,7 +1158,7 @@ fn set_live2d_root(
 pub fn run() {
     // 关闭 WebView2 的遮挡/后台节流：
     // 皮套窗口被其他窗口遮住或主窗口最小化时，渲染仍会冻结（RAF 停止），
-    // OBS 窗口采集需要的是「窗口存在即可采」，所以必须禁用这些节流。
+    // 皮套窗口需要始终流畅渲染与口型同步，所以必须禁用这些节流。
     // 需在首个 WebView2 环境创建前设置。
     #[cfg(windows)]
     std::env::set_var(
@@ -1085,6 +1216,12 @@ pub fn run() {
                 ..assistant_config
             };
             let tts = TtsService::new().map_err(std::io::Error::other)?;
+            // 本机长期记忆：启动时恢复上次配置的 API Key（用户系统上线前按机器维度保存）
+            let assistant_api_key = repository
+                .load_json_setting("assistant_api_key")
+                .map_err(std::io::Error::other)?
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default();
             let live2d_saved = repository
                 .load_json_setting("live2d_state")
                 .map_err(std::io::Error::other)?;
@@ -1099,7 +1236,9 @@ pub fn run() {
                         .or_else(live2d::default_root)
                         .unwrap_or_else(|| std::path::PathBuf::from("live2D")),
                 ));
-            let bridge = BridgeService::new(app.handle().clone(), bridge_token, live2d_root.clone())
+            let sing_root = app.path().app_data_dir()?.join("sing-cache");
+            std::fs::create_dir_all(&sing_root).map_err(std::io::Error::other)?;
+            let bridge = BridgeService::new(app.handle().clone(), bridge_token, live2d_root.clone(), sing_root)
                 .start()
                 .map_err(std::io::Error::other)?;
             bridge
@@ -1115,11 +1254,13 @@ pub fn run() {
                     .ok()
                 })
                 .unwrap_or_default();
+            let assistant_engine = AssistantEngine::new(assistant_config);
+            assistant_engine.set_api_key(assistant_api_key);
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
                 settings: RwLock::new(settings),
-                assistant: AssistantEngine::new(assistant_config),
+                assistant: assistant_engine,
                 warmup: WarmupEngine::default(),
                 audience: AudienceEngine::new(audience),
                 songs: SongManager::new().map_err(std::io::Error::other)?,
@@ -1152,6 +1293,8 @@ pub fn run() {
             get_assistant_config,
             save_assistant_config,
             set_assistant_api_key,
+            get_assistant_api_key,
+            generate_warmup_lines,
             get_bridge_info,
             queue_assistant_reply,
             process_assistant_event,
@@ -1164,6 +1307,8 @@ pub fn run() {
             request_song,
             skip_song,
             song_snapshot,
+            check_sing_engine,
+            prepare_sing_audio,
             start_story,
             tick_games,
             start_draw,

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit as emitTauri, listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import { SpeechQueue } from "../speech";
@@ -11,7 +11,6 @@ import {
   loadLive2dState,
   setAvatarSpeaking,
 } from "../avatar/link";
-import GamesPanel from "./GamesPanel.vue";
 import {
   createDefaultAssistantConfig,
   type AssistantConfig,
@@ -25,6 +24,7 @@ import {
   type SongSnapshot,
 } from "./types";
 import { defaultRule, downloadText, fmtClock, fmtNumber, normalizeRoomUrl, splitLines, toCsv, uid } from "./utils";
+import { assistantConfig } from "./config-store";
 
 const props = defineProps<{ globalEnabled: boolean; rehearsal: boolean }>();
 const emit = defineEmits<{
@@ -32,30 +32,30 @@ const emit = defineEmits<{
   status: [value: { connected: boolean; bound: boolean; online: number; tokens: number; replied: number }];
 }>();
 
-const section = ref<"live" | "rules" | "songs" | "games" | "audience" | "settings">("live");
+const section = ref<"live" | "rules" | "warmup" | "songs" | "audience" | "settings">("live");
 const sections = [
   { id: "live" as const, label: "直播事件" },
   { id: "rules" as const, label: "回复规则" },
-  { id: "audience" as const, label: "观众与暖场" },
+  { id: "warmup" as const, label: "暖场配置" },
+  { id: "audience" as const, label: "观众信息" },
   { id: "songs" as const, label: "弹幕点歌" },
-  { id: "games" as const, label: "互动玩法" },
   { id: "settings" as const, label: "风控与设置" },
 ];
-const config = ref<AssistantConfig>(createDefaultAssistantConfig());
+const config = assistantConfig;
 // 机械暖场与 AI 暖场的「启用」互斥：打开一个自动关闭另一个；
 // 「启用」关闭时同步关闭对应语音开关；重新启用后语音默认关闭，需手动再开
 watch(
-  () => config.value.warmupMechanicalEnabled,
+  () => config.warmupMechanicalEnabled,
   (on) => {
-    if (on) config.value.warmupAiEnabled = false;
-    else config.value.warmupMechanicalTtsEnabled = false;
+    if (on) config.warmupAiEnabled = false;
+    else config.warmupMechanicalTtsEnabled = false;
   },
 );
 watch(
-  () => config.value.warmupAiEnabled,
+  () => config.warmupAiEnabled,
   (on) => {
-    if (on) config.value.warmupMechanicalEnabled = false;
-    else config.value.warmupAiTtsEnabled = false;
+    if (on) config.warmupMechanicalEnabled = false;
+    else config.warmupAiTtsEnabled = false;
   },
 );
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
@@ -141,27 +141,36 @@ function onAudienceSortChange(sort: { prop: string; order: "ascending" | "descen
     : null;
   audiencePage.value = 1;
 }
-/** 观众表格高度：与左侧暖场列同高（左侧固定不动），内容超出表格内滚动 */
-const audienceLeftEl = ref<HTMLElement | null>(null);
-const audiencePanelEl = ref<HTMLElement | null>(null);
-const audienceTableHeight = ref(430);
-let audienceResizeObserver: ResizeObserver | null = null;
-function updateAudienceTableHeight(): void {
-  const left = audienceLeftEl.value;
-  const panel = audiencePanelEl.value;
-  if (!left || !panel) return;
-  const header = panel.querySelector(":scope > .panel-header");
-  const toolbar = panel.querySelector(":scope > .audience-toolbar");
-  const pagination = panel.querySelector(":scope > .audience-pagination");
-  const chrome =
-    (header?.clientHeight ?? 0) +
-    (toolbar?.clientHeight ?? 0) +
-    (pagination?.clientHeight ?? 0);
-  audienceTableHeight.value = Math.max(320, left.clientHeight - chrome - 24);
-}
+/** 观众表格高度：观众信息独立页签后使用固定高度，内容超出表格内滚动 */
+const audienceTableHeight = ref(560);
 const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, lastError: "" });
 const songQuery = ref("晴天");
 const songBusy = ref(false);
+/** AI 生成暖场词：按直播场景一次生成多条，去重后加入自定义暖场语列表 */
+const warmupGenerating = ref(false);
+const warmupGenCount = ref(10);
+async function generateWarmup(): Promise<void> {
+  if (!config.warmupScenario.trim()) {
+    ElMessage.warning("请先填写直播场景，例如：深夜电台唱歌聊天");
+    return;
+  }
+  warmupGenerating.value = true;
+  try {
+    const lines = await api.generateWarmupLines(config.warmupScenario.trim(), warmupGenCount.value);
+    const existing = new Set(config.warmupPresets);
+    const added = lines.filter((line) => !existing.has(line));
+    config.warmupPresets = [...config.warmupPresets, ...added];
+    ElMessage.success(
+      added.length
+        ? `已生成并加入 ${added.length} 条暖场词${added.length < lines.length ? `，跳过重复 ${lines.length - added.length} 条` : ""}`
+        : "生成的暖场词均已存在，未重复添加",
+    );
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    warmupGenerating.value = false;
+  }
+}
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -186,9 +195,10 @@ let unlistenResult: UnlistenFn | undefined;
 let unlistenTts: UnlistenFn | undefined;
 let unlistenRoom: UnlistenFn | undefined;
 let unlistenBound: UnlistenFn | undefined;
+let unlistenSing: UnlistenFn | undefined;
 
 const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
-const bound = computed(() => !!config.value.roomUrl.trim());
+const bound = computed(() => !!config.roomUrl.trim());
 /** 绑定成功后的连接宽限期：这段时间没收到帧也显示「连接中…」，超时才算未连接 */
 const bindGraceUntil = ref(0);
 const connecting = computed(
@@ -201,15 +211,15 @@ const bindStateLabel = computed(() => {
   return "已绑定 · 未连接";
 });
 const bindStateHint = computed(() => {
-  if (!config.value.roomUrl) return "在上方输入链接点绑定，或在扩展弹窗点「链接直播间」";
-  if (connected.value) return `当前绑定：${config.value.roomUrl}`;
+  if (!config.roomUrl) return "在上方输入链接点绑定，或在扩展弹窗点「链接直播间」";
+  if (connected.value) return `当前绑定：${config.roomUrl}`;
   if (connecting.value) return "正在等待直播间数据流入，正常几秒内完成";
-  return `当前绑定：${config.value.roomUrl}；未收到数据，请刷新直播间标签页`;
+  return `当前绑定：${config.roomUrl}；未收到数据，请刷新直播间标签页`;
 });
 const filteredEvents = computed(() =>
   eventFilter.value === "all" ? events.value : events.value.filter((event) => event.type === eventFilter.value),
 );
-const activeRules = computed(() => config.value.rules.filter((rule) => rule.enabled).length);
+const activeRules = computed(() => config.rules.filter((rule) => rule.enabled).length);
 const speechQueue = new SpeechQueue({
   onStart: (text) => {
     addRecord("info", "TTS 播报", text);
@@ -230,20 +240,20 @@ function saveConfig(): void {
   if (!ready.value) return;
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    void api.saveAssistantConfig(config.value).catch((error) => addRecord("error", "助手配置保存失败", String(error)));
+    void api.saveAssistantConfig(config).catch((error) => addRecord("error", "助手配置保存失败", String(error)));
   }, 250);
 }
 
 async function bindRoom(): Promise<void> {
-  const normalized = normalizeRoomUrl(config.value.roomUrl);
+  const normalized = normalizeRoomUrl(config.roomUrl);
   if (!normalized) {
     ElMessage.error("请输入有效的 https://live.douyin.com/房间号 地址");
     return;
   }
-  config.value.roomUrl = normalized;
+  config.roomUrl = normalized;
   bindGraceUntil.value = Date.now() + 15000;
   try {
-    await api.saveAssistantConfig(config.value);
+    await api.saveAssistantConfig(config);
     ElMessage.success("已绑定我的直播间；其他房间的事件会被忽略");
   } catch (error) {
     ElMessage.error(String(error));
@@ -406,6 +416,110 @@ async function skipSong(): Promise<void> {
   }
 }
 
+/** Live2D 演唱：sing 模式下应用内播放（真实音频能量驱动口型），唱歌期间 TTS 挂起 */
+interface SingSongPayload {
+  songmid: string;
+  title: string;
+  artist: string;
+  requestedBy: string;
+}
+const singPlaying = ref(false);
+const singPreparing = ref(false);
+const singStatus = ref("");
+let singAudio: HTMLAudioElement | null = null;
+let singAudioCtx: AudioContext | null = null;
+let singSourceNode: MediaElementAudioSourceNode | null = null;
+let singAnalyser: AnalyserNode | null = null;
+let singRaf = 0;
+let singSpectrum: Uint8Array<ArrayBuffer> | null = null;
+let singGeneration = 0;
+
+async function stopSingPlayback(): Promise<void> {
+  singGeneration += 1;
+  window.cancelAnimationFrame(singRaf);
+  singRaf = 0;
+  if (singAudio) {
+    singAudio.onended = null;
+    singAudio.onerror = null;
+    singAudio.pause();
+    singAudio = null;
+  }
+  try {
+    singSourceNode?.disconnect();
+    singAnalyser?.disconnect();
+  } catch {
+    // 已断开的节点重复 disconnect 会抛错，忽略
+  }
+  singSourceNode = null;
+  singAnalyser = null;
+  if (singPlaying.value) {
+    singPlaying.value = false;
+    singStatus.value = "";
+    speechQueue.setPaused(false);
+  }
+}
+
+/** 每帧从频谱低频段取人声能量发口型事件给皮套窗口 */
+function pumpSingMouth(generation: number): void {
+  if (generation !== singGeneration || !singAnalyser) return;
+  singRaf = window.requestAnimationFrame(() => pumpSingMouth(generation));
+  if (!singSpectrum || singSpectrum.length !== singAnalyser.frequencyBinCount) {
+    singSpectrum = new Uint8Array(singAnalyser.frequencyBinCount);
+  }
+  singAnalyser.getByteFrequencyData(singSpectrum);
+  const end = Math.max(8, Math.floor(singSpectrum.length * 0.25));
+  let sum = 0;
+  for (let index = 2; index < end; index += 1) sum += singSpectrum[index];
+  const value = Math.min(1, (sum / ((end - 2) * 255)) * 1.6);
+  void emitTauri("avatar-sing-mouth", value);
+}
+
+async function playSingSong(payload: SingSongPayload): Promise<void> {
+  await stopSingPlayback();
+  const generation = singGeneration;
+  singPlaying.value = true;
+  singPreparing.value = true;
+  singStatus.value = "准备演唱音频…";
+  speechQueue.setPaused(true);
+  try {
+    const prepared = await api.prepareSingAudio(payload.songmid);
+    if (generation !== singGeneration) return;
+    const audio = new Audio(`${bridge.value.address}/sing/${encodeURIComponent(prepared.file)}`);
+    audio.crossOrigin = "anonymous";
+    singAudio = audio;
+    singAudioCtx ??= new AudioContext();
+    await singAudioCtx.resume();
+    singSourceNode = singAudioCtx.createMediaElementSource(audio);
+    singAnalyser = singAudioCtx.createAnalyser();
+    singAnalyser.fftSize = 512;
+    singAnalyser.smoothingTimeConstant = 0.55;
+    singSourceNode.connect(singAnalyser);
+    singAnalyser.connect(singAudioCtx.destination);
+    singPreparing.value = false;
+    singStatus.value = prepared.converted ? "AI 音色演唱中" : "原唱播放中（未配置演唱引擎）";
+    addRecord(
+      "info",
+      "Live2D 演唱",
+      `${payload.title} - ${payload.artist} · ${prepared.converted ? "SVC 转换" : "原唱对口型"}`,
+    );
+    const done = new Promise<void>((resolve) => {
+      audio.onended = () => resolve();
+      audio.onerror = () => resolve();
+    });
+    pumpSingMouth(generation);
+    await audio.play().catch(() => undefined);
+    await done;
+  } catch (error) {
+    if (generation === singGeneration) {
+      addRecord("error", "演唱播放失败", String(error));
+      // 播不了就切下一首，避免队列卡死
+      void skipSong();
+    }
+  } finally {
+    if (generation === singGeneration) await stopSingPlayback();
+  }
+}
+
 async function runAssistantTick(): Promise<void> {
   try {
     const [result, songs] = await Promise.all([
@@ -452,27 +566,27 @@ function saveRule(): void {
     ElMessage.warning("请至少填写一条回复话术");
     return;
   }
-  const index = config.value.rules.findIndex((item) => item.id === rule.id);
-  if (index >= 0) config.value.rules[index] = rule;
-  else config.value.rules.push(rule);
+  const index = config.rules.findIndex((item) => item.id === rule.id);
+  if (index >= 0) config.rules[index] = rule;
+  else config.rules.push(rule);
   ruleDialog.value = false;
   saveConfig();
 }
 
 async function removeRule(rule: AssistantRule): Promise<void> {
   await ElMessageBox.confirm(`确定删除“${rule.name}”吗？`, "删除规则", { type: "warning" });
-  config.value.rules = config.value.rules.filter((item) => item.id !== rule.id);
+  config.rules = config.rules.filter((item) => item.id !== rule.id);
 }
 
 function moveRule(index: number, offset: number): void {
   const target = index + offset;
-  if (target < 0 || target >= config.value.rules.length) return;
-  const [rule] = config.value.rules.splice(index, 1);
-  config.value.rules.splice(target, 0, rule);
+  if (target < 0 || target >= config.rules.length) return;
+  const [rule] = config.rules.splice(index, 1);
+  config.rules.splice(target, 0, rule);
 }
 
 function exportConfig(): void {
-  downloadText(`live-agent-assistant-${Date.now()}.json`, JSON.stringify(config.value, null, 2));
+  downloadText(`live-agent-assistant-${Date.now()}.json`, JSON.stringify(config, null, 2));
 }
 
 watch(config, saveConfig, { deep: true });
@@ -497,7 +611,7 @@ onMounted(async () => {
     bridge.value = bridgeInfo;
     songState.value = savedSongs;
     void loadAudience();
-    config.value = { ...createDefaultAssistantConfig(), ...(saved as AssistantConfig) };
+    Object.assign(config, createDefaultAssistantConfig(), saved as AssistantConfig);
     ready.value = true;
     unlistenFrame = await listen<DecodedFrame>("assistant-events", (event) => {
       pendingFrames.push(event.payload);
@@ -517,7 +631,7 @@ onMounted(async () => {
       const roomId = event.payload?.roomId;
       if (!roomId) return;
       // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
-      config.value.roomUrl = `https://live.douyin.com/${roomId}`;
+      config.roomUrl = `https://live.douyin.com/${roomId}`;
       bindGraceUntil.value = Date.now() + 15000;
       addRecord("info", "已自动识别真实房间号", `绑定已切换到 ${roomId}，无需手动换算`);
       ElMessage.success(`已自动识别真实房间号并更新绑定：${roomId}`);
@@ -526,18 +640,16 @@ onMounted(async () => {
       const roomUrl = event.payload?.roomUrl;
       if (!roomUrl) return;
       // 扩展「链接直播间」：桥接已更新绑定并持久化，这里只同步绑定框（deep watch 会再次保存，值一致）
-      config.value.roomUrl = roomUrl;
+      config.roomUrl = roomUrl;
       bindGraceUntil.value = Date.now() + 15000;
       addRecord("info", "已从扩展链接直播间", `绑定已更新为 ${roomUrl}`);
       ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
     });
+    unlistenSing = await listen<SingSongPayload>("assistant-sing-song", (event) => {
+      void playSingSong(event.payload);
+    });
     clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
-    updateAudienceTableHeight();
-    if (audienceLeftEl.value) {
-      audienceResizeObserver = new ResizeObserver(() => updateAudienceTableHeight());
-      audienceResizeObserver.observe(audienceLeftEl.value);
-    }
   } catch (error) {
     addRecord("error", "助手初始化失败", String(error));
   }
@@ -546,16 +658,17 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   clearTimeout(saveTimer);
   window.clearTimeout(audienceSearchTimer);
-  audienceResizeObserver?.disconnect();
   clearInterval(clockTimer);
   clearInterval(warmupTimer);
   speechQueue.stop();
+  void stopSingPlayback();
   unlistenFrame?.();
   unlistenPage?.();
   unlistenResult?.();
   unlistenTts?.();
   unlistenRoom?.();
   unlistenBound?.();
+  unlistenSing?.();
 });
 </script>
 
@@ -579,30 +692,27 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-if="section === 'rules'">
-      <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复区</h2><p class="panel-subtitle">回复策略与人设 Prompt；模型接口和 Key 统一在左侧“AI 配置”中管理</p></div><div class="panel-heading-actions"><span v-if="config.aiEnabled" class="ai-badge">AI</span><el-switch v-model="config.aiEnabled" active-text="回复" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">固定执行顺序</label><div class="mode-explanation"><p>机械规则命中时，执行机械回复区的固定模板；未命中时，由 AI 生成回复。</p><p>礼物、进场欢迎和关注答谢始终只使用机械回复区的模板，不会调用 AI。</p></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
+      <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复区</h2><p class="panel-subtitle">回复策略与人设 Prompt；模型接口和 Key 统一在左侧“AI 配置”中管理，配置好后 AI 回复自动生效</p></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">固定执行顺序</label><div class="mode-explanation"><p>机械规则命中时，执行机械回复区的固定模板；未命中时，由 AI 生成回复。</p><p>礼物、进场欢迎和关注答谢始终只使用机械回复区的模板，不会调用 AI。</p></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
       <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械回复区</h2><p class="panel-subtitle">固定模板与固定话术：按列表顺序匹配关键词、正则、礼物条件、冷却和每人一次</p></div><div class="panel-heading-actions"><el-switch v-model="config.mechanicalEnabled" active-text="回复" /><el-switch v-model="config.mechanicalTtsEnabled" active-text="语音" /><el-button type="primary" @click="editRule()">新建规则</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }} → {{ rule.replies[0] || "未配置话术" }}</span></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
-    </template>
-
-    <template v-if="section === 'games'">
-      <GamesPanel />
     </template>
 
     <template v-if="section === 'songs'">
       <div class="assistant-settings-grid">
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">点歌设置与测试</h2><p class="panel-subtitle">Rust 搜索 QQ 音乐并调用本机客户端；测试会真实播放音乐</p></div><el-switch v-model="config.songEnabled" active-text="启用" /></div><div class="panel-body"><div class="form-block"><label class="form-label">弹幕命令前缀</label><el-input v-model="config.songPrefix" /></div><div class="settings-form"><label>每首最少播放<el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span>秒</span></label></div><div class="form-block"><label class="form-label">插队礼物（逗号分隔）</label><el-input v-model="config.songPriorityGifts" /></div><label class="form-label">测试歌曲</label><div class="room-input"><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong">真实点歌</el-button></div><p class="field-help">观众发送“{{ config.songPrefix }} 晴天”。点歌播放不受演练模式影响，请注意系统音量与音乐版权。</p></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒</p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">点歌设置与测试</h2><p class="panel-subtitle">Rust 搜索 QQ 音乐；播放模式决定调用本机客户端还是 Live2D 演唱</p></div><el-switch v-model="config.songEnabled" active-text="启用" /></div><div class="panel-body"><div class="form-block"><label class="form-label">播放模式</label><el-radio-group v-model="config.songMode"><el-radio-button value="player">调用音乐进程</el-radio-button><el-radio-button value="sing">Live2D 演唱</el-radio-button></el-radio-group><p class="field-help">「调用音乐进程」拉起本机 QQ 音乐播原唱；「Live2D 演唱」在软件内播放并驱动皮套口型，唱歌期间弹幕语音播报自动挂起。</p></div><div class="form-block"><label class="form-label">弹幕命令前缀</label><el-input v-model="config.songPrefix" /></div><div class="settings-form"><label>每首最少播放<el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span>秒</span></label></div><p v-if="config.songMode === 'sing'" class="field-help">演唱引擎（地址 / 音调 / 说话人）在「语音与变声」页配置；引擎留空时播原唱只对口型。</p><label class="form-label">测试歌曲</label><div class="room-input"><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong">真实点歌</el-button></div><p class="field-help">观众发送“{{ config.songPrefix }} 晴天”。点歌播放不受演练模式影响，请注意系统音量与音乐版权。</p></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
+      </div>
+    </template>
+
+    <template v-if="section === 'warmup'">
+      <div class="warmup-stack">
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">暖场配置</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度，机械与 AI 暖场共用</p></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械自动暖场</h2><p class="panel-subtitle">启用后按自定义暖场语顺序循环播报/发送，播完一轮从头再来；关闭功能即停止循环</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupMechanicalEnabled" active-text="启用" /><el-switch v-model="config.warmupMechanicalTtsEnabled" active-text="语音" :disabled="!config.warmupMechanicalEnabled" /></div></div><div class="panel-body"><label class="form-label">直播场景（用于 AI 生成暖场词）</label><div class="room-input"><el-input v-model="config.warmupScenario" :disabled="warmupGenerating" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /><el-select v-model="warmupGenCount" style="width: 112px" :disabled="warmupGenerating"><el-option :value="5" label="生成 5 条" /><el-option :value="10" label="生成 10 条" /><el-option :value="15" label="生成 15 条" /></el-select><el-button type="primary" :loading="warmupGenerating" @click="generateWarmup">AI 生成</el-button></div><p class="field-help">一次生成多条暖场词并去重加入下方列表；生成需要可用的模型接口和 Key（左侧「AI 配置」）。</p><label class="form-label">自定义暖场语（每行一条，留空循环内置话术）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" :disabled="!config.warmupMechanicalEnabled" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
+        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复暖场</h2><p class="panel-subtitle">根据最近直播弹幕内容生成暖场话术，模型接口和 Key 在左侧「AI 配置」中管理</p></div><div class="panel-heading-actions"><span v-if="config.warmupAiEnabled" class="ai-badge">AI</span><el-switch v-model="config.warmupAiEnabled" active-text="启用" /><el-switch v-model="config.warmupAiTtsEnabled" active-text="语音" :disabled="!config.warmupAiEnabled" /></div></div><div class="panel-body"><label class="form-label">直播内容提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" :disabled="!config.warmupAiEnabled" /><p class="field-help">与机械暖场互斥，启用一个会自动关闭另一个。触发时把最近 30 条弹幕作为直播内容发给模型生成一句暖场话；AI 生成失败会自动回退到机械暖场语。</p></div></section>
       </div>
     </template>
 
     <template v-if="section === 'audience'">
-      <div class="audience-layout">
-        <div class="audience-warmup" ref="audienceLeftEl">
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">暖场配置</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度，机械与 AI 暖场共用</p></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></section>
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械自动暖场</h2><p class="panel-subtitle">从内置与自定义暖场语中轮换抽取，启用后发公屏弹幕</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupMechanicalEnabled" active-text="启用" /><el-switch v-model="config.warmupMechanicalTtsEnabled" active-text="语音" :disabled="!config.warmupMechanicalEnabled" /></div></div><div class="panel-body"><label class="form-label">自定义暖场语（每行一条，留空只用内置）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" :disabled="!config.warmupMechanicalEnabled" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
-          <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复暖场</h2><p class="panel-subtitle">根据最近直播弹幕内容生成暖场话术，模型接口和 Key 在左侧「AI 配置」中管理</p></div><div class="panel-heading-actions"><span v-if="config.warmupAiEnabled" class="ai-badge">AI</span><el-switch v-model="config.warmupAiEnabled" active-text="启用" /><el-switch v-model="config.warmupAiTtsEnabled" active-text="语音" :disabled="!config.warmupAiEnabled" /></div></div><div class="panel-body"><label class="form-label">直播内容提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" :disabled="!config.warmupAiEnabled" /><p class="field-help">与机械暖场互斥，启用一个会自动关闭另一个。触发时把最近 30 条弹幕作为直播内容发给模型生成一句暖场话；AI 生成失败会自动回退到机械暖场语。</p></div></section>
-        </div>
-        <section class="panel audience-panel" ref="audiencePanelEl"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">共 {{ audienceTotal }} 人</span></div><div class="audience-toolbar"><div class="audience-batch"><el-button size="small" type="danger" plain :disabled="!audienceSelection.length" @click="removeAudienceRows(audienceSelection)">删除所选{{ audienceSelection.length ? `（${audienceSelection.length}）` : "" }}</el-button><el-button size="small" type="danger" plain :disabled="!audienceTotal" @click="clearAudienceData">清空全部</el-button></div><el-input v-model="audienceSearch" placeholder="搜索观众昵称" clearable class="audience-search" size="small"><template #prefix><span class="search-icon">⌕</span></template></el-input></div><el-table :data="audienceRows" class="audience-table" :height="audienceTableHeight" @sort-change="onAudienceSortChange" @selection-change="onAudienceSelectionChange"><el-table-column type="selection" width="38" /><el-table-column label="观众" min-width="150"><template #default="{ row }"><div class="audience-cell"><span class="event-avatar">{{ row.nickname.slice(0, 1) || "观" }}</span><strong class="audience-name">{{ row.nickname }}</strong></div></template></el-table-column><el-table-column label="等级" prop="level" width="130" sortable="custom"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="100" sortable="custom" /><el-table-column label="连续到场" prop="streak" width="110" sortable="custom"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="200"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column><el-table-column width="60" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="removeAudienceRows([row])">删除</el-button></template></el-table-column><template #empty><div class="assistant-empty compact">{{ audienceSearch ? "没有匹配的观众" : "暂无观众数据" }}</div></template></el-table><div class="audience-pagination"><el-pagination v-model:current-page="audiencePage" v-model:page-size="audiencePageSize" :total="audienceTotal" :page-sizes="[10, 25, 50]" layout="total, sizes, prev, pager, next" size="small" background /></div></section>
-      </div>
+      <section class="panel audience-panel"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">共 {{ audienceTotal }} 人</span></div><div class="audience-toolbar"><div class="audience-batch"><el-button size="small" type="danger" plain :disabled="!audienceSelection.length" @click="removeAudienceRows(audienceSelection)">删除所选{{ audienceSelection.length ? `（${audienceSelection.length}）` : "" }}</el-button><el-button size="small" type="danger" plain :disabled="!audienceTotal" @click="clearAudienceData">清空全部</el-button></div><el-input v-model="audienceSearch" placeholder="搜索观众昵称" clearable class="audience-search" size="small"><template #prefix><span class="search-icon">⌕</span></template></el-input></div><el-table :data="audienceRows" class="audience-table" :height="audienceTableHeight" @sort-change="onAudienceSortChange" @selection-change="onAudienceSelectionChange"><el-table-column type="selection" width="38" /><el-table-column label="观众" min-width="150"><template #default="{ row }"><div class="audience-cell"><span class="event-avatar">{{ row.nickname.slice(0, 1) || "观" }}</span><strong class="audience-name">{{ row.nickname }}</strong></div></template></el-table-column><el-table-column label="等级" prop="level" width="130" sortable="custom"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="100" sortable="custom" /><el-table-column label="连续到场" prop="streak" width="110" sortable="custom"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="200"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column><el-table-column width="60" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="removeAudienceRows([row])">删除</el-button></template></el-table-column><template #empty><div class="assistant-empty compact">{{ audienceSearch ? "没有匹配的观众" : "暂无观众数据" }}</div></template></el-table><div class="audience-pagination"><el-pagination v-model:current-page="audiencePage" v-model:page-size="audiencePageSize" :total="audienceTotal" :page-sizes="[10, 25, 50]" layout="total, sizes, prev, pager, next" size="small" background /></div></section>
     </template>
 
     <template v-if="section === 'settings'">

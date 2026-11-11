@@ -1,4 +1,4 @@
-use std::{process::Command, sync::Mutex};
+use std::{path::Path, process::Command, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,174 @@ struct SongState {
 }
 
 type VecDequeSong = std::collections::VecDeque<Song>;
+
+/// Live2D 演唱（SVC 歌声转换）连接配置
+#[derive(Debug, Clone, Default)]
+pub struct SingConfig {
+    pub base_url: String,
+    pub spk: String,
+    pub pitch: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingAudio {
+    /// 缓存文件名，经桥接 /sing/ 静态路由访问
+    pub file: String,
+    /// true = 已用演唱引擎转换（SVC 音色）
+    pub converted: bool,
+}
+
+/// 演唱缓存文件名：原始试听音频与 SVC 转换结果分开缓存
+pub fn sing_cache_name(songmid: &str, converted: bool) -> String {
+    if songmid.is_empty() {
+        return String::new();
+    }
+    if converted {
+        format!("{songmid}.svc.wav")
+    } else {
+        format!("{songmid}.m4a")
+    }
+}
+
+/// 准备一首歌曲的演唱音频：缓存命中直接复用，否则解析 QQ 试听地址下载，
+/// 配置了演唱引擎时再做 SVC 音色转换，结果落盘缓存。
+pub async fn prepare_sing(
+    song: &Song,
+    svc: &SingConfig,
+    cache: &Path,
+) -> Result<SingAudio, String> {
+    if song.songmid.is_empty() {
+        return Err("这首歌缺少 songmid，无法准备演唱音频".to_owned());
+    }
+    let use_svc = !svc.base_url.trim().is_empty();
+    let file_name = sing_cache_name(&song.songmid, use_svc);
+    let target = cache.join(&file_name);
+    if target.is_file() && target.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+        return Ok(SingAudio {
+            file: file_name,
+            converted: use_svc,
+        });
+    }
+    std::fs::create_dir_all(cache).map_err(|error| format!("无法创建演唱缓存目录:{error}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let source_path = cache.join(sing_cache_name(&song.songmid, false));
+    let source_bytes = if source_path.is_file()
+        && source_path
+            .metadata()
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    {
+        tokio::fs::read(&source_path)
+            .await
+            .map_err(|error| format!("读取演唱缓存失败:{error}"))?
+    } else {
+        let url = resolve_qq_play_url(&client, &song.songmid).await?;
+        let bytes = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|error| format!("下载试听音频失败:{error}"))?
+            .error_for_status()
+            .map_err(|error| format!("下载试听音频失败:{error}"))?
+            .bytes()
+            .await
+            .map_err(|error| error.to_string())?
+            .to_vec();
+        if bytes.is_empty() {
+            return Err("下载的试听音频为空".to_owned());
+        }
+        if let Err(error) = std::fs::write(&source_path, &bytes) {
+            eprintln!("sing cache write failed: {error}");
+        }
+        bytes
+    };
+    if !use_svc {
+        return Ok(SingAudio {
+            file: file_name,
+            converted: false,
+        });
+    }
+    let converted = convert_with_svc(&client, svc, source_bytes).await?;
+    std::fs::write(&target, &converted)
+        .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+    Ok(SingAudio {
+        file: file_name,
+        converted: true,
+    })
+}
+
+/// QQ 音乐 vkey 解析：拿到可直接播放的试听地址（purl 为空 = VIP 不可试听）
+async fn resolve_qq_play_url(client: &reqwest::Client, songmid: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "req_0": {
+            "module": "vkey.GetVkey",
+            "method": "UrlGetVkey",
+            "param": {
+                "guid": "1234567890",
+                "songmid": [songmid],
+                "songtype": [0],
+                "uin": "0",
+                "platform": "20"
+            }
+        }
+    });
+    let data: serde_json::Value = client
+        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("解析试听地址失败:{error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("解析试听地址失败:{error}"))?;
+    let purl = data
+        .pointer("/req_0/data/midurlinfo/0/purl")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if purl.is_empty() {
+        return Err("这首歌无试听权限（可能是 VIP 专享），无法演唱".to_owned());
+    }
+    Ok(format!("http://ws.stream.qqmusic.qq.com/{purl}"))
+}
+
+/// so-vits-svc 4.1 HTTP API：POST {base}/wav，表单字段 spk / f0_up_key + wav 文件，返回 wav
+async fn convert_with_svc(
+    client: &reqwest::Client,
+    svc: &SingConfig,
+    wav_bytes: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let base = svc.base_url.trim().trim_end_matches('/');
+    let part = reqwest::multipart::Part::bytes(wav_bytes)
+        .file_name("sing.wav")
+        .mime_str("audio/wav")
+        .map_err(|error| error.to_string())?;
+    let form = reqwest::multipart::Form::new()
+        .text("spk", svc.spk.clone())
+        .text("f0_up_key", svc.pitch.to_string())
+        .part("wav", part);
+    let response = client
+        .post(format!("{base}/wav"))
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|error| format!("连接演唱引擎失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("演唱引擎返回 {}", response.status()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取转换结果失败:{error}"))?
+        .to_vec();
+    if bytes.len() < 44 {
+        return Err("演唱引擎返回的音频无效".to_owned());
+    }
+    Ok(bytes)
+}
 
 pub struct SongManager {
     state: Mutex<SongState>,
@@ -193,24 +361,6 @@ impl SongManager {
         }
         state.current = state.queue.pop_front();
         state.started_at = now;
-        true
-    }
-
-    pub fn prioritize_user(&self, user_id: &str, now: i64) -> bool {
-        let mut state = self.state.lock().expect("song lock poisoned");
-        let Some(index) = state
-            .queue
-            .iter()
-            .position(|song| song.requester_id == user_id)
-        else {
-            return false;
-        };
-        let Some(mut song) = state.queue.remove(index) else {
-            return false;
-        };
-        song.priority = true;
-        state.queue.push_front(song);
-        state.started_at = state.started_at.max(now - 1);
         true
     }
 
@@ -373,22 +523,16 @@ mod tests {
     }
 
     #[test]
-    fn gift_priority_moves_existing_request_to_front() {
-        let manager = SongManager::new().unwrap();
-        manager.add_song(song("1", "u1"), 0).unwrap();
-        manager.add_song(song("2", "u2"), 0).unwrap();
-        manager.add_song(song("3", "u3"), 0).unwrap();
-        assert!(manager.prioritize_user("u3", 0));
-        assert_eq!(
-            manager.skip(60_000, true, 60).unwrap().current.unwrap().id,
-            "3"
-        );
-    }
-
-    #[test]
     fn elapsed_time_is_reported() {
         let manager = SongManager::new().unwrap();
         manager.add_song(song("1", "u1"), 1000).unwrap();
         assert_eq!(manager.snapshot(6000).elapsed_ms, 5000);
+    }
+
+    #[test]
+    fn sing_cache_name_separates_raw_and_converted() {
+        assert_eq!(sing_cache_name("001abc", false), "001abc.m4a");
+        assert_eq!(sing_cache_name("001abc", true), "001abc.svc.wav");
+        assert_eq!(sing_cache_name("", true), "");
     }
 }

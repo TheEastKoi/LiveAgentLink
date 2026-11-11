@@ -40,6 +40,9 @@ export const api = {
   testAssistantAi: () => invoke<AssistantProcessResult>("test_assistant_ai"),
   setAssistantApiKey: (key: string) =>
     invoke<void>("set_assistant_api_key", { key }),
+  getAssistantApiKey: () => invoke<string>("get_assistant_api_key"),
+  generateWarmupLines: (scenario: string, count: number) =>
+    invoke<string[]>("generate_warmup_lines", { scenario, count }),
   tickAssistant: (online: number, tabId: number) =>
     invoke<AssistantProcessResult>("tick_assistant", { online, tabId }),
   listAudience: () => invoke<AudienceRecord[]>("list_audience"),
@@ -51,6 +54,9 @@ export const api = {
     invoke<SongSnapshot>("request_song", { query, userId, nickname }),
   skipSong: () => invoke<SongSnapshot>("skip_song"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
+  checkSingEngine: () => invoke<{ speakers: string[] }>("check_sing_engine"),
+  prepareSingAudio: (songmid: string) =>
+    invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid }),
   startStory: (topic: string) => invoke<GameSnapshot>("start_story", { topic }),
   tickGames: () => invoke<GameSnapshot>("tick_games"),
   startDraw: () => invoke<GameSnapshot>("start_draw"),

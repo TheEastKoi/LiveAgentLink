@@ -200,12 +200,16 @@ fn scan_level(root: &Path, dir: &Path, depth: usize, models: &mut Vec<Live2dMode
 
 pub fn default_linkage() -> serde_json::Value {
     let mut event_expressions = HashMap::new();
+    let mut event_motions = HashMap::new();
     for key in ["member", "follow", "gift", "like", "chat"] {
         event_expressions.insert(key.to_owned(), String::new());
+        event_motions.insert(key.to_owned(), String::new());
     }
     serde_json::json!({
         "mouthSync": true,
         "aiReplyExpression": "",
+        "aiReplyMotion": "",
         "eventExpressions": event_expressions,
+        "eventMotions": event_motions,
     })
 }

@@ -103,10 +103,16 @@ pub struct BridgeService {
     notify: std::sync::Arc<Notify>,
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
     live2d_root: SharedLive2dRoot,
+    sing_root: std::path::PathBuf,
 }
 
 impl BridgeService {
-    pub fn new(app: AppHandle, token: String, live2d_root: SharedLive2dRoot) -> Self {
+    pub fn new(
+        app: AppHandle,
+        token: String,
+        live2d_root: SharedLive2dRoot,
+        sing_root: std::path::PathBuf,
+    ) -> Self {
         Self {
             info: BridgeInfo {
                 address: String::new(),
@@ -117,6 +123,7 @@ impl BridgeService {
             notify: std::sync::Arc::new(Notify::new()),
             room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
             live2d_root,
+            sing_root,
         }
     }
 
@@ -144,6 +151,7 @@ impl BridgeService {
                 .route("/v1/commands", get(take_command))
                 .route("/v1/results", post(receive_result))
                 .route("/live2d/{*path}", get(serve_live2d))
+                .route("/sing/{*path}", get(serve_sing))
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
                 .with_state(service);
             if let Err(error) = axum::serve(listener, router).await {
@@ -155,6 +163,10 @@ impl BridgeService {
 
     pub fn info(&self) -> BridgeInfo {
         self.info.clone()
+    }
+
+    pub fn sing_root(&self) -> std::path::PathBuf {
+        self.sing_root.clone()
     }
 
     pub fn set_room_url(&self, input: &str) -> Result<String, String> {
@@ -288,28 +300,41 @@ async fn serve_live2d(
     State(service): State<BridgeService>,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
-    let not_found = || {
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(axum::body::Body::empty())
-            .expect("static response")
+    let root = match service.live2d_root.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return static_not_found(),
     };
+    serve_static_file(&root, &rel, true).await
+}
+
+/// 演唱音频缓存静态服务：前端 <audio> 应用内播放，带 CORS 供 Web Audio 分析
+async fn serve_sing(
+    State(service): State<BridgeService>,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
+    serve_static_file(&service.sing_root, &rel, false).await
+}
+
+fn static_not_found() -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(axum::body::Body::empty())
+        .expect("static response")
+}
+
+async fn serve_static_file(root: &std::path::Path, rel: &str, model_mimes: bool) -> Response {
     if rel
         .split('/')
         .any(|segment| segment.is_empty() || segment == "..")
     {
-        return not_found();
+        return static_not_found();
     }
-    let root = match service.live2d_root.read() {
-        Ok(guard) => guard.clone(),
-        Err(_) => return not_found(),
-    };
-    let path = root.join(&rel);
+    let path = root.join(rel);
     if !path.is_file() {
-        return not_found();
+        return static_not_found();
     }
     let Ok(bytes) = tokio::fs::read(&path).await else {
-        return not_found();
+        return static_not_found();
     };
     let mime = match path
         .extension()
@@ -322,7 +347,11 @@ async fn serve_live2d(
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
-        "moc3" => "application/octet-stream",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "moc3" if model_mimes => "application/octet-stream",
         _ => "application/octet-stream",
     };
     Response::builder()

@@ -24,10 +24,14 @@ import {
 } from "./avatar/link";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
+import GamesPanel from "./live-assistant/GamesPanel.vue";
+import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import type { AppSettings, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
 
 type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "rules" | "logs";
+/** Live2D 页内子 tab：皮肤管理 / 直播互动（互动玩法 + AI 联动等商业互动） */
+const live2dSection = ref<"skin" | "interaction">("skin");
 
 const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "assistant", label: "直播弹幕助手", short: "LIVE" },
@@ -88,13 +92,16 @@ const selectingSkin = ref("");
 const linkageDraft = reactive<Live2dLinkage>({
   mouthSync: true,
   aiReplyExpression: "",
+  aiReplyMotion: "",
   eventExpressions: {},
+  eventMotions: {},
 });
 const eventExpressionRows: { key: string; label: string }[] = [
   { key: "member", label: "观众进场" },
   { key: "follow", label: "新增关注" },
   { key: "gift", label: "收到礼物" },
   { key: "like", label: "观众点赞" },
+  { key: "chat", label: "弹幕聊天" },
 ];
 const currentModel = computed<Live2dModelInfo | null>(
   () =>
@@ -104,6 +111,9 @@ const currentModel = computed<Live2dModelInfo | null>(
 );
 const expressionOptions = computed(() =>
   (currentModel.value?.expressions ?? []).map((rel) => stemOf(rel)),
+);
+const motionOptions = computed(() =>
+  (currentModel.value?.motions ?? []).map((rel) => stemOf(rel)),
 );
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
@@ -807,6 +817,7 @@ onBeforeUnmount(() => {
             </p>
           </section>
         </div>
+        <SvcEnginePanel />
         <section class="panel rvc-panel">
           <div class="panel-header">
             <div>
@@ -865,6 +876,23 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-if="activeTab === 'live2d'">
+        <div class="live2d-sub-tabs">
+          <button
+            type="button"
+            :class="{ active: live2dSection === 'skin' }"
+            @click="live2dSection = 'skin'"
+          >
+            皮肤管理
+          </button>
+          <button
+            type="button"
+            :class="{ active: live2dSection === 'interaction' }"
+            @click="live2dSection = 'interaction'"
+          >
+            直播互动
+          </button>
+        </div>
+        <template v-if="live2dSection === 'skin'">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -874,11 +902,16 @@ onBeforeUnmount(() => {
                   扫描模型目录中的 Cubism 皮肤（model3.json），点击即可换装
                 </p>
               </div>
-              <span class="soft-badge">{{
-                live2dStore.state
-                  ? `${live2dStore.state.models.length} 个皮肤`
-                  : "读取中"
-              }}</span>
+              <div class="panel-heading-actions">
+                <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
+                  {{ avatarWindowVisible ? "隐藏皮套窗口" : "显示皮套窗口" }}
+                </el-button>
+                <span class="soft-badge">{{
+                  live2dStore.state
+                    ? `${live2dStore.state.models.length} 个皮肤`
+                    : "读取中"
+                }}</span>
+              </div>
             </div>
             <div class="panel-body">
               <div class="form-block">
@@ -935,42 +968,121 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
+        </div>
+        </template>
+        <template v-else>
+        <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">皮套窗口</h2>
-                <p class="panel-subtitle">独立透明窗口是 OBS 的采集来源</p>
+                <h2 class="panel-title">AI 与直播联动</h2>
+                <p class="panel-subtitle">
+                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
+                </p>
               </div>
-              <span class="soft-badge">{{
-                avatarWindowVisible ? "显示中" : "已隐藏"
-              }}</span>
+              <span class="soft-badge">已生效于皮套窗口</span>
             </div>
             <div class="panel-body">
-              <div class="avatar-window-control">
-                <div class="window-preview">
-                  <div class="mini-avatar">2D</div>
-                  <span>独立皮套窗口</span>
-                </div>
+              <div class="linkage-row">
                 <div>
-                  <strong>{{
-                    avatarWindowVisible ? "窗口显示中" : "窗口已隐藏"
-                  }}</strong>
-                  <p>无边框 · 透明 · 置顶 · 可拖拽缩放</p>
-                  <el-button
-                    v-if="avatarWindowVisible"
-                    @click="hideAvatarWindow"
-                    >隐藏皮套窗口</el-button
-                  ><el-button v-else type="primary" @click="openAvatarWindow"
-                    >打开皮套窗口</el-button
+                  <strong>说话时同步口型</strong>
+                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
+                </div>
+                <el-switch
+                  v-model="linkageDraft.mouthSync"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>AI 回复反应</strong>
+                  <p class="field-help">AI 生成回复时触发一次映射的表情和动作</p>
+                </div>
+                <div class="linkage-pair">
+                  <el-select
+                    v-model="linkageDraft.aiReplyExpression"
+                    class="linkage-select"
+                    placeholder="表情"
+                    :disabled="!currentModel"
+                    @change="saveLinkage"
                   >
+                    <el-option value="" label="表情 · 不触发" />
+                    <el-option
+                      v-for="name in expressionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                  <el-select
+                    v-model="linkageDraft.aiReplyMotion"
+                    class="linkage-select"
+                    placeholder="动作"
+                    :disabled="!currentModel"
+                    @change="saveLinkage"
+                  >
+                    <el-option value="" label="动作 · 不触发" />
+                    <el-option
+                      v-for="name in motionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                </div>
+              </div>
+              <div
+                v-for="row in eventExpressionRows"
+                :key="row.key"
+                class="linkage-row"
+              >
+                <div>
+                  <strong>{{ row.label }}</strong>
+                </div>
+                <div class="linkage-pair">
+                  <el-select
+                    v-model="linkageDraft.eventExpressions[row.key]"
+                    class="linkage-select"
+                    placeholder="表情"
+                    :disabled="!currentModel"
+                    @change="saveLinkage"
+                  >
+                    <el-option value="" label="表情 · 不触发" />
+                    <el-option
+                      v-for="name in expressionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                  <el-select
+                    v-model="linkageDraft.eventMotions[row.key]"
+                    class="linkage-select"
+                    placeholder="动作"
+                    :disabled="!currentModel"
+                    @change="saveLinkage"
+                  >
+                    <el-option value="" label="动作 · 不触发" />
+                    <el-option
+                      v-for="name in motionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
                 </div>
               </div>
               <p class="field-help">
-                窗口内按住模型拖动改变位置，右下角拖拽缩放，右键呼出菜单锁定。
+                皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
               </p>
             </div>
           </section>
         </div>
+        <div class="live2d-grid">
+          <div class="live2d-games-slot"><GamesPanel /></div>
+        </div>
+        </template>
+        <template v-if="live2dSection === 'skin'">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -1029,73 +1141,8 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">AI 与直播联动</h2>
-                <p class="panel-subtitle">
-                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
-                </p>
-              </div>
-              <span class="soft-badge">已生效于皮套窗口</span>
-            </div>
-            <div class="panel-body">
-              <div class="linkage-row">
-                <div>
-                  <strong>说话时同步口型</strong>
-                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
-                </div>
-                <el-switch
-                  v-model="linkageDraft.mouthSync"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>AI 回复表情</strong>
-                  <p class="field-help">AI 生成回复时触发一次该表情</p>
-                </div>
-                <el-select
-                  v-model="linkageDraft.aiReplyExpression"
-                  class="linkage-select"
-                  :disabled="!currentModel"
-                  @change="saveLinkage"
-                >
-                  <el-option value="" label="不触发" />
-                  <el-option
-                    v-for="name in expressionOptions"
-                    :key="name"
-                    :value="name"
-                    :label="name"
-                  />
-                </el-select>
-              </div>
-              <div
-                v-for="row in eventExpressionRows"
-                :key="row.key"
-                class="linkage-row"
-              >
-                <div>
-                  <strong>{{ row.label }}</strong>
-                </div>
-                <el-select
-                  v-model="linkageDraft.eventExpressions[row.key]"
-                  class="linkage-select"
-                  :disabled="!currentModel"
-                  @change="saveLinkage"
-                >
-                  <el-option value="" label="不触发" />
-                  <el-option
-                    v-for="name in expressionOptions"
-                    :key="name"
-                    :value="name"
-                    :label="name"
-                  />
-                </el-select>
-              </div>
-            </div>
-          </section>
         </div>
+        </template>
       </template>
 
       <template v-if="activeTab === 'rules'">

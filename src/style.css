@@ -686,6 +686,9 @@ button {
   font-size: 9px;
   text-align: center;
 }
+.svc-panel {
+  margin-top: 18px;
+}
 .rvc-panel {
   margin-top: 18px;
 }
@@ -731,47 +734,46 @@ button {
 .live2d-grid + .live2d-grid {
   margin-top: 18px;
 }
-.avatar-window-control {
-  display: grid;
-  grid-template-columns: 135px 1fr;
-  align-items: center;
-  gap: 18px;
-  padding-bottom: 20px;
-  border-bottom: 1px solid #edf0f5;
+
+/* 第二行只剩一个面板时占满整行（动作与表情预览需要横向空间） */
+.live2d-grid > .panel:only-child {
+  grid-column: 1 / -1;
 }
-.window-preview {
-  display: flex;
-  height: 140px;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: 8px;
-  border: 1px solid #e2e7f2;
-  border-radius: 11px;
-  background: linear-gradient(145deg, #f3f5fc, #e9edf8);
-  color: #929db5;
-  font-size: 8px;
+
+/* Live2D 页内子 tab：皮肤管理 / 直播互动 */
+.live2d-sub-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 18px;
+  border: 1px solid #e8ecf5;
+  border-radius: 12px;
+  background: #eef1f8;
 }
-.mini-avatar {
-  display: grid;
-  width: 65px;
-  height: 82px;
-  place-items: center;
-  border-radius: 45% 45% 35% 35%;
-  background: linear-gradient(145deg, #8c9bdc, #7365b5);
-  color: #eef0ff;
-  font-size: 15px;
-  font-weight: 700;
-  box-shadow: 0 10px 20px rgba(88, 101, 165, 0.15);
-}
-.avatar-window-control strong {
-  color: #46526f;
+.live2d-sub-tabs button {
+  padding: 8px 22px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #7e899e;
+  cursor: pointer;
   font-size: 12px;
+  font-weight: 500;
+  transition: background 160ms ease, color 160ms ease, box-shadow 160ms ease;
 }
-.avatar-window-control p {
-  margin: 7px 0 13px;
-  color: #929caf;
-  font-size: 9px;
+.live2d-sub-tabs button:hover {
+  color: #5367a8;
+}
+.live2d-sub-tabs button.active {
+  background: #ffffff;
+  color: #4a5fc4;
+  font-weight: 600;
+  box-shadow: 0 2px 10px rgba(80, 100, 190, 0.16);
+}
+
+/* 直播互动 tab：互动玩法（剧场 + 你画我猜）整行铺开 */
+.live2d-games-slot {
+  grid-column: 1 / -1;
 }
 .model-import {
   margin-top: 20px;
@@ -1261,6 +1263,17 @@ button {
 .linkage-select {
   width: 200px;
   flex-shrink: 0;
+}
+
+/* 联动行的表情 + 动作双下拉组合 */
+.linkage-pair {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.linkage-pair .linkage-select {
+  width: 128px;
 }
 
 .empty-state.compact {

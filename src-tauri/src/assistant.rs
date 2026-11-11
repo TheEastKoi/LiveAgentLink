@@ -102,6 +102,7 @@ pub struct AssistantConfig {
     pub max_rules_per_event: usize,
     pub block_self_echo: bool,
     pub rules: Vec<AssistantRule>,
+    /// AI 回复总开关：产品决策为「API 配置好后默认允许」，保存时强制为 true，界面不再提供开关
     pub ai_enabled: bool,
     pub ai_mode: String,
     pub ai_base_url: String,
@@ -124,6 +125,8 @@ pub struct AssistantConfig {
     pub warmup_ai_tts_enabled: bool,
     /// AI 暖场提示词：指导模型结合直播内容生成暖场话术
     pub warmup_ai_prompt: String,
+    /// 直播场景描述：用于 AI 批量生成暖场词
+    pub warmup_scenario: String,
     pub warmup_idle_sec: u64,
     pub warmup_low_viewer_threshold: u64,
     pub warmup_low_viewer_sec: u64,
@@ -133,7 +136,14 @@ pub struct AssistantConfig {
     pub song_enabled: bool,
     pub song_prefix: String,
     pub song_min_play_sec: u64,
-    pub song_priority_gifts: String,
+    /// 点歌播放模式：player=调用本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱口型
+    pub song_mode: String,
+    /// 演唱引擎地址（so-vits-svc 4.1 HTTP API），留空则播原唱只对口型
+    pub svc_base_url: String,
+    /// 演唱引擎说话人（spk）
+    pub svc_spk: String,
+    /// 演唱音调升降（半音）
+    pub svc_pitch: i32,
 }
 
 impl Default for AssistantConfig {
@@ -152,7 +162,7 @@ impl Default for AssistantConfig {
             max_rules_per_event: 1,
             block_self_echo: true,
             rules: Vec::new(),
-            ai_enabled: false,
+            ai_enabled: true,
             ai_mode: "fallback".to_owned(),
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_model: "deepseek-chat".to_owned(),
@@ -168,6 +178,7 @@ impl Default for AssistantConfig {
             warmup_ai_enabled: false,
             warmup_ai_tts_enabled: false,
             warmup_ai_prompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。".to_owned(),
+            warmup_scenario: String::new(),
             warmup_idle_sec: 90,
             warmup_low_viewer_threshold: 10,
             warmup_low_viewer_sec: 45,
@@ -177,7 +188,10 @@ impl Default for AssistantConfig {
             song_enabled: false,
             song_prefix: "点歌".to_owned(),
             song_min_play_sec: 60,
-            song_priority_gifts: "小心心".to_owned(),
+            song_mode: "player".to_owned(),
+            svc_base_url: String::new(),
+            svc_spk: String::new(),
+            svc_pitch: 0,
         }
     }
 }
@@ -323,6 +337,10 @@ impl AssistantEngine {
 
     pub fn set_api_key(&self, key: String) {
         *self.api_key.write().expect("assistant key lock poisoned") = key;
+    }
+
+    pub fn api_key(&self) -> String {
+        self.api_key.read().expect("assistant key lock poisoned").clone()
     }
 
     pub fn tokens(&self) -> u64 {

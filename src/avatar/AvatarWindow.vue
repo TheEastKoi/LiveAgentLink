@@ -51,6 +51,9 @@ let canvasEl: HTMLCanvasElement | null = null;
 let audioContext: AudioContext | null = null;
 let mouthValue = 0;
 let speakPhase = 0;
+/** 演唱口型：来自主窗口 Web Audio 频谱能量，400ms 未更新自动失效（演唱暂停/结束） */
+let singMouthValue = 0;
+let singMouthAt = 0;
 let unlistenFns: UnlistenFn[] = [];
 let cachedState: Live2dUiState | null = null;
 /** 加载序号：快速连续切换皮肤时，过期的加载结果直接丢弃，避免覆盖新模型 */
@@ -59,7 +62,10 @@ let loadToken = 0;
 /** 口型驱动：包进模型 update 的最前面，保证写在动作/表情求值之前（与官方 lipsync 同一时机） */
 function driveMouth(model: AvatarLive2DModel): void {
   let target = 0;
-  if (speaking.value) {
+  if (performance.now() - singMouthAt < 400) {
+    // 演唱优先：真实音频能量，覆盖 TTS 假口型
+    target = singMouthValue;
+  } else if (speaking.value) {
     speakPhase += 0.32 + Math.random() * 0.08;
     target = 0.2 + 0.6 * Math.abs(Math.sin(speakPhase));
   }
@@ -294,6 +300,10 @@ onMounted(async () => {
     await listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
     }),
+    await listen<number>("avatar-sing-mouth", (event) => {
+      singMouthValue = Math.min(1, Math.max(0, event.payload));
+      singMouthAt = performance.now();
+    }),
     await listen("avatar-reset", resetPose),
     await currentWindow.onCloseRequested(async (event) => {
       event.preventDefault();
@@ -354,7 +364,7 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <div class="avatar-footer-hint">右键菜单 · OBS 窗口采集</div>
+    <div class="avatar-footer-hint">右键菜单 · 拖拽移动 · 右下角缩放</div>
 
     <div
       class="avatar-resize-handle"

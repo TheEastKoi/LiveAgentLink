@@ -14,11 +14,22 @@ export class SpeechQueue {
   private draining = false;
   private stopped = false;
   private generation = 0;
+  private paused = false;
+  private resumeWaiters: (() => void)[] = [];
 
   constructor(private callbacks: SpeechCallbacks) {}
 
   get pendingCount(): number {
     return this.queue.length + (this.draining ? 1 : 0);
+  }
+
+  /** 唱歌期间挂起 TTS：当前句播完后不再取下一条，解除暂停后从队列继续 */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (!paused) {
+      const waiters = this.resumeWaiters.splice(0);
+      waiters.forEach((resolve) => resolve());
+    }
   }
 
   enqueue(text: string): void {
@@ -41,6 +52,8 @@ export class SpeechQueue {
     this.audio = null;
     this.revokeObjectUrl();
     this.draining = false;
+    const waiters = this.resumeWaiters.splice(0);
+    waiters.forEach((resolve) => resolve());
     this.callbacks.onIdle();
   }
 
@@ -52,6 +65,10 @@ export class SpeechQueue {
       !this.stopped &&
       generation === this.generation
     ) {
+      if (this.paused) {
+        await new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
+        continue;
+      }
       const text = this.queue.shift();
       if (!text) continue;
       this.callbacks.onStart(text);

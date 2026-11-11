@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -29,8 +28,9 @@ struct WarmupState {
     last_chat_at: i64,
     last_warmup_at: i64,
     times: VecDeque<i64>,
-    recent: VecDeque<String>,
     recent_chats: VecDeque<String>,
+    /// 循环播报：当前播到暖场语池的第几条（启用机械暖场后按顺序循环，关闭即停）
+    loop_index: usize,
 }
 
 impl Default for WarmupState {
@@ -39,8 +39,8 @@ impl Default for WarmupState {
             last_chat_at: now_ms(),
             last_warmup_at: 0,
             times: VecDeque::new(),
-            recent: VecDeque::new(),
             recent_chats: VecDeque::new(),
+            loop_index: 0,
         }
     }
 }
@@ -111,29 +111,24 @@ impl WarmupEngine {
         if state.times.len() >= config.warmup_max_per_hour.max(1) as usize {
             return None;
         }
-        let mut pool: Vec<String> = config
+        // 机械暖场固定为循环播报：有自定义暖场语时按顺序循环自定义列表
+        // （配合 AI 生成的多条暖场词），播完一轮从头再来；没有自定义时才循环内置话术。
+        // 功能关闭后调度器自然停止，循环随之停止
+        let custom: Vec<String> = config
             .warmup_presets
             .iter()
             .map(|line| line.trim())
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect();
+        let mut pool = custom.clone();
         pool.extend(WARMUP_LINES.iter().map(|line| line.to_string()));
-        let available: Vec<_> = pool
-            .iter()
-            .filter(|line| !state.recent.contains(*line))
-            .collect();
-        let text = if available.is_empty() {
-            pool[rand::rng().random_range(0..pool.len())].clone()
-        } else {
-            available[rand::rng().random_range(0..available.len())].to_string()
-        };
+        let cycle_pool = if custom.is_empty() { &pool } else { &custom };
+        let index = state.loop_index % cycle_pool.len();
+        state.loop_index += 1;
+        let text = cycle_pool[index].clone();
         state.last_warmup_at = now;
         state.times.push_back(now);
-        state.recent.push_back(text.clone());
-        if state.recent.len() > 6 {
-            state.recent.pop_front();
-        }
         Some(WarmupTrigger {
             text,
             reason: if low { "人少" } else { "无人说话" }.to_owned(),
@@ -482,6 +477,24 @@ mod tests {
             ..AssistantConfig::default()
         };
         assert!(engine.tick(&config, 5, now_ms() + 46_000).is_some());
+    }
+
+    #[test]
+    fn mechanical_warmup_cycles_in_order_by_default() {
+        let engine = WarmupEngine::default();
+        let config = AssistantConfig {
+            warmup_mechanical_enabled: true,
+            warmup_presets: vec!["第一句".to_owned(), "第二句".to_owned(), "第三句".to_owned()],
+            warmup_idle_sec: 10,
+            warmup_min_interval_sec: 10,
+            ..AssistantConfig::default()
+        };
+        let base = now_ms();
+        // 机械暖场默认按自定义暖场语顺序循环，播完一轮从头再来
+        assert_eq!(engine.tick(&config, 20, base + 11_000).unwrap().text, "第一句");
+        assert_eq!(engine.tick(&config, 20, base + 22_000).unwrap().text, "第二句");
+        assert_eq!(engine.tick(&config, 20, base + 33_000).unwrap().text, "第三句");
+        assert_eq!(engine.tick(&config, 20, base + 44_000).unwrap().text, "第一句");
     }
 
     #[test]

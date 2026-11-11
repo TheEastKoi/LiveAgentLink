@@ -77,7 +77,7 @@ export interface AssistantConfig {
   maxRulesPerEvent: number;
   blockSelfEcho: boolean;
   rules: AssistantRule[];
-  aiEnabled: boolean;
+  /** AI 回复始终允许（API 配置好后即生效），仅语音是否播报由 aiTtsEnabled 控制 */
   aiMode: "always" | "fallback";
   aiBaseUrl: string;
   aiModel: string;
@@ -99,6 +99,8 @@ export interface AssistantConfig {
   warmupAiTtsEnabled: boolean;
   /** AI 暖场提示词：指导模型结合直播内容生成暖场话术 */
   warmupAiPrompt: string;
+  /** 直播场景描述：用于 AI 批量生成暖场词 */
+  warmupScenario: string;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
   warmupLowViewerSec: number;
@@ -108,7 +110,14 @@ export interface AssistantConfig {
   songEnabled: boolean;
   songPrefix: string;
   songMinPlaySec: number;
-  songPriorityGifts: string;
+  /** 播放模式：player=本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱 */
+  songMode: "player" | "sing";
+  /** 演唱引擎地址（so-vits-svc 4.1），留空则播原唱只对口型 */
+  svcBaseUrl: string;
+  /** 演唱说话人 */
+  svcSpk: string;
+  /** 演唱音调升降（半音） */
+  svcPitch: number;
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -126,7 +135,6 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     maxRulesPerEvent: 1,
     blockSelfEcho: true,
     rules: [],
-    aiEnabled: false,
     aiMode: "fallback",
     aiBaseUrl: "https://api.deepseek.com/v1",
     aiModel: "deepseek-chat",
@@ -142,6 +150,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     warmupAiEnabled: false,
     warmupAiTtsEnabled: false,
     warmupAiPrompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。",
+    warmupScenario: "",
     warmupIdleSec: 90,
     warmupLowViewerThreshold: 10,
     warmupLowViewerSec: 45,
@@ -151,7 +160,10 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songEnabled: false,
     songPrefix: "点歌",
     songMinPlaySec: 60,
-    songPriorityGifts: "小心心",
+    songMode: "player",
+    svcBaseUrl: "",
+    svcSpk: "",
+    svcPitch: 0,
   };
 }
 
