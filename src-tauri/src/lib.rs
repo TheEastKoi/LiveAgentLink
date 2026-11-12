@@ -1,5 +1,6 @@
 mod assistant;
 mod bridge;
+mod danmaku;
 mod domain;
 mod engagement;
 mod engine;
@@ -36,6 +37,10 @@ struct AppState {
     games: GameEngine,
     tts: TtsService,
     live2d_root: live2d::SharedLive2dRoot,
+    /// 直连弹幕客户端（软件直连抖音弹幕服务器，无需浏览器插件）
+    danmaku: danmaku::DanmakuHandle,
+    /// 直连模式匿名设备 ID（持久化，抖音接口用它区分设备）
+    danmaku_device_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,8 +159,9 @@ fn get_assistant_config(state: State<'_, AppState>) -> AssistantConfig {
 }
 
 #[tauri::command]
-fn save_assistant_config(
+async fn save_assistant_config(
     mut config: AssistantConfig,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     bridge: State<'_, BridgeService>,
 ) -> Result<(), String> {
@@ -170,6 +176,21 @@ fn save_assistant_config(
         )
         .map_err(|error| error.to_string())?;
     state.assistant.update_config(config);
+    // 弹幕来源或房间变化时同步直连客户端（插件模式则确保直连已停止）
+    let config = state.assistant.config();
+    if config.danmaku_source == "direct" && !config.room_url.trim().is_empty() {
+        state
+            .danmaku
+            .restart(
+                app,
+                bridge.inner().clone(),
+                config.room_url,
+                state.danmaku_device_id.clone(),
+            )
+            .await;
+    } else {
+        state.danmaku.stop().await;
+    }
     Ok(())
 }
 
@@ -374,7 +395,25 @@ fn start_song_playback(
         );
         return Ok(());
     }
-    state.songs.play_current().map(|_| ())
+    // player 模式：优先拉起本机 QQ 音乐客户端；拉不起来退回软件内原唱播放
+    match state.songs.play_current() {
+        Ok(_) => Ok(()),
+        Err(reason) => {
+            eprintln!("song player unavailable: {reason}; falling back to in-app playback");
+            let _ = app.emit(
+                "assistant-sing-song",
+                serde_json::json!({
+                    "songmid": current.songmid,
+                    "title": current.title,
+                    "artist": current.artist,
+                    "requestedBy": current.requested_by,
+                    "raw": true,
+                    "reason": reason,
+                }),
+            );
+            Ok(())
+        }
+    }
 }
 
 /// 检查演唱引擎连通性（Applio/RVC 适配层 /control/model/change/info），返回可用说话人列表
@@ -420,6 +459,7 @@ async fn check_sing_engine(state: State<'_, AppState>) -> Result<serde_json::Val
 #[tauri::command]
 async fn prepare_sing_audio(
     songmid: String,
+    raw: Option<bool>,
     state: State<'_, AppState>,
     bridge: State<'_, BridgeService>,
 ) -> Result<songs::SingAudio, String> {
@@ -433,7 +473,11 @@ async fn prepare_sing_audio(
         .ok_or_else(|| "点歌队列中找不到这首歌".to_owned())?;
     let config = state.assistant.config();
     let svc = songs::SingConfig {
-        base_url: config.svc_base_url,
+        base_url: if raw.unwrap_or(false) {
+            String::new()
+        } else {
+            config.svc_base_url
+        },
         spk: config.svc_spk,
         pitch: config.svc_pitch,
     };
@@ -535,33 +579,57 @@ async fn tick_assistant(
         .read()
         .expect("settings lock poisoned")
         .clone();
+    // 进场批量欢迎：攒批窗口到期后合并成一条触发（独立于暖场，助理启用时始终执行）
+    let mut flush_records: Vec<AssistantDispatch> = Vec::new();
+    if settings.enabled {
+        let mechanical_voice_only = !config.mechanical_enabled && config.mechanical_tts_enabled;
+        let ai_voice_only = !config.ai_enabled && config.ai_tts_enabled;
+        for plan in state.assistant.flush_member_batch(now_ms()).plans {
+            flush_records.push(dispatch_assistant_reply(
+                plan,
+                DispatchContext {
+                    tab_id,
+                    simulated: false,
+                    config: &config,
+                    settings: &settings,
+                    state: &state,
+                    bridge: &bridge,
+                    app: &app,
+                    mechanical_voice_only,
+                    ai_voice_only,
+                },
+            ));
+        }
+    }
     if !settings.enabled {
         return Ok(AssistantProcessResult {
-            records: Vec::new(),
+            records: flush_records,
             token_used: state.assistant.tokens(),
         });
     }
     // 机械暖场与 AI 暖场互斥，两者都未启用则无事可做
     if !config.warmup_mechanical_enabled && !config.warmup_ai_enabled {
         return Ok(AssistantProcessResult {
-            records: Vec::new(),
+            records: flush_records,
             token_used: state.assistant.tokens(),
         });
     }
     let Some(trigger) = state.warmup.tick(&config, online, now_ms()) else {
         return Ok(AssistantProcessResult {
-            records: Vec::new(),
+            records: flush_records,
             token_used: state.assistant.tokens(),
         });
     };
     if let Err(reason) = state.assistant.reserve_external("warmup") {
+        let mut records = flush_records;
+        records.push(AssistantDispatch {
+            rule_name: "自动暖场".to_owned(),
+            text: String::new(),
+            status: "skipped".to_owned(),
+            detail: reason,
+        });
         return Ok(AssistantProcessResult {
-            records: vec![AssistantDispatch {
-                rule_name: "自动暖场".to_owned(),
-                text: String::new(),
-                status: "skipped".to_owned(),
-                detail: reason,
-            }],
+            records,
             token_used: state.assistant.tokens(),
         });
     }
@@ -651,8 +719,10 @@ async fn tick_assistant(
             },
         }
     };
+    let mut records = flush_records;
+    records.push(record);
     Ok(AssistantProcessResult {
-        records: vec![record],
+        records,
         token_used: state.assistant.tokens(),
     })
 }
@@ -811,6 +881,7 @@ async fn process_assistant_event(
         && !config.mechanical_enabled
         && !mechanical_voice_only
         && !ai_voice_only
+        && !config.song_enabled
         && !simulated
     {
         return Ok(AssistantProcessResult {
@@ -835,7 +906,9 @@ async fn process_assistant_event(
             });
         }
     }
-    if config.mechanical_enabled && plans.is_empty() {
+    // 点歌只受自己的「弹幕点歌」开关控制，不依赖机械回复总开关：
+    // 只开 AI 回复时观众点歌也应生效（song_plan_from_event 内部判断 song_enabled）
+    if plans.is_empty() {
         match song_plan_from_event(&event, &config, &state, &app).await {
             Ok(Some(plan)) => plans.push(plan),
             Ok(None) => {}
@@ -1254,6 +1327,23 @@ pub fn run() {
                     .ok()
                 })
                 .unwrap_or_default();
+            let startup_danmaku_source = assistant_config.danmaku_source.clone();
+            let startup_room_url = assistant_config.room_url.clone();
+            let danmaku_device_id =
+                match repository.load_json_setting("danmaku_device_id") {
+                    Ok(Some(serde_json::Value::String(id))) if !id.is_empty() => id,
+                    _ => {
+                        let id = format!(
+                            "{}",
+                            1_000_000_000_000_000_000u64 + rand::random::<u64>() % 8_000_000_000_000_000_000u64
+                        );
+                        let _ = repository.save_json_setting(
+                            "danmaku_device_id",
+                            &serde_json::Value::String(id.clone()),
+                        );
+                        id
+                    }
+                };
             let assistant_engine = AssistantEngine::new(assistant_config);
             assistant_engine.set_api_key(assistant_api_key);
             app.manage(AppState {
@@ -1267,8 +1357,24 @@ pub fn run() {
                 games: GameEngine::default(),
                 tts,
                 live2d_root,
+                danmaku: danmaku::DanmakuHandle::default(),
+                danmaku_device_id,
             });
             app.manage(bridge);
+            // 直连模式：启动时就拉起弹幕直连客户端（未绑定房间则保持停止）
+            if startup_danmaku_source == "direct" && !startup_room_url.trim().is_empty() {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let handle = state.danmaku.clone();
+                    let app_handle = app.handle().clone();
+                    let bridge = app.state::<BridgeService>().inner().clone();
+                    let device_id = state.danmaku_device_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        handle
+                            .restart(app_handle, bridge, startup_room_url, device_id)
+                            .await;
+                    });
+                }
+            }
             // 上次选过 Live2D 皮肤时，启动即显示皮套窗口
             let avatar_autoshow = live2d_saved
                 .as_ref()

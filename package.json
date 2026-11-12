@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "tsx --test \"tests/*.test.mjs\"",
     "check:extension": "node --check extension/background.js && node --check extension/options.js && node --check extension/content/bridge.js && node --check extension/content/inject.js",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "mock": "node mock/live-mock.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

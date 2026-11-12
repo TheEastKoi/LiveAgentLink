@@ -6,6 +6,7 @@ import { stemOf } from "./link";
 import type { AvatarDecoration, ModelView } from "./link";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type { AvatarLive2DModel } from "./live2d";
+import { AvatarPlayback } from "./playback";
 
 /**
  * 装扮预览画布：按皮套窗口相同的图层栈等比渲染（含真实 Live2D 角色），并支持拖拽编辑。
@@ -102,8 +103,26 @@ let modelCanvas: HTMLCanvasElement | null = null;
 let audioContext: AudioContext | null = null;
 let loadToken = 0;
 let resizeObserver: ResizeObserver | null = null;
+/** 模型加载失败原因（展示在预览框里，不再静默） */
+const modelError = ref("");
+/** 表情/动作事件监听注销函数（与皮套窗口同时响应点击预览） */
+let unlistenExpression: (() => void) | null = null;
+let unlistenMotion: (() => void) | null = null;
+/** 与皮套窗口同一套播放控制：表情自动恢复默认、成对动作自动切回 */
+const playback = new AvatarPlayback(() => l2d);
+
+async function bindPreviewEvents(): Promise<void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  unlistenExpression = await listen<string>("avatar-expression", (event) => {
+    playback.applyExpression(event.payload);
+  });
+  unlistenMotion = await listen<string>("avatar-motion", (event) => {
+    if (event.payload) void playback.applyMotion(event.payload);
+  });
+}
 
 function destroyModel(): void {
+  playback.clear();
   if (l2d) {
     try {
       l2d.destroy();
@@ -120,8 +139,10 @@ function destroyModel(): void {
 function fitModel(): void {
   const el = host.value;
   if (!l2d || !modelCanvas || !el) return;
-  const width = el.clientWidth;
-  const height = el.clientHeight;
+  // 画布后援分辨率按 devicePixelRatio 放大，否则系统缩放（125%/150%）下浏览器强行拉伸，角色发虚
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const width = Math.round(el.clientWidth * dpr);
+  const height = Math.round(el.clientHeight * dpr);
   if (width <= 0 || height <= 0) return;
   if (modelCanvas.width !== width || modelCanvas.height !== height) {
     modelCanvas.width = width;
@@ -152,6 +173,7 @@ async function loadModel(): Promise<void> {
   const mount = modelHost.value;
   if (!state || !info || !mount) return;
   const token = ++loadToken;
+  modelError.value = "";
   const live2d = await import("./live2d");
   if (token !== loadToken) return;
   const source = await live2d.prepareModelSource(state, info);
@@ -186,16 +208,20 @@ async function loadModel(): Promise<void> {
       return;
     }
     live2d.enableHighPrecisionMask(next);
+    live2d.preserveHiDpiBacking(next);
     l2d = next;
     modelAspectValue.value = live2d.modelAspect(next);
     fitModel();
     // 待机动作（与皮套窗口一致，存在才播）
     const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
     if (idle) await next.startMotion(stemOf(idle), 0, 1);
-  } catch {
+  } catch (error) {
     canvas.remove();
     if (modelCanvas === canvas) modelCanvas = null;
-    if (token === loadToken) l2d = null;
+    if (token === loadToken) {
+      l2d = null;
+      modelError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -399,6 +425,7 @@ onMounted(() => {
   resizeObserver = new ResizeObserver(updateAspect);
   resizeObserver.observe(el);
   void loadModel();
+  void bindPreviewEvents();
 });
 
 onBeforeUnmount(() => {
@@ -406,6 +433,10 @@ onBeforeUnmount(() => {
   resizeObserver = null;
   loadToken += 1; // 使进行中的加载结果失效
   destroyModel();
+  unlistenExpression?.();
+  unlistenExpression = null;
+  unlistenMotion?.();
+  unlistenMotion = null;
   for (const stop of effectRuns.values()) stop();
   effectRuns.clear();
 });
@@ -488,6 +519,7 @@ onBeforeUnmount(() => {
       @pointercancel="endModelDrag"
     >
       <span v-if="!modelInfo" class="stage-preview-model-tip">未加载皮肤</span>
+      <span v-else-if="modelError" class="stage-preview-model-tip">{{ modelError }}</span>
       <span v-if="modelSelected" class="sp-handle" @pointerdown="beginModelDrag($event, 'model-scale')" />
     </div>
   </div>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,7 +7,8 @@ import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
 import { modelFileUrl, normalizeLinkage, stemOf } from "./link";
-import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource } from "./live2d";
+import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource, preserveHiDpiBacking } from "./live2d";
+import { AvatarPlayback } from "./playback";
 import { startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type { AvatarDecoration, AvatarStageConfig, ModelView } from "./link";
@@ -23,7 +24,6 @@ const speaking = ref(false);
 const loadStatus = ref<LoadStatus>("idle");
 const errorMessage = ref("");
 const modelName = ref("");
-const motionNotice = ref("");
 const stageHost = ref<HTMLElement>();
 /** 直播间装扮图层（来自主窗口推送或初始读取的联动配置） */
 const decorations = ref<AvatarDecoration[]>([]);
@@ -73,27 +73,6 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
   }
 }
 
-const badgeText = computed(() => {
-  if (loadStatus.value === "loading") return "皮肤加载中…";
-  if (loadStatus.value === "error") return "皮肤加载失败";
-  if (loadStatus.value === "ready") {
-    const talk = speaking.value ? " · 说话中" : "";
-    return motionNotice.value || `${modelName.value}${talk}`;
-  }
-  return "未加载皮肤";
-});
-
-let motionNoticeTimer = 0;
-
-/** 动作播放结果短暂提示（成功/失败原因），2.5 秒后自动消隐 */
-function flashMotionNotice(text: string): void {
-  motionNotice.value = text;
-  window.clearTimeout(motionNoticeTimer);
-  motionNoticeTimer = window.setTimeout(() => {
-    motionNotice.value = "";
-  }, 2500);
-}
-
 // live2d-renderer/Cubism 体积大且只在皮套窗口使用，随 AvatarWindow 异步 chunk 加载
 let l2d: AvatarLive2DModel | null = null;
 let canvasEl: HTMLCanvasElement | null = null;
@@ -105,6 +84,8 @@ let singMouthValue = 0;
 let singMouthAt = 0;
 let unlistenFns: UnlistenFn[] = [];
 let cachedState: Live2dUiState | null = null;
+/** 表情/动作播放（含自动恢复默认表情、成对动作自动切回），模型重载后自动失效 */
+const playback = new AvatarPlayback(() => l2d);
 /** 加载序号：快速连续切换皮肤时，过期的加载结果直接丢弃，避免覆盖新模型 */
 let loadToken = 0;
 
@@ -115,10 +96,12 @@ function driveMouth(model: AvatarLive2DModel): void {
     // 演唱优先：真实音频能量，覆盖 TTS 假口型
     target = singMouthValue;
   } else if (speaking.value) {
-    speakPhase += 0.32 + Math.random() * 0.08;
-    target = 0.2 + 0.6 * Math.abs(Math.sin(speakPhase));
+    // 约 1~1.3Hz 的开合节奏（接近自然说话频率）；帧率越高相位增量要越小，
+    // 原来按每帧 0.32 rad 推进，60fps 下约 3Hz，看起来就是嘴部快速抖动
+    speakPhase += 0.11 + Math.random() * 0.03;
+    target = 0.15 + 0.55 * Math.abs(Math.sin(speakPhase));
   }
-  mouthValue += (target - mouthValue) * 0.45;
+  mouthValue += (target - mouthValue) * 0.3;
   model.setParameter("ParamMouthOpenY", mouthValue);
 }
 
@@ -126,8 +109,10 @@ function driveMouth(model: AvatarLive2DModel): void {
 function fitModel(): void {
   const host = stageHost.value;
   if (!l2d || !canvasEl || !host) return;
-  const width = host.clientWidth;
-  const height = host.clientHeight;
+  // 画布后援分辨率按 devicePixelRatio 放大，否则系统缩放（125%/150%）下浏览器强行拉伸，角色发虚
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const width = Math.round(host.clientWidth * dpr);
+  const height = Math.round(host.clientHeight * dpr);
   if (width <= 0 || height <= 0) return;
   if (canvasEl.width !== width || canvasEl.height !== height) {
     canvasEl.width = width;
@@ -180,6 +165,7 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
 }
 
 function destroyModel(): void {
+  playback.clear();
   if (l2d) {
     try {
       l2d.destroy();
@@ -233,6 +219,7 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     }
     // 关键：高精度遮罩。默认经典路径不会把遮罩画进缓冲，口腔/额头等裁剪全失效
     enableHighPrecisionMask(next);
+    preserveHiDpiBacking(next);
     const baseUpdate = next.update.bind(next);
     next.update = () => {
       driveMouth(next);
@@ -246,8 +233,7 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     // 待机动作（VTube 标配 IDLE，存在才播）
     const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
     if (idle) {
-      const handle = await next.startMotion(stemOf(idle), 0, 1);
-      if (handle === undefined) flashMotionNotice("待机动作未能播放");
+      await next.startMotion(stemOf(idle), 0, 1);
     }
   } catch (error) {
     canvas?.remove();
@@ -353,9 +339,8 @@ function resetPose(): void {
   menuOpen.value = false;
   mouthValue = 0;
   if (!l2d) return;
-  // 表情是常驻 motion 队列，重置=清空表情队列；口型参数归零
-  const manager = l2d.expressionManager as unknown as { stopAllMotions?: () => void } | null;
-  manager?.stopAllMotions?.();
+  // 表情重置走播放控制器：清空表情队列并取消挂起的自动恢复
+  playback.applyExpression("");
   l2d.setParameter("ParamMouthOpenY", 0);
 }
 
@@ -375,20 +360,11 @@ onMounted(async () => {
       void syncStage(event.payload);
     }),
     await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<string>("avatar-expression", (event) => {
-      if (!l2d) return;
-      const name = event.payload;
-      if (name) {
-        l2d.setExpression(name);
-      } else {
-        const manager = l2d.expressionManager as unknown as { stopAllMotions?: () => void } | null;
-        manager?.stopAllMotions?.();
-      }
+      playback.applyExpression(event.payload);
     }),
     await listen<string>("avatar-motion", async (event) => {
-      if (!l2d || !event.payload) return;
-      // FORCE 优先级：打断待机/当前动作，确保点击立即有反应
-      const handle = await l2d.startMotion(event.payload, 0, 3);
-      if (handle === undefined) flashMotionNotice(`动作「${event.payload}」未能播放`);
+      if (!event.payload) return;
+      await playback.applyMotion(event.payload);
     }),
     await listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
@@ -436,26 +412,10 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="avatar-window"
-    :class="{ locked, resizing, speaking }"
+    :class="{ locked, resizing }"
     @contextmenu.prevent="menuOpen = true"
     @click="menuOpen = false"
   >
-    <div class="avatar-hover-bar" @contextmenu.stop.prevent="menuOpen = true">
-      <button
-        type="button"
-        class="avatar-drag-handle"
-        :title="locked ? '位置已锁定' : '拖动窗口'"
-        @pointerdown="startDragging"
-      >
-        <span />{{ locked ? "位置已锁定" : "皮套窗口" }}
-      </button>
-      <button type="button" title="隐藏窗口" @click="hideWindow">隐藏</button>
-    </div>
-
-    <div class="avatar-emotion-badge">
-      <span />{{ badgeText }}
-    </div>
-
     <div
       ref="stageHost"
       class="avatar-stage"
@@ -522,8 +482,6 @@ onBeforeUnmount(() => {
         <p>在主窗口「Live2D」页选择皮肤目录并加载皮肤</p>
       </template>
     </div>
-
-    <div class="avatar-footer-hint">右键菜单 · 拖拽移动 · 右下角缩放</div>
 
     <div
       class="avatar-resize-handle"

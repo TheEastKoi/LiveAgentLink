@@ -55,8 +55,8 @@ export const api = {
   skipSong: () => invoke<SongSnapshot>("skip_song"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
   checkSingEngine: () => invoke<{ speakers: string[] }>("check_sing_engine"),
-  prepareSingAudio: (songmid: string) =>
-    invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid }),
+  prepareSingAudio: (songmid: string, raw?: boolean) =>
+    invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid, raw }),
   startStory: (topic: string) => invoke<GameSnapshot>("start_story", { topic }),
   tickGames: () => invoke<GameSnapshot>("tick_games"),
   startDraw: () => invoke<GameSnapshot>("start_draw"),

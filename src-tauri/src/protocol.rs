@@ -79,6 +79,8 @@ struct Common {
 
 #[derive(Clone, PartialEq, ProstMessage)]
 struct PushFrame {
+    #[prost(int64, optional, tag = "2")]
+    log_id: Option<i64>,
     #[prost(string, tag = "6")]
     payload_encoding: String,
     #[prost(string, tag = "7")]
@@ -101,6 +103,8 @@ struct WireResponse {
     messages: Vec<WireMessage>,
     #[prost(string, tag = "2")]
     cursor: String,
+    #[prost(string, tag = "5")]
+    internal_ext: String,
     #[prost(bool, tag = "9")]
     need_ack: bool,
 }
@@ -307,6 +311,8 @@ pub struct DecodeResult {
     pub unknown: Vec<String>,
     pub payload_type: String,
     pub cursor: String,
+    pub internal_ext: String,
+    pub log_id: Option<i64>,
     pub need_ack: bool,
 }
 
@@ -614,6 +620,29 @@ fn maybe_decompress(payload: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 应用层心跳帧：WebcastPushFrame{payload_type:"hb"}（网页端同款，10 秒一次）
+pub fn encode_hb_frame() -> Vec<u8> {
+    PushFrame {
+        log_id: None,
+        payload_encoding: String::new(),
+        payload_type: "hb".to_owned(),
+        payload: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+/// 应用层 ack 帧：服务端在 Response.need_ack 时要求回执。
+/// 与网页端/Go 参考库一致：payload 回传 Response 下发的 internal_ext，并带上帧的 log_id。
+pub fn encode_ack_frame(internal_ext: &str, log_id: Option<i64>) -> Vec<u8> {
+    PushFrame {
+        log_id,
+        payload_encoding: String::new(),
+        payload_type: "ack".to_owned(),
+        payload: internal_ext.as_bytes().to_vec(),
+    }
+    .encode_to_vec()
+}
+
 pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
     let frame = PushFrame::decode(input).map_err(|error| format!("PushFrame 解码失败：{error}"))?;
     let mut result = DecodeResult {
@@ -621,6 +650,8 @@ pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
         unknown: Vec::new(),
         payload_type: frame.payload_type,
         cursor: String::new(),
+        internal_ext: String::new(),
+        log_id: frame.log_id,
         need_ack: false,
     };
     if frame.payload.is_empty() {
@@ -630,6 +661,7 @@ pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
     let response = WireResponse::decode(payload.as_slice())
         .map_err(|error| format!("Response 解码失败：{error}"))?;
     result.cursor = response.cursor;
+    result.internal_ext = response.internal_ext;
     result.need_ack = response.need_ack;
 
     for message in response.messages {
@@ -832,6 +864,7 @@ mod tests {
         let payload = WireResponse {
             messages,
             cursor: "cursor-1".to_owned(),
+            internal_ext: "internal_src:dim".to_owned(),
             need_ack: true,
         }
         .encode_to_vec();
@@ -843,6 +876,7 @@ mod tests {
             payload
         };
         PushFrame {
+            log_id: Some(7),
             payload_encoding: String::new(),
             payload_type: "pb".to_owned(),
             payload,
@@ -889,6 +923,21 @@ mod tests {
         assert_eq!(result.events[0].content.as_deref(), Some("你好主播"));
         assert_eq!(result.events[0].user.as_ref().unwrap().follow_status, 1);
         assert!(result.need_ack);
+    }
+
+    #[test]
+    fn internal_ext_and_log_id_roundtrip_and_ack_payload() {
+        let input = frame(Vec::new(), false);
+        let result = decode_frame(&input).unwrap();
+        assert_eq!(result.internal_ext, "internal_src:dim");
+        assert_eq!(result.log_id, Some(7));
+
+        // 与 Go 参考库一致：ack 帧 payload = internal_ext，log_id 回传
+        let ack = encode_ack_frame(&result.internal_ext, result.log_id);
+        let decoded = PushFrame::decode(ack.as_slice()).unwrap();
+        assert_eq!(decoded.payload_type, "ack");
+        assert_eq!(decoded.payload, b"internal_src:dim");
+        assert_eq!(decoded.log_id, Some(7));
     }
 
     #[test]

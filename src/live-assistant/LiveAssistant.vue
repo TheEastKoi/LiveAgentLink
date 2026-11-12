@@ -9,7 +9,8 @@ import {
   fireAiReplyExpression,
   fireEventExpression,
   loadLive2dState,
-  setAvatarSpeaking,
+  avatarSpeechStarted,
+  avatarSpeechEnded,
 } from "../avatar/link";
 import {
   createDefaultAssistantConfig,
@@ -196,22 +197,41 @@ let unlistenTts: UnlistenFn | undefined;
 let unlistenRoom: UnlistenFn | undefined;
 let unlistenBound: UnlistenFn | undefined;
 let unlistenSing: UnlistenFn | undefined;
+let unlistenDanmaku: UnlistenFn | undefined;
+
+/** 直连模式：软件直连弹幕客户端的最新状态（assistant-danmaku-status 推送） */
+const directState = ref<"connecting" | "connected" | "disconnected">("disconnected");
+const directDetail = ref("");
 
 const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
 const bound = computed(() => !!config.roomUrl.trim());
+/** 直连模式下以直连客户端状态为准；插件模式沿用「收到帧」判定 */
+const isDirect = computed(() => config.danmakuSource !== "extension");
 /** 绑定成功后的连接宽限期：这段时间没收到帧也显示「连接中…」，超时才算未连接 */
 const bindGraceUntil = ref(0);
-const connecting = computed(
-  () => bound.value && !connected.value && clock.value < bindGraceUntil.value,
-);
+const connecting = computed(() => {
+  if (!bound.value) return false;
+  if (isDirect.value) return directState.value === "connecting";
+  return !connected.value && clock.value < bindGraceUntil.value;
+});
 const bindStateLabel = computed(() => {
   if (!bound.value) return "未连接";
+  if (isDirect.value) {
+    if (directState.value === "connected") return "已绑定 · 已连接（直连）";
+    if (directState.value === "connecting") return "已绑定 · 连接中…";
+    return "已绑定 · 未连接";
+  }
   if (connected.value) return "已绑定 · 已连接";
   if (connecting.value) return "已绑定 · 连接中…";
   return "已绑定 · 未连接";
 });
 const bindStateHint = computed(() => {
   if (!config.roomUrl) return "在上方输入链接点绑定，或在扩展弹窗点「链接直播间」";
+  if (isDirect.value) {
+    if (directState.value === "connected") return `当前绑定：${config.roomUrl}；软件直连抖音弹幕服务器，无需浏览器`;
+    if (directDetail.value) return directDetail.value;
+    return "正在连接抖音弹幕服务器…";
+  }
   if (connected.value) return `当前绑定：${config.roomUrl}`;
   if (connecting.value) return "正在等待直播间数据流入，正常几秒内完成";
   return `当前绑定：${config.roomUrl}；未收到数据，请刷新直播间标签页`;
@@ -220,13 +240,20 @@ const filteredEvents = computed(() =>
   eventFilter.value === "all" ? events.value : events.value.filter((event) => event.type === eventFilter.value),
 );
 const activeRules = computed(() => config.rules.filter((rule) => rule.enabled).length);
+let speechActive = false;
 const speechQueue = new SpeechQueue({
   onStart: (text) => {
     addRecord("info", "TTS 播报", text);
-    void setAvatarSpeaking(true);
+    if (!speechActive) {
+      speechActive = true;
+      void avatarSpeechStarted();
+    }
   },
   onIdle: () => {
-    void setAvatarSpeaking(false);
+    if (speechActive) {
+      speechActive = false;
+      void avatarSpeechEnded();
+    }
   },
   onError: (message) => addRecord("error", "TTS 播报失败", message),
 });
@@ -345,7 +372,9 @@ async function drainFrames(): Promise<void> {
 async function processFrame(frame: DecodedFrame): Promise<void> {
   pageTitle.value = frame.title;
   currentTabId.value = frame.tabId;
-  if (frame.events.length) lastFrameAt.value = Date.now();
+  // 任何帧（含抖音心跳帧）都说明弹幕 socket 还活着；只在有事件时刷新会让安静直播间
+  // 15 秒无弹幕就误报「未连接」，状态来回跳动
+  lastFrameAt.value = Date.now();
   for (const method of frame.unknown) addRecord("warning", "未知协议消息已跳过", method);
   // 超过 20 秒的过期事件直接丢弃：后端反正也会按过期拒绝，没必要再花 IPC 往返
   const fresh = frame.events.filter((event) => event.ts > 0 && Date.now() - event.ts <= 20_000);
@@ -422,6 +451,9 @@ interface SingSongPayload {
   title: string;
   artist: string;
   requestedBy: string;
+  /** true = 仅播原唱（player 模式拉起 QQ 音乐失败时的回退） */
+  raw?: boolean;
+  reason?: string;
 }
 const singPlaying = ref(false);
 const singPreparing = ref(false);
@@ -482,7 +514,7 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
   singStatus.value = "准备演唱音频…";
   speechQueue.setPaused(true);
   try {
-    const prepared = await api.prepareSingAudio(payload.songmid);
+    const prepared = await api.prepareSingAudio(payload.songmid, payload.raw);
     if (generation !== singGeneration) return;
     const audio = new Audio(`${bridge.value.address}/sing/${encodeURIComponent(prepared.file)}`);
     audio.crossOrigin = "anonymous";
@@ -496,11 +528,17 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
     singSourceNode.connect(singAnalyser);
     singAnalyser.connect(singAudioCtx.destination);
     singPreparing.value = false;
-    singStatus.value = prepared.converted ? "AI 音色演唱中" : "原唱播放中（未配置演唱引擎）";
+    singStatus.value = prepared.converted
+      ? "AI 音色演唱中"
+      : payload.raw
+        ? "原唱播放中（未检测到 QQ 音乐客户端，软件内播放）"
+        : "原唱播放中（未配置演唱引擎）";
     addRecord(
       "info",
       "Live2D 演唱",
-      `${payload.title} - ${payload.artist} · ${prepared.converted ? "SVC 转换" : "原唱对口型"}`,
+      `${payload.title} - ${payload.artist} · ${
+        prepared.converted ? "SVC 转换" : payload.raw ? "原唱（QQ 音乐缺失回退）" : "原唱对口型"
+      }`,
     );
     const done = new Promise<void>((resolve) => {
       audio.onended = () => resolve();
@@ -590,9 +628,10 @@ function exportConfig(): void {
 }
 
 watch(config, saveConfig, { deep: true });
-watch([connected, bound, online, tokenUsed, replied], () => {
+watch([connected, bound, online, tokenUsed, replied, directState], () => {
   emit("status", {
-    connected: connected.value,
+    // 直连模式以直连客户端状态为准
+    connected: isDirect.value ? directState.value === "connected" : connected.value,
     bound: bound.value,
     online: online.value,
     tokens: tokenUsed.value,
@@ -645,6 +684,16 @@ onMounted(async () => {
       addRecord("info", "已从扩展链接直播间", `绑定已更新为 ${roomUrl}`);
       ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
     });
+    unlistenDanmaku = await listen<{ state: string; detail: string }>(
+      "assistant-danmaku-status",
+      (event) => {
+        const state = event.payload?.state;
+        if (state === "connecting" || state === "connected" || state === "disconnected") {
+          directState.value = state;
+        }
+        directDetail.value = event.payload?.detail || "";
+      },
+    );
     unlistenSing = await listen<SingSongPayload>("assistant-sing-song", (event) => {
       void playSingSong(event.payload);
     });
@@ -669,6 +718,7 @@ onBeforeUnmount(() => {
   unlistenRoom?.();
   unlistenBound?.();
   unlistenSing?.();
+  unlistenDanmaku?.();
 });
 </script>
 
@@ -685,7 +735,7 @@ onBeforeUnmount(() => {
           <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证规则</p></div>
         </section>
         <aside class="assistant-side">
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框" }}</div></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">弹幕获取方式</label><el-radio-group v-model="config.danmakuSource"><el-radio-button value="direct">直连模式（推荐）</el-radio-button><el-radio-button value="extension">浏览器插件</el-radio-button></el-radio-group><p class="field-help">直连模式：软件直接连接抖音弹幕服务器，延迟约 1 秒，无需打开浏览器；浏览器插件模式作为备用（如直连被风控时切换）。</p></div><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: isDirect ? directState === 'connected' : connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><template v-if="isDirect"><p class="field-help">直连模式读取弹幕无需浏览器；如果要让助手在公屏自动回复弹幕，仍需按下方步骤加载扩展（扩展只负责发送）。</p></template><template v-else><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol></template><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框（公屏回复需要浏览器里打开直播间）" }}</div></div></section>
           <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实规则、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
         </aside>
       </div>

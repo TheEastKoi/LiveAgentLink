@@ -144,6 +144,13 @@ pub struct AssistantConfig {
     pub svc_spk: String,
     /// 演唱音调升降（半音）
     pub svc_pitch: i32,
+    /// 弹幕来源：direct=软件直连抖音弹幕服务器（无需浏览器插件）；extension=浏览器插件
+    #[serde(default = "default_danmaku_source")]
+    pub danmaku_source: String,
+}
+
+pub fn default_danmaku_source() -> String {
+    "direct".to_owned()
 }
 
 impl Default for AssistantConfig {
@@ -192,6 +199,7 @@ impl Default for AssistantConfig {
             svc_base_url: String::new(),
             svc_spk: String::new(),
             svc_pitch: 0,
+            danmaku_source: default_danmaku_source(),
         }
     }
 }
@@ -301,7 +309,18 @@ struct RateState {
     read_times: VecDeque<i64>,
     /// 点赞聚合：user_id → (窗口内累计次数, 窗口起始, 本窗口是否已统一回复过)
     like_windows: HashMap<String, (u64, i64, bool)>,
+    /// 进场聚合开关：引擎实例开启（测试默认关闭，行为不变）
+    batch_enabled: bool,
+    /// 进场攒批：(事件, 入队时间)；窗口到期或人数攒够后合并成一条欢迎
+    member_batch: Vec<(AssistantEvent, i64)>,
 }
+
+/// 进场聚合窗口：窗口内连续进场的观众合并成一条欢迎
+const MEMBER_WINDOW_MS: i64 = 2_500;
+/// 窗口内攒够该人数立即触发（突发进房不用等窗口到期）
+const MEMBER_BATCH_MAX: usize = 6;
+/// 昵称列表最多直接点名的人数，超出改为「前 3 名 等 N 位」
+const MEMBER_NAME_CAP: usize = 5;
 
 pub struct AssistantEngine {
     config: RwLock<AssistantConfig>,
@@ -314,9 +333,11 @@ pub struct AssistantEngine {
 
 impl AssistantEngine {
     pub fn new(config: AssistantConfig) -> Self {
+        let mut state = RateState::default();
+        state.batch_enabled = true;
         Self {
             config: RwLock::new(config),
-            state: Mutex::new(RateState::default()),
+            state: Mutex::new(state),
             api_key: RwLock::new(String::new()),
             history: Mutex::new(VecDeque::new()),
             ai_busy: AtomicBool::new(false),
@@ -419,6 +440,32 @@ impl AssistantEngine {
         let mut state = self.state.lock().expect("assistant state lock poisoned");
         prune_state(&mut state, now_ms);
         plan_event_with(&config, &mut state, event, now_ms)
+    }
+
+    /// 到点把攒批的进场事件合并触发（tick 调用）：窗口到期后即使没有新事件，
+    /// 也能把已攒下的观众合并成一条欢迎发出去
+    pub fn flush_member_batch(&self, now_ms: i64) -> PlanResult {
+        let config = self.config();
+        let mut state = self.state.lock().expect("assistant state lock poisoned");
+        prune_state(&mut state, now_ms);
+        if !state.batch_enabled || state.member_batch.is_empty() {
+            return PlanResult::default();
+        }
+        let oldest = state
+            .member_batch
+            .first()
+            .map(|entry| entry.1)
+            .unwrap_or(now_ms);
+        if now_ms - oldest < MEMBER_WINDOW_MS {
+            return PlanResult::default();
+        }
+        let drained = std::mem::take(&mut state.member_batch);
+        let mut result = PlanResult::default();
+        if let Some((merged, extra_users)) = build_member_batch_event(drained) {
+            let merged_id = event_user_id(&merged);
+            result = plan_rules(&config, &mut state, &merged, &merged_id, &extra_users, now_ms, result);
+        }
+        result
     }
 
     /// 观众亲密度升级时，按「亲密度升级」作用域的第一条启用规则生成回复计划。
@@ -653,6 +700,11 @@ fn prune_state(state: &mut RateState, now: i64) {
     state
         .like_windows
         .retain(|_, (_, start, _)| now - *start < 120_000);
+    // 攒批滞留兜底：保留时长必须显著大于「窗口 + tick 间隔」，否则 tick 里的
+    // prune 会先把单人进场清掉，flush 永远看不到它（单人欢迎间歇性丢失的根因）
+    state
+        .member_batch
+        .retain(|(_, ts)| now - *ts < MEMBER_WINDOW_MS * 4);
 }
 
 fn check_limit(
@@ -921,6 +973,34 @@ fn plan_event_with(
         return result;
     }
     let user_id = event_user_id(event);
+    // 进场聚合：普通进场先攒批，窗口到期或人数攒够后合并成一条欢迎再触发规则，
+    // 避免人多时连刷欢迎；带「关注」动作的进场（follow）保持即时；
+    // 批量合并出的事件直接走规则匹配，不再进入攒批。
+    if state.batch_enabled
+        && event.event_type == AssistantEventType::Member
+        && !event
+            .member
+            .as_ref()
+            .map(|member| member.action_description.contains("关注"))
+            .unwrap_or(false)
+    {
+        state.member_batch.push((event.clone(), now));
+        let oldest = state
+            .member_batch
+            .first()
+            .map(|entry| entry.1)
+            .unwrap_or(now);
+        let expired = now - oldest >= MEMBER_WINDOW_MS;
+        if state.member_batch.len() < MEMBER_BATCH_MAX && !expired {
+            return result; // 窗口内继续攒人，暂不触发
+        }
+        let drained = std::mem::take(&mut state.member_batch);
+        if let Some((merged, extra_users)) = build_member_batch_event(drained) {
+            let merged_id = event_user_id(&merged);
+            return plan_rules(config, state, &merged, &merged_id, &extra_users, now, result);
+        }
+        return result;
+    }
     // 点赞聚合：同一观众 30 秒窗口内的多次点赞合并计数，规则只触发一次（统一报），
     // 触发后本窗口不再重复；事件上的 count 改写为累计值，模板 {count} 可用。
     const LIKE_WINDOW_MS: i64 = 30_000;
@@ -945,6 +1025,62 @@ fn plan_event_with(
     } else {
         event
     };
+    plan_rules(config, state, event, &user_id, &[], now, result)
+}
+
+/// 把攒批的进场事件合并成一条：昵称用顿号连写进首位观众（模板 {nickname} 原样渲染），
+/// 返回合并事件与同批其余观众 id（用于「每人一次」记账）
+fn build_member_batch_event(
+    drained: Vec<(AssistantEvent, i64)>,
+) -> Option<(AssistantEvent, Vec<String>)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut extra_users: Vec<String> = Vec::new();
+    let mut first: Option<AssistantEvent> = None;
+    for (event, _) in drained {
+        let (uid, nick) = event
+            .user
+            .as_ref()
+            .map(|user| (user.id.clone(), user.nickname.clone()))
+            .unwrap_or_default();
+        if !uid.is_empty() && !seen.insert(uid.clone()) {
+            continue; // 同一人窗口内重复进场只算一次
+        }
+        if first.is_some() {
+            extra_users.push(uid);
+        }
+        names.push(if nick.is_empty() {
+            "朋友".to_owned()
+        } else {
+            nick
+        });
+        if first.is_none() {
+            first = Some(event);
+        }
+    }
+    let mut merged = first?;
+    let total = names.len();
+    let joined = if total <= MEMBER_NAME_CAP {
+        names.join("，")
+    } else {
+        format!("{} 等 {} 位", names[..3].join("，"), total)
+    };
+    if let Some(user) = merged.user.as_mut() {
+        user.nickname = joined;
+    }
+    merged.id = format!("{}-batch-{total}", merged.id);
+    Some((merged, extra_users))
+}
+
+fn plan_rules(
+    config: &AssistantConfig,
+    state: &mut RateState,
+    event: &AssistantEvent,
+    user_id: &str,
+    extra_users: &[String],
+    now: i64,
+    mut result: PlanResult,
+) -> PlanResult {
     for rule in &config.rules {
         if result.plans.len() >= config.max_rules_per_event.max(1) {
             break;
@@ -955,14 +1091,14 @@ fn plan_event_with(
         if event.event_type == AssistantEventType::Like
             && state
                 .like_windows
-                .get(&user_id)
+                .get(user_id)
                 .map(|entry| entry.2)
                 .unwrap_or(false)
         {
             // 本窗口已统一回复过该观众的点赞，跳过
             continue;
         }
-        if let Some(reason) = check_limit(state, config, Some(rule), &user_id, now) {
+        if let Some(reason) = check_limit(state, config, Some(rule), user_id, now) {
             result.skipped.push(reason);
             continue;
         }
@@ -981,9 +1117,16 @@ fn plan_event_with(
         };
         let text = render_template(&rule.replies[index], event, now);
         let text: String = text.chars().take(config.max_reply_chars).collect();
-        reserve(state, config, Some(rule), &user_id, now);
+        reserve(state, config, Some(rule), user_id, now);
+        // 同批进场的其余观众也按「每人一次」记账，避免稍后单独进场再触发同一条欢迎
+        for extra in extra_users {
+            state.rule_user.insert(format!("{}:{extra}", rule.id), now);
+            if rule.per_user_once {
+                state.once.insert(format!("{}:{extra}", rule.id));
+            }
+        }
         if event.event_type == AssistantEventType::Like {
-            if let Some(entry) = state.like_windows.get_mut(&user_id) {
+            if let Some(entry) = state.like_windows.get_mut(user_id) {
                 entry.2 = true;
             }
         }
@@ -991,7 +1134,7 @@ fn plan_event_with(
             rule_id: rule.id.clone(),
             rule_name: rule.name.clone(),
             text,
-            user_id: user_id.clone(),
+            user_id: user_id.to_owned(),
             event_id: event.id.clone(),
         });
     }
@@ -1373,5 +1516,169 @@ mod tests {
         assert!(plan_event_with(&config, &mut state, &event("多少钱"), base)
             .plans
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod member_batch_tests {
+    use super::*;
+    use crate::protocol::{AssistantUser, MemberInfo};
+
+    fn member_event(id: &str, user_id: &str, nickname: &str, action: &str, ts: i64) -> AssistantEvent {
+        AssistantEvent {
+            id: id.to_owned(),
+            event_type: AssistantEventType::Member,
+            method: "WebcastMemberMessage".to_owned(),
+            ts,
+            room_id: "12345".to_owned(),
+            user: Some(AssistantUser {
+                id: user_id.to_owned(),
+                nickname: nickname.to_owned(),
+                avatar: String::new(),
+                level: 1,
+                follow_status: 0,
+                fans_club: None,
+            }),
+            content: None,
+            can_reply: true,
+            gift: None,
+            member: Some(MemberInfo {
+                count: 1,
+                action_description: action.to_owned(),
+            }),
+            like: None,
+            stats: None,
+            control_status: None,
+        }
+    }
+
+    fn welcome_config() -> AssistantConfig {
+        AssistantConfig {
+            rules: vec![AssistantRule {
+                id: "preset-welcome".to_owned(),
+                name: "新人进场欢迎".to_owned(),
+                scope: RuleScope::Member,
+                match_mode: MatchMode::Any,
+                replies: vec!["欢迎 {nickname} 来到直播间，点点关注不迷路~".to_owned()],
+                ..AssistantRule::default()
+            }],
+            ..AssistantConfig::default()
+        }
+    }
+
+    fn batched_state() -> RateState {
+        let mut state = RateState::default();
+        state.batch_enabled = true;
+        state
+    }
+
+    #[test]
+    fn member_burst_merges_into_one_welcome() {
+        let config = welcome_config();
+        let mut state = batched_state();
+        let base = 1_000_000;
+        // 窗口内先进来两人：只攒不触发
+        assert!(plan_event_with(&config, &mut state, &member_event("m1", "u1", "小明", "", base), base)
+            .plans
+            .is_empty());
+        assert!(plan_event_with(&config, &mut state, &member_event("m2", "u2", "小红", "", base + 500), base + 500)
+            .plans
+            .is_empty());
+        // 第三人把窗口顶过 2500ms：合并成一条欢迎
+        let merged = plan_event_with(
+            &config,
+            &mut state,
+            &member_event("m3", "u3", "阿强", "", base + 2_600),
+            base + 2_600,
+        );
+        assert_eq!(merged.plans.len(), 1);
+        assert_eq!(
+            merged.plans[0].text,
+            "欢迎 小明，小红，阿强 来到直播间，点点关注不迷路~"
+        );
+        // 同批观众已按每人一次记账：u2 稍后单独进场不再触发
+        let again = plan_event_with(
+            &config,
+            &mut state,
+            &member_event("m4", "u2", "小红", "", base + 5_000),
+            base + 5_000,
+        );
+        assert!(again.plans.is_empty());
+    }
+
+    #[test]
+    fn member_batch_cap_flushes_immediately() {
+        let config = welcome_config();
+        let mut state = batched_state();
+        let base = 1_000_000;
+        for index in 0..5 {
+            assert!(plan_event_with(
+                &config,
+                &mut state,
+                &member_event(&format!("m{index}"), &format!("u{index}"), "观众", "", base),
+                base,
+            )
+            .plans
+            .is_empty());
+        }
+        // 第 6 人到达立即触发，不等窗口到期
+        let flushed = plan_event_with(
+            &config,
+            &mut state,
+            &member_event("m5", "u5", "第六人", "", base + 100),
+            base + 100,
+        );
+        assert_eq!(flushed.plans.len(), 1);
+        assert!(flushed.plans[0].text.contains("等 6 位"));
+    }
+
+    #[test]
+    fn member_follow_action_stays_instant() {
+        let config = welcome_config();
+        let mut state = batched_state();
+        let base = 1_000_000;
+        // 带「关注」动作的进场不攒批，立即触发
+        let result = plan_event_with(
+            &config,
+            &mut state,
+            &member_event("f1", "u9", "老粉", "关注了主播", base),
+            base,
+        );
+        assert_eq!(result.plans.len(), 1);
+        assert_eq!(
+            result.plans[0].text,
+            "欢迎 老粉 来到直播间，点点关注不迷路~"
+        );
+        assert!(state.member_batch.is_empty());
+    }
+
+    #[test]
+    fn member_batch_flushes_on_tick_without_new_events() {
+        let engine = AssistantEngine::new(welcome_config());
+        let base = now_ms();
+        let first = engine.plan_event(&member_event("m1", "u1", "小明", "", base), base);
+        assert!(first.plans.is_empty());
+        // 窗口到期后没有新事件，tick 也要能把攒下的人发出去
+        let flushed = engine.flush_member_batch(base + MEMBER_WINDOW_MS + 10);
+        assert_eq!(flushed.plans.len(), 1);
+        assert!(flushed.plans[0].text.contains("小明"));
+        // 再 tick 一次不会重复发
+        assert!(engine
+            .flush_member_batch(base + MEMBER_WINDOW_MS + 2_000)
+            .plans
+            .is_empty());
+    }
+
+    #[test]
+    fn member_batch_survives_real_tick_interval() {
+        // 生产 tick 每 5 秒一次：进场事件必须能活到下一次 tick 的 flush 检查，
+        // 否则 prune 先于 flush 清掉单人批次，单人欢迎间歇性丢失
+        let engine = AssistantEngine::new(welcome_config());
+        let base = now_ms();
+        let first = engine.plan_event(&member_event("m1", "u1", "小明", "", base), base);
+        assert!(first.plans.is_empty());
+        let flushed = engine.flush_member_batch(base + 5_000);
+        assert_eq!(flushed.plans.len(), 1);
+        assert!(flushed.plans[0].text.contains("小明"));
     }
 }

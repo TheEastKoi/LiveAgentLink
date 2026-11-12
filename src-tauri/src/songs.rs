@@ -376,24 +376,20 @@ impl SongManager {
             .current
             .clone()
             .ok_or_else(|| "当前没有可播放的歌曲".to_owned())?;
-        if let Some(exe) = find_qq_music() {
-            if song.id.chars().all(|character| character.is_ascii_digit()) && !song.id.is_empty() {
-                Command::new(exe)
-                    .args([
-                        "/playbysongid",
-                        &format!("cmd_count==1&&id_0=={}&&songtype_0==0", song.id),
-                    ])
-                    .spawn()
-                    .map_err(|error| format!("QQ 音乐启动失败：{error}"))?;
-                return Ok("已调用 QQ 音乐客户端".to_owned());
-            }
+        let Some(exe) = find_qq_music() else {
+            return Err("未检测到本机 QQ 音乐客户端".to_owned());
+        };
+        if song.id.is_empty() || !song.id.chars().all(|character| character.is_ascii_digit()) {
+            return Err("QQ 音乐歌曲 ID 无效".to_owned());
         }
-        #[cfg(target_os = "windows")]
-        Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &song.web_url])
+        Command::new(exe)
+            .args([
+                "/playbysongid",
+                &format!("cmd_count==1&&id_0=={}&&songtype_0==0", song.id),
+            ])
             .spawn()
-            .map_err(|error| format!("无法打开播放页面：{error}"))?;
-        Ok("已打开歌曲播放页面".to_owned())
+            .map_err(|error| format!("QQ 音乐启动失败：{error}"))?;
+        Ok("已调用 QQ 音乐客户端".to_owned())
     }
 }
 
@@ -452,7 +448,7 @@ fn find_qq_music() -> Option<std::path::PathBuf> {
     }
     if let Some(program) = std::env::var_os("ProgramFiles") {
         candidates.push(
-            std::path::PathBuf::from(program)
+            std::path::PathBuf::from(&program)
                 .join("Tencent")
                 .join("QQMusic")
                 .join("QQMusic.exe"),
@@ -460,13 +456,32 @@ fn find_qq_music() -> Option<std::path::PathBuf> {
     }
     if let Some(program) = std::env::var_os("ProgramFiles(x86)") {
         candidates.push(
-            std::path::PathBuf::from(program)
+            std::path::PathBuf::from(&program)
                 .join("Tencent")
                 .join("QQMusic")
                 .join("QQMusic.exe"),
         );
     }
-    candidates.into_iter().find(|path| path.is_file())
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return Some(found.clone());
+    }
+    // 其余盘符（如装在 E:\Program Files (x86)）：扫所有固定盘
+    for letter in b'C'..=b'Z' {
+        let drive = format!("{}:\\", letter as char);
+        if !std::path::Path::new(&drive).exists() {
+            continue;
+        }
+        for folder in ["Program Files", "Program Files (x86)"] {
+            let path = std::path::PathBuf::from(format!("{drive}{folder}"))
+                .join("Tencent")
+                .join("QQMusic")
+                .join("QQMusic.exe");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(target_os = "windows"))]

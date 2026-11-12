@@ -257,13 +257,28 @@ export async function triggerMotion(group: string): Promise<void> {
   await emit("avatar-motion", group);
 }
 
-let lastSpeaking: boolean | null = null;
+let lastSpeaking = false;
+/** 正在播音的语音队列数（弹幕播报队列 + 助手回复队列）：口型以「任一队列在播」为准 */
+let activeSpeechQueues = 0;
 
-export async function setAvatarSpeaking(speaking: boolean): Promise<void> {
-  if (!currentLinkage().mouthSync) speaking = false;
-  if (lastSpeaking === speaking) return;
-  lastSpeaking = speaking;
-  await emit("avatar-speaking", speaking);
+async function syncSpeaking(): Promise<void> {
+  let active = activeSpeechQueues > 0;
+  if (!currentLinkage().mouthSync) active = false;
+  if (lastSpeaking === active) return;
+  lastSpeaking = active;
+  await emit("avatar-speaking", active);
+}
+
+/** 某个语音队列开始播音（每个播报轮次只调一次，见调用方 latch） */
+export async function avatarSpeechStarted(): Promise<void> {
+  activeSpeechQueues += 1;
+  await syncSpeaking();
+}
+
+/** 某个语音队列整轮播完 */
+export async function avatarSpeechEnded(): Promise<void> {
+  activeSpeechQueues = Math.max(0, activeSpeechQueues - 1);
+  await syncSpeaking();
 }
 
 /** 直播事件触发映射表情与动作（member / follow / gift / like / chat） */

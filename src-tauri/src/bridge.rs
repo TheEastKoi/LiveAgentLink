@@ -48,19 +48,6 @@ pub struct BindRequest {
     pub page_url: Option<String>,
 }
 
-impl DecodedFrame {
-    fn new(frame: FrameEnvelope, decoded: DecodeResult) -> Self {
-        Self {
-            events: decoded.events,
-            unknown: decoded.unknown,
-            page_url: frame.page_url,
-            title: frame.title,
-            socket_url: frame.socket_url,
-            tab_id: frame.tab_id,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageEnvelope {
@@ -207,7 +194,42 @@ impl BridgeService {
         true
     }
 
-    fn accepts(&self, event: &protocol::AssistantEvent, frame: &FrameEnvelope) -> bool {
+    /// 解码后帧的统一分发入口：浏览器插件（HTTP 桥接）与直连弹幕客户端共用。
+    /// 完成房间号自动识别/升级、按绑定房间过滤，最后以 assistant-events 发给前端。
+    pub async fn dispatch_decoded(
+        &self,
+        socket_url: &str,
+        page_url: &str,
+        title: &str,
+        tab_id: i32,
+        mut decoded: DecodeResult,
+    ) -> Result<(), String> {
+        let frame_room = Self::frame_room_id(&decoded.events, socket_url);
+        if !frame_room.is_empty() && self.adopt_detected_room(&frame_room) {
+            let _ = self.app.emit(
+                "assistant-room-detected",
+                serde_json::json!({ "roomId": frame_room }),
+            );
+        }
+        decoded
+            .events
+            .retain(|event| self.accepts_event(event, socket_url));
+        self.app
+            .emit(
+                "assistant-events",
+                DecodedFrame {
+                    events: decoded.events,
+                    unknown: decoded.unknown,
+                    page_url: page_url.to_owned(),
+                    title: title.to_owned(),
+                    socket_url: socket_url.to_owned(),
+                    tab_id,
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn accepts_event(&self, event: &protocol::AssistantEvent, socket_url: &str) -> bool {
         let bound = self
             .room_id
             .read()
@@ -217,7 +239,7 @@ impl BridgeService {
             return false;
         }
         let source = if event.room_id.is_empty() || event.room_id == "0" {
-            protocol::room_id_from_url(&frame.socket_url)
+            protocol::room_id_from_url(socket_url)
         } else {
             event.room_id.clone()
         };
@@ -380,21 +402,17 @@ async fn receive_frame(
     let bytes = STANDARD
         .decode(frame.b64.as_bytes())
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let mut decoded =
+    let decoded =
         protocol::decode_frame(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-    let frame_room = BridgeService::frame_room_id(&decoded.events, &frame.socket_url);
-    if !frame_room.is_empty() && service.adopt_detected_room(&frame_room) {
-        let _ = service.app.emit(
-            "assistant-room-detected",
-            serde_json::json!({ "roomId": frame_room }),
-        );
-    }
-    decoded
-        .events
-        .retain(|event| service.accepts(event, &frame));
     service
-        .app
-        .emit("assistant-events", DecodedFrame::new(frame, decoded))
+        .dispatch_decoded(
+            &frame.socket_url,
+            &frame.page_url,
+            &frame.title,
+            frame.tab_id,
+            decoded,
+        )
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -432,7 +450,18 @@ async fn bind_room(
         if let Ok(value) = serde_json::to_value(&config) {
             let _ = state.repository.save_json_setting("assistant_config", &value);
         }
-        state.assistant.update_config(config);
+        state.assistant.update_config(config.clone());
+        // 插件「一键链接」也视为绑定变化：直连模式下同步重启弹幕客户端
+        if config.danmaku_source == "direct" {
+            let handle = state.danmaku.clone();
+            let app = service.app.clone();
+            let bridge = service.clone();
+            let device_id = state.danmaku_device_id.clone();
+            let room_url = config.room_url.clone();
+            tauri::async_runtime::spawn(async move {
+                handle.restart(app, bridge, room_url, device_id).await;
+            });
+        }
     }
     let _ = service.app.emit(
         "assistant-room-bound",

@@ -19,7 +19,8 @@ import {
   persistLive2d,
   pushStageConfig,
   resetExpression,
-  setAvatarSpeaking,
+  avatarSpeechStarted,
+  avatarSpeechEnded,
   stemOf,
   triggerExpression,
   triggerMotion,
@@ -156,16 +157,25 @@ const speaking = computed(() => currentSpeech.value.length > 0);
 const currentVoiceLabel = computed(
   () => voices.find((voice) => voice.value === settings.value.voice)?.label ?? settings.value.voice,
 );
+let speechActive = false;
 const speechQueue = new SpeechQueue({
   onStart: (text) => {
     currentSpeech.value = text;
     pendingSpeech.value = speechQueue.pendingCount;
-    void setAvatarSpeaking(true);
+    // drain 每播一条 onStart 一次、整轮结束才 onIdle 一次：这里 latch 成轮次信号，
+    // 否则两条队列交叉播音时口型会互相误关
+    if (!speechActive) {
+      speechActive = true;
+      void avatarSpeechStarted();
+    }
   },
   onIdle: () => {
     currentSpeech.value = "";
     pendingSpeech.value = 0;
-    void setAvatarSpeaking(false);
+    if (speechActive) {
+      speechActive = false;
+      void avatarSpeechEnded();
+    }
   },
   onError: (message) => addLog("error", "播报失败", message),
 });
@@ -876,6 +886,14 @@ async function previewMotion(rel: string): Promise<void> {
   await triggerMotion(stemOf(rel));
 }
 
+/** 联动下拉选择后立即触发一次，让皮套窗口和预览窗口都能现场看到效果 */
+function linkagePick(kind: "expression" | "motion", value: string): void {
+  saveLinkage();
+  if (!value) return;
+  if (kind === "expression") void triggerExpression(value, true);
+  else void triggerMotion(value);
+}
+
 function openRuleDialog(rule?: TriggerRule): void {
   editingRuleId.value = rule?.id ?? "";
   Object.assign(
@@ -1423,7 +1441,8 @@ onBeforeUnmount(() => {
         </section>
       </template>
 
-      <template v-if="activeTab === 'live2d'">
+      <!-- v-show 保活：切 tab 不销毁 Live2D 预览（v-if 会卸载重建，导致预览角色反复丢失） -->
+      <div v-show="activeTab === 'live2d'" class="live2d-tab-pane">
         <div class="live2d-sub-tabs">
           <button
             type="button"
@@ -1440,7 +1459,7 @@ onBeforeUnmount(() => {
             直播互动
           </button>
         </div>
-        <template v-if="live2dSection === 'skin'">
+        <div v-show="live2dSection === 'skin'">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -2155,8 +2174,8 @@ onBeforeUnmount(() => {
             </div>
           </section>
         </div>
-        </template>
-        <template v-else>
+        </div>
+        <div v-show="live2dSection !== 'skin'">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -2187,10 +2206,10 @@ onBeforeUnmount(() => {
                 <div class="linkage-pair">
                   <el-select
                     v-model="linkageDraft.aiReplyExpression"
+                    @change="linkagePick('expression', linkageDraft.aiReplyExpression)"
                     class="linkage-select"
                     placeholder="表情"
                     :disabled="!currentModel"
-                    @change="saveLinkage"
                   >
                     <el-option value="" label="表情 · 不触发" />
                     <el-option
@@ -2202,10 +2221,10 @@ onBeforeUnmount(() => {
                   </el-select>
                   <el-select
                     v-model="linkageDraft.aiReplyMotion"
+                    @change="linkagePick('motion', linkageDraft.aiReplyMotion)"
                     class="linkage-select"
                     placeholder="动作"
                     :disabled="!currentModel"
-                    @change="saveLinkage"
                   >
                     <el-option value="" label="动作 · 不触发" />
                     <el-option
@@ -2228,10 +2247,10 @@ onBeforeUnmount(() => {
                 <div class="linkage-pair">
                   <el-select
                     v-model="linkageDraft.eventExpressions[row.key]"
+                    @change="linkagePick('expression', linkageDraft.eventExpressions[row.key] || '')"
                     class="linkage-select"
                     placeholder="表情"
                     :disabled="!currentModel"
-                    @change="saveLinkage"
                   >
                     <el-option value="" label="表情 · 不触发" />
                     <el-option
@@ -2243,10 +2262,10 @@ onBeforeUnmount(() => {
                   </el-select>
                   <el-select
                     v-model="linkageDraft.eventMotions[row.key]"
+                    @change="linkagePick('motion', linkageDraft.eventMotions[row.key] || '')"
                     class="linkage-select"
                     placeholder="动作"
                     :disabled="!currentModel"
-                    @change="saveLinkage"
                   >
                     <el-option value="" label="动作 · 不触发" />
                     <el-option
@@ -2267,8 +2286,8 @@ onBeforeUnmount(() => {
         <div class="live2d-grid">
           <div class="live2d-games-slot"><GamesPanel /></div>
         </div>
-        </template>
-        <template v-if="live2dSection === 'skin'">
+        </div>
+        <div v-show="live2dSection === 'skin'">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -2328,8 +2347,8 @@ onBeforeUnmount(() => {
             </div>
           </section>
         </div>
-        </template>
-      </template>
+        </div>
+      </div>
 
       <template v-if="activeTab === 'rules'">
         <div class="rules-toolbar">

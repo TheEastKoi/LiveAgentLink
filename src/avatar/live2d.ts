@@ -207,3 +207,29 @@ export function modelAspect(model: AvatarLive2DModel): number {
   if (!canvasinfo || !canvasinfo.CanvasHeight) return 0.5;
   return canvasinfo.CanvasWidth / canvasinfo.CanvasHeight;
 }
+
+/**
+ * 保住高分后援：上游 resize() 在 keepAspect=false（默认）时会把画布重置回 CSS 像素，
+ * 与 fitModel 按 devicePixelRatio 放大的后援冲突——每帧尺寸拉锯会把角色位置按 dpr 倍率拉偏。
+ * 这里包一层：临时降回 CSS 尺寸执行原逻辑（逻辑可视区只依赖宽高比，两种尺寸结果一致），
+ * 再恢复设备像素尺寸。
+ */
+export function preserveHiDpiBacking(model: AvatarLive2DModel): void {
+  const canvas = model.canvas;
+  const original = model.resize.bind(model);
+  model.resize = () => {
+    const dw = canvas.width;
+    const dh = canvas.height;
+    const cw = canvas.clientWidth;
+    const ch = canvas.clientHeight;
+    if (cw > 0 && ch > 0 && (dw !== cw || dh !== ch)) {
+      canvas.width = cw;
+      canvas.height = ch;
+      original();
+      canvas.width = dw;
+      canvas.height = dh;
+    } else {
+      original();
+    }
+  };
+}

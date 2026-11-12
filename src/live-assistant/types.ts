@@ -118,6 +118,8 @@ export interface AssistantConfig {
   svcSpk: string;
   /** 演唱音调升降（半音） */
   svcPitch: number;
+  /** 弹幕来源：direct=软件直连抖音弹幕服务器（无需浏览器插件）；extension=浏览器插件 */
+  danmakuSource: "direct" | "extension";
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -164,6 +166,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     svcBaseUrl: "",
     svcSpk: "",
     svcPitch: 0,
+    danmakuSource: "direct",
   };
 }
 
