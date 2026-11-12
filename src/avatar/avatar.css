@@ -110,6 +110,8 @@ body.avatar-mode {
   position: absolute;
   inset: 0;
   z-index: 1;
+  /* 艺术字用 cqh 单位（字号 = 窗口高度百分比），需要把舞台声明为容器 */
+  container-type: size;
 }
 
 .avatar-stage canvas {
@@ -133,6 +135,19 @@ video.avatar-decor {
   object-fit: cover;
 }
 
+/* 艺术字图层：自适应内容宽高，字号用 cqh（窗口高度百分比） */
+.avatar-decor-text {
+  color: #fff;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.avatar-decor-text span {
+  pointer-events: none;
+  user-select: none;
+}
+
 /* 装扮预览区（主窗口左侧）：等比复刻皮套窗口的图层栈 */
 .stage-preview {
   position: relative;
@@ -140,6 +155,7 @@ video.avatar-decor {
   height: 100%;
   overflow: hidden;
   border-radius: 8px;
+  container-type: size;
   background:
     repeating-conic-gradient(rgba(255, 255, 255, 0.04) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px,
     rgba(14, 19, 35, 0.6);
@@ -176,6 +192,49 @@ video.stage-preview-decor {
   object-fit: cover;
 }
 
+/* 艺术字预览：与皮套窗口同一套样式 */
+.stage-preview-text {
+  color: #fff;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.stage-preview-text span {
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 拖动时的居中对齐参考线 */
+.sp-guide {
+  position: absolute;
+  z-index: 50;
+  pointer-events: none;
+  border-color: rgba(255, 255, 255, 0.4);
+  border-style: dashed;
+  border-width: 0;
+}
+
+.sp-guide-v {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left-width: 1px;
+}
+
+.sp-guide-h {
+  left: 0;
+  right: 0;
+  top: 50%;
+  border-top-width: 1px;
+}
+
+.sp-guide.hot {
+  border-color: #6ea8ff;
+  border-style: solid;
+  filter: drop-shadow(0 0 3px rgba(110, 168, 255, 0.9));
+}
+
 /* 右下角缩放手柄 */
 .sp-handle {
   position: absolute;
@@ -191,35 +250,51 @@ video.stage-preview-decor {
   z-index: 5;
 }
 
-/* 模型占位框：半透明虚线框 + 皮肤缩略图，表示角色在窗口中的位置与大小 */
+/* 模型交互手柄：平时透明，悬停或选中时显示虚线框，不遮挡真实角色 */
 .stage-preview-model {
   position: absolute;
   transform: translate(-50%, -50%);
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px dashed rgba(142, 156, 236, 0.55);
+  border: 1px dashed transparent;
   border-radius: 8px;
-  background: rgba(90, 108, 180, 0.12);
   color: rgba(180, 190, 225, 0.7);
   font-size: 10px;
   cursor: grab;
   user-select: none;
   touch-action: none;
   overflow: hidden;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.stage-preview-model:hover,
+.stage-preview-model.is-selected {
+  border-color: rgba(142, 156, 236, 0.8);
+  background: rgba(90, 108, 180, 0.1);
 }
 
 .stage-preview-model.is-selected {
   border-color: rgba(190, 200, 255, 0.95);
-  background: rgba(90, 108, 180, 0.22);
 }
 
-.stage-preview-model img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  opacity: 0.85;
+.stage-preview-model-tip {
   pointer-events: none;
+}
+
+/* 真实 Live2D 角色画布容器：铺满预览区，不拦截指针 */
+.stage-preview-live2d {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.stage-preview-live2d canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 .speaking .avatar-emotion-badge > span {

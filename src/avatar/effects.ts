@@ -6,20 +6,67 @@
 export interface AvatarEffectPreset {
   id: string;
   label: string;
-  /** 主题色：选中芯片的高亮配色 */
+  /** 主题色：选中芯片的高亮配色、列表图标的描边色 */
   color: string;
+  /** 列表缩略图用的镂空 SVG（inner markup，stroke/fill 用 currentColor） */
+  icon: string;
 }
 
 export const AVATAR_EFFECTS: AvatarEffectPreset[] = [
-  { id: "snow", label: "飘雪", color: "#a8c8ff" },
-  { id: "sakura", label: "樱花", color: "#f6a8c0" },
-  { id: "star", label: "星光闪烁", color: "#ffd979" },
-  { id: "bubble", label: "上升气泡", color: "#7fd4f0" },
-  { id: "maple", label: "枫叶飘落", color: "#e8925a" },
-  { id: "firefly", label: "萤火虫", color: "#c8e878" },
-  { id: "rain", label: "细雨", color: "#8fa8d8" },
-  { id: "heart", label: "爱心漂浮", color: "#ff8fb8" },
-  { id: "confetti", label: "彩带飘落", color: "#c89bf0" },
+  {
+    id: "snow",
+    label: "飘雪",
+    color: "#7fa8e8",
+    icon: '<path d="M12 3.5v17M5 7l14 10M19 7L5 17M12 3.5 10 5.6M12 3.5l2 2.1M12 20.5l-2-2.1M12 20.5l2-2.1" />',
+  },
+  {
+    id: "sakura",
+    label: "樱花",
+    color: "#e88aa8",
+    icon: '<circle cx="12" cy="7" r="3" /><circle cx="16.8" cy="10.6" r="3" /><circle cx="14.9" cy="16.4" r="3" /><circle cx="9.1" cy="16.4" r="3" /><circle cx="7.2" cy="10.6" r="3" /><circle cx="12" cy="12.4" r="1.2" />',
+  },
+  {
+    id: "star",
+    label: "星光闪烁",
+    color: "#e8b23a",
+    icon: '<path d="M12 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z" /><path d="M18.5 15.5v4M16.5 17.5h4" />',
+  },
+  {
+    id: "bubble",
+    label: "上升气泡",
+    color: "#4ab8dc",
+    icon: '<circle cx="9" cy="14.5" r="3.4" /><circle cx="15" cy="9" r="2.3" /><circle cx="17.6" cy="16.6" r="1.3" /><path d="M7.6 13a2.6 2.6 0 0 1 1.8-2.2" />',
+  },
+  {
+    id: "maple",
+    label: "枫叶飘落",
+    color: "#d97838",
+    icon: '<path d="M12 3.5c4.5 5 6 9.5 0 17-6-7.5-4.5-12 0-17z" /><path d="M12 8v8.5M12 11l-2.5-1.8M12 13.5l2.5-1.8" />',
+  },
+  {
+    id: "firefly",
+    label: "萤火虫",
+    color: "#9cc43c",
+    icon: '<circle cx="12" cy="12" r="3" /><path d="M12 4.5v2M12 17.5v2M4.5 12h2M17.5 12h2M6.7 6.7l1.4 1.4M15.9 15.9l1.4 1.4M17.3 6.7l-1.4 1.4M8.1 15.9l-1.4 1.4" />',
+  },
+  {
+    id: "rain",
+    label: "细雨",
+    color: "#6a8ac8",
+    icon: '<path d="M8 4 5.6 9M13 4l-2.4 5M18 4l-2.4 5M10.5 13l-2.4 5M15.5 13l-2.4 5" />',
+  },
+  {
+    id: "heart",
+    label: "爱心漂浮",
+    color: "#e86a9c",
+    icon: '<path d="M12 20s-6.8-4.2-6.8-8.8A3.8 3.8 0 0 1 12 8.7a3.8 3.8 0 0 1 6.8 2.5C18.8 15.8 12 20 12 20z" />',
+  },
+  {
+    id: "confetti",
+    label: "彩带飘落",
+    color: "#a86ad8",
+    icon: '<path d="M7 4l1.8 2.8M14.5 3l-.8 3M19.5 6.5 17 8.5" /><rect x="7.8" y="11.5" width="3" height="3" rx=".5" transform="rotate(22 9.3 13)" /><circle cx="15.8" cy="13.8" r="1.4" /><path d="m10.8 19 2.8 1M17 17.5l1.6 2.4" />',
+  },
 ];
 
 interface Particle {

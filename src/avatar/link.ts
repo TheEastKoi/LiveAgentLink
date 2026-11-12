@@ -69,20 +69,34 @@ export function normalizeWindowSize(raw: unknown): WindowSize | null {
 /** 直播间装扮图层：位置与尺寸均为相对皮套窗口的百分比，窗口缩放时自动跟随 */
 export interface AvatarDecoration {
   id: string;
-  /** image=静态图片 / video=视频背景 / effect=内置粒子动效 */
-  kind: "image" | "video" | "effect";
-  /** 展示名（默认取文件名或动效名） */
+  /** image=静态图片 / video=视频背景 / effect=内置粒子动效 / text=艺术字 */
+  kind: "image" | "video" | "effect" | "text";
+  /** 展示名（默认取文件名、动效名或文字内容） */
   name: string;
-  /** 图片/视频内容（dataURL，跨 webview 可直接渲染并随配置持久化）；effect 为空串 */
+  /** 图片/视频内容（dataURL，跨 webview 可直接渲染并随配置持久化）；effect/text 为空串 */
   src: string;
   /** effect 类型的动效预设 id（见 effects.ts），其余类型为空串 */
   effect: string;
-  /** 图片/视频的角色：background=背景（强制铺满、锁定位置尺寸）/ overlay=贴图（可自由编辑） */
+  /** text 类型的文字内容，其余类型为空串 */
+  text: string;
+  /** text 类型：文字颜色（#rrggbb） */
+  color: string;
+  /** text 类型：字号（占窗口高度的百分比，1-40） */
+  fontSize: number;
+  /** text 类型：字体（CSS font-family 字符串，空串 = 跟随应用默认字体） */
+  fontFamily: string;
+  /** text 类型：描边颜色（空串 = 无描边） */
+  strokeColor: string;
+  /** text 类型：描边宽度（px，0 = 无描边） */
+  strokeWidth: number;
+  /** text 类型：是否加粗 */
+  bold: boolean;
+  /** 图片/视频的角色：background=背景（强制铺满、锁定位置尺寸）/ overlay=贴图（可自由编辑）；text 固定 overlay */
   role: "background" | "overlay";
-  /** 左上角位置（0-100，占窗口宽高百分比） */
+  /** 左上角位置（0-100，占窗口宽高百分比）；text 为文字块左上角 */
   x: number;
   y: number;
-  /** 尺寸（0-100，占窗口宽高百分比） */
+  /** 尺寸（0-100，占窗口宽高百分比）；text 类型忽略（自适应内容） */
   width: number;
   height: number;
   /** 层级：Live2D 画布固定为 10，小于 10 在角色下方（背景），大于 10 在角色上方 */
@@ -103,16 +117,34 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
     )
     .map((item, index) => {
       const role = item.role === "background" ? "background" : "overlay";
+      const kind: AvatarDecoration["kind"] =
+        item.kind === "video" || item.kind === "effect" || item.kind === "text"
+          ? item.kind
+          : "image";
+      const color = typeof item.color === "string" && /^#[0-9a-fA-F]{6}$/.test(item.color)
+        ? item.color
+        : "#ffffff";
+      const strokeColor =
+        typeof item.strokeColor === "string" && /^#[0-9a-fA-F]{6}$/.test(item.strokeColor)
+          ? item.strokeColor
+          : "";
       return {
         id: typeof item.id === "string" && item.id ? item.id : `decor-${Date.now()}-${index}`,
-        kind:
-          item.kind === "video" || item.kind === "effect"
-            ? item.kind
-            : ("image" as AvatarDecoration["kind"]),
-        role: role as AvatarDecoration["role"],
+        kind,
+        role: (kind === "text" ? "overlay" : role) as AvatarDecoration["role"],
         name: typeof item.name === "string" && item.name ? item.name : `图层 ${index + 1}`,
         src: item.src as string,
         effect: typeof item.effect === "string" ? item.effect : "",
+        text: typeof item.text === "string" ? item.text : "",
+        color,
+        fontSize: clampNum(item.fontSize, 1, 40, 8),
+        fontFamily:
+          typeof item.fontFamily === "string" && item.fontFamily.length < 120
+            ? item.fontFamily
+            : "",
+        strokeColor,
+        strokeWidth: clampNum(item.strokeWidth, 0, 12, 0),
+        bold: item.bold === true,
         x: clampPercent(item.x, 0),
         y: clampPercent(item.y, 0),
         width: clampPercent(item.width, 100),
@@ -135,6 +167,12 @@ function clampPercent(value: unknown, fallback: number): number {
   const num = Number(value);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(100, Math.max(0, Math.round(num * 100) / 100));
+}
+
+function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 10) / 10));
 }
 
 export const live2dStore = reactive({

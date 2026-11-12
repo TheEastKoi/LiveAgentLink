@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { startAvatarEffect } from "./effects";
+import { stemOf } from "./link";
 import type { AvatarDecoration, ModelView } from "./link";
+import type { Live2dModelInfo, Live2dUiState } from "../types";
+import type { AvatarLive2DModel } from "./live2d";
 
 /**
- * 装扮预览画布：按皮套窗口相同的图层栈等比渲染，并支持拖拽编辑。
+ * 装扮预览画布：按皮套窗口相同的图层栈等比渲染（含真实 Live2D 角色），并支持拖拽编辑。
  * 直接修改传入的响应式 draft 对象，通过 changed 事件通知上层保存/推送。
  */
 const props = defineProps<{
   decorations: AvatarDecoration[];
   modelView: ModelView | null;
-  /** 当前皮肤缩略图（模型占位）；为空时显示占位框 */
-  modelIcon: string;
+  /** 当前皮肤（真实渲染到预览画布）；为空时只显示占位框 */
+  modelState: Live2dUiState | null;
+  modelInfo: Live2dModelInfo | null;
   /** 当前选中的图层 id（model-selected 时选中角色） */
   selectedId: string;
   modelSelected: boolean;
@@ -31,6 +35,9 @@ const host = ref<HTMLElement>();
 /** 预览内运行的动效：图层 id → 停止函数 */
 const effectRuns = new Map<string, () => void>();
 
+/** 拖动时的居中对齐参考线：show=是否显示，v/h=对应参考线是否吸附高亮 */
+const guides = ref({ show: false, v: false, h: false });
+
 function stopEffect(id: string): void {
   effectRuns.get(id)?.();
   effectRuns.delete(id);
@@ -44,7 +51,18 @@ function visibleDecor(decor: AvatarDecoration): boolean {
 /** 实际渲染的图层（受筛选影响），动效生命周期也以这份为准 */
 const shownDecorations = computed(() => props.decorations.filter(visibleDecor));
 
+/** 图层容器样式：背景铺满锁定；text 自适应内容（只定位 + 字号），宽高由内容决定 */
 function decorStyle(decor: AvatarDecoration): Record<string, string | number | undefined> {
+  if (decor.kind === "text") {
+    return {
+      left: `${decor.x}%`,
+      top: `${decor.y}%`,
+      zIndex: decor.zIndex,
+      opacity: decor.opacity / 100,
+      transform: decor.rotation ? `rotate(${decor.rotation}deg)` : undefined,
+      fontSize: `${decor.fontSize}cqh`,
+    };
+  }
   const locked = decor.role === "background";
   return {
     left: locked ? "0%" : `${decor.x}%`,
@@ -57,18 +75,145 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
   };
 }
 
-/** 模型占位框：位置/大小语义与皮套窗口的手动视图一致（x 居中 50，y 为垂直偏移，100=自动大小） */
+/** 模型交互手柄框：位置/大小语义与皮套窗口的手动视图一致（x 居中 50，y 为垂直偏移，100=自动大小） */
+const hostAspect = ref(0.75);
+const modelAspectValue = ref(0.5);
+
 const modelBox = computed<Record<string, string>>(() => {
   const view = props.modelView;
   const x = view?.x ?? 50;
   const y = view?.y ?? 0;
   const scale = view?.scale ?? 100;
+  const height = 98 * (scale / 100);
+  const width = hostAspect.value > 0 ? (height * modelAspectValue.value) / hostAspect.value : 40;
   return {
     left: `${x}%`,
     top: `calc(50% + ${y}%)`,
-    height: `${98 * (scale / 100)}%`,
+    height: `${height}%`,
+    width: `${Math.min(100, width)}%`,
   };
 });
+
+/** ---------- 真实 Live2D 渲染（按需异步加载 Cubism，与皮套窗口同一套渲染代码） ---------- */
+
+const modelHost = ref<HTMLElement>();
+let l2d: AvatarLive2DModel | null = null;
+let modelCanvas: HTMLCanvasElement | null = null;
+let audioContext: AudioContext | null = null;
+let loadToken = 0;
+let resizeObserver: ResizeObserver | null = null;
+
+function destroyModel(): void {
+  if (l2d) {
+    try {
+      l2d.destroy();
+    } catch {
+      // 已释放或渲染上下文丢失时忽略
+    }
+    l2d = null;
+  }
+  modelCanvas?.remove();
+  modelCanvas = null;
+}
+
+/** 与皮套窗口 fitModel 同一套换算（含世界 X 轴镜像修正） */
+function fitModel(): void {
+  const el = host.value;
+  if (!l2d || !modelCanvas || !el) return;
+  const width = el.clientWidth;
+  const height = el.clientHeight;
+  if (width <= 0 || height <= 0) return;
+  if (modelCanvas.width !== width || modelCanvas.height !== height) {
+    modelCanvas.width = width;
+    modelCanvas.height = height;
+    l2d.resize();
+  }
+  const aspect = modelAspectValue.value;
+  const baseScale = Math.min(1, ((width / height) * 0.98) / aspect);
+  const view = props.modelView;
+  if (view) {
+    l2d.scale = baseScale * (view.scale / 100);
+    l2d.x = width / 2;
+    l2d.y = 0;
+    l2d.centerModel();
+    l2d.x = width - (view.x / 100) * width;
+    l2d.y += (view.y / 100) * height;
+  } else {
+    l2d.scale = baseScale;
+    l2d.x = width / 2;
+    l2d.y = 0;
+    l2d.centerModel();
+  }
+}
+
+async function loadModel(): Promise<void> {
+  const state = props.modelState;
+  const info = props.modelInfo;
+  const mount = modelHost.value;
+  if (!state || !info || !mount) return;
+  const token = ++loadToken;
+  const live2d = await import("./live2d");
+  if (token !== loadToken) return;
+  const source = await live2d.prepareModelSource(state, info);
+  if (token !== loadToken) return;
+  destroyModel();
+  const canvas = document.createElement("canvas");
+  mount.appendChild(canvas);
+  modelCanvas = canvas;
+  audioContext ??= new AudioContext();
+  try {
+    const next = new live2d.AvatarLive2DModel(
+      canvas,
+      {
+        autoAnimate: true,
+        autoInteraction: false,
+        tapInteraction: false,
+        randomMotion: false,
+        enableLipsync: false,
+        zoomEnabled: false,
+        enablePan: false,
+        doubleClickReset: false,
+        audioContext: audioContext as AudioContext,
+        cubismCorePath: "live2dcubismcore.min.js",
+      },
+      source,
+    );
+    await next.load("");
+    if (token !== loadToken) {
+      next.destroy();
+      canvas.remove();
+      if (modelCanvas === canvas) modelCanvas = null;
+      return;
+    }
+    live2d.enableHighPrecisionMask(next);
+    l2d = next;
+    modelAspectValue.value = live2d.modelAspect(next);
+    fitModel();
+    // 待机动作（与皮套窗口一致，存在才播）
+    const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
+    if (idle) await next.startMotion(stemOf(idle), 0, 1);
+  } catch {
+    canvas.remove();
+    if (modelCanvas === canvas) modelCanvas = null;
+    if (token === loadToken) l2d = null;
+  }
+}
+
+watch(
+  () => [props.modelState, props.modelInfo] as const,
+  () => {
+    void loadModel();
+  },
+  { flush: "post" },
+);
+
+watch(
+  () => props.modelView,
+  () => {
+    fitModel();
+  },
+  { deep: true, flush: "post" },
+);
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -82,6 +227,7 @@ let startLeft = 0;
 let startTop = 0;
 let startWidth = 0;
 let startHeight = 0;
+let startFontSize = 8;
 let startPointerY = 0;
 let startScale = 100;
 
@@ -94,10 +240,17 @@ function beginDecorDrag(event: PointerEvent, decor: AvatarDecoration, mode: Drag
   el.setPointerCapture(event.pointerId);
   dragMode = mode;
   dragDecor = decor;
+  guides.value = { show: false, v: false, h: false };
   startLeft = decor.x;
   startTop = decor.y;
   startWidth = decor.width;
   startHeight = decor.height;
+  startFontSize = decor.fontSize;
+  startPointerY = event.clientY;
+  dragAccum.x = 0;
+  dragAccum.y = 0;
+  dragAccum.w = 0;
+  dragAccum.h = 0;
 }
 
 function onDecorPointerMove(event: PointerEvent): void {
@@ -107,8 +260,27 @@ function onDecorPointerMove(event: PointerEvent): void {
   const dx = ((event.movementX || 0) / rect.width) * 100;
   const dy = ((event.movementY || 0) / rect.height) * 100;
   if (dragMode === "move") {
-    dragDecor.x = clamp(startLeft + cumulative("x", dx), 0, 100);
-    dragDecor.y = clamp(startTop + cumulative("y", dy), 0, 100);
+    let nx = clamp(startLeft + cumulative("x", dx), 0, 100);
+    let ny = clamp(startTop + cumulative("y", dy), 0, 100);
+    if (dragDecor.kind === "text") {
+      // 文字自适应宽度，不参与中心吸附
+      guides.value = { show: true, v: false, h: false };
+    } else {
+      const snapV = Math.abs(nx + dragDecor.width / 2 - 50) < 2;
+      const snapH = Math.abs(ny + dragDecor.height / 2 - 50) < 2;
+      if (snapV) nx = 50 - dragDecor.width / 2;
+      if (snapH) ny = 50 - dragDecor.height / 2;
+      guides.value = { show: true, v: snapV, h: snapH };
+    }
+    dragDecor.x = nx;
+    dragDecor.y = ny;
+  } else if (dragMode === "resize" && dragDecor.kind === "text") {
+    // 文字图层：手柄按角拖惯例，向右下拖放大、向左上拖缩小
+    dragDecor.fontSize = clamp(
+      Math.round((startFontSize + (event.clientY - startPointerY) * 0.15) * 10) / 10,
+      1,
+      40,
+    );
   } else if (dragMode === "resize") {
     dragDecor.width = clamp(startWidth + cumulative("w", dx), 1, 100);
     dragDecor.height = clamp(startHeight + cumulative("h", dy), 1, 100);
@@ -131,6 +303,7 @@ function endDecorDrag(): void {
   dragAccum.y = 0;
   dragAccum.w = 0;
   dragAccum.h = 0;
+  guides.value = { show: false, v: false, h: false };
 }
 
 function beginModelDrag(event: PointerEvent, mode: DragMode): void {
@@ -158,12 +331,20 @@ function onModelPointerMove(event: PointerEvent): void {
   if (dragMode === "model-move") {
     const moveX = ((event.movementX || 0) / rect.width) * 100;
     const moveY = ((event.movementY || 0) / rect.height) * 100;
-    view.x = clamp(startLeft + cumulative("x", moveX), 0, 100);
-    view.y = clamp(startTop + cumulative("y", moveY), -100, 100);
+    let nx = clamp(startLeft + cumulative("x", moveX), 0, 100);
+    let ny = clamp(startTop + cumulative("y", moveY), -100, 100);
+    // 角色吸附：水平 50 = 水平居中；垂直偏移 0 = 垂直居中
+    const snapV = Math.abs(nx - 50) < 2;
+    const snapH = Math.abs(ny) < 2;
+    if (snapV) nx = 50;
+    if (snapH) ny = 0;
+    guides.value = { show: true, v: snapV, h: snapH };
+    view.x = nx;
+    view.y = ny;
     emit("changed");
   } else if (dragMode === "model-scale") {
-    // 垂直拖动调整大小：向上放大，向下缩小
-    view.scale = clamp(Math.round(startScale - (event.clientY - startPointerY) * 0.5), 10, 300);
+    // 角拖惯例：向右下拖放大、向左上拖缩小
+    view.scale = clamp(Math.round(startScale + (event.clientY - startPointerY) * 0.5), 10, 300);
     emit("changed");
   }
 }
@@ -172,6 +353,7 @@ function endModelDrag(): void {
   dragMode = null;
   dragAccum.x = 0;
   dragAccum.y = 0;
+  guides.value = { show: false, v: false, h: false };
 }
 
 function onHostPointerDown(): void {
@@ -206,7 +388,24 @@ watch(
   { deep: true, flush: "post" },
 );
 
+onMounted(() => {
+  const el = host.value;
+  if (!el) return;
+  const updateAspect = () => {
+    if (el.clientHeight > 0) hostAspect.value = el.clientWidth / el.clientHeight;
+    fitModel();
+  };
+  updateAspect();
+  resizeObserver = new ResizeObserver(updateAspect);
+  resizeObserver.observe(el);
+  void loadModel();
+});
+
 onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  loadToken += 1; // 使进行中的加载结果失效
+  destroyModel();
   for (const stop of effectRuns.values()) stop();
   effectRuns.clear();
 });
@@ -246,11 +445,24 @@ onBeforeUnmount(() => {
           playsinline
         />
         <canvas
-          v-else
+          v-else-if="decor.kind === 'effect'"
           v-show="decor.enabled"
           class="stage-preview-decor"
           :data-decor-id="decor.id"
         />
+        <div v-else v-show="decor.enabled" class="stage-preview-text">
+          <span
+            :style="{
+              color: decor.color,
+              fontWeight: decor.bold ? 700 : 400,
+              fontFamily: decor.fontFamily || undefined,
+              WebkitTextStroke: decor.strokeWidth
+                ? `${decor.strokeWidth}px ${decor.strokeColor || '#000000'}`
+                : undefined,
+            }"
+            >{{ decor.text }}</span
+          >
+        </div>
         <span
           v-if="selectedId === decor.id && decor.role !== 'background'"
           class="sp-handle"
@@ -258,18 +470,24 @@ onBeforeUnmount(() => {
         />
       </div>
     </template>
-    <!-- 模型占位：z-index 10，与皮套窗口的画布同级 -->
+    <!-- 真实 Live2D 角色画布：z-index 10，与皮套窗口的画布同级；不拦截指针，编辑走手柄框 -->
+    <div ref="modelHost" class="stage-preview-live2d" :style="{ zIndex: 10 }" />
+    <!-- 拖动时的居中对齐参考线（吸附时高亮） -->
+    <template v-if="guides.show">
+      <div class="sp-guide sp-guide-v" :class="{ hot: guides.v }" />
+      <div class="sp-guide sp-guide-h" :class="{ hot: guides.h }" />
+    </template>
+    <!-- 模型交互手柄：拖动改位置，手柄垂直拖改大小；平时透明，悬停/选中显示虚线框 -->
     <div
       class="stage-preview-model"
-      :class="{ 'is-selected': modelSelected }"
-      :style="{ ...modelBox, zIndex: 10 }"
+      :class="{ 'is-selected': modelSelected, 'is-loaded': !!modelInfo }"
+      :style="{ ...modelBox, zIndex: 11 }"
       @pointerdown="beginModelDrag($event, 'model-move')"
       @pointermove="onModelPointerMove"
       @pointerup="endModelDrag"
       @pointercancel="endModelDrag"
     >
-      <img v-if="modelIcon" :src="modelIcon" alt="模型预览" draggable="false" />
-      <span v-else>模型</span>
+      <span v-if="!modelInfo" class="stage-preview-model-tip">未加载皮肤</span>
       <span v-if="modelSelected" class="sp-handle" @pointerdown="beginModelDrag($event, 'model-scale')" />
     </div>
   </div>

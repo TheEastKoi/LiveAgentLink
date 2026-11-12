@@ -155,8 +155,18 @@ function fitModel(): void {
   }
 }
 
-/** 图层定位样式：背景角色强制铺满窗口（位置尺寸锁定） */
+/** 图层定位样式：背景角色强制铺满窗口（位置尺寸锁定）；text 类型自适应内容，只定位不设定宽高 */
 function decorStyle(decor: AvatarDecoration): Record<string, string | number | undefined> {
+  if (decor.kind === "text") {
+    return {
+      left: `${decor.x}%`,
+      top: `${decor.y}%`,
+      zIndex: decor.zIndex,
+      opacity: decor.opacity / 100,
+      transform: decor.rotation ? `rotate(${decor.rotation}deg)` : undefined,
+      fontSize: `${decor.fontSize}cqh`,
+    };
+  }
   const locked = decor.role === "background";
   return {
     left: locked ? "0%" : `${decor.x}%`,
@@ -393,8 +403,25 @@ onMounted(async () => {
       await hideWindow();
     }),
   ];
-  // 兜底：部分环境窗口缩放不触发 webview 的 resize 事件
-  unlistenFns.push(await currentWindow.onResized(() => fitModel()));
+  // 兜底：部分环境窗口缩放不触发 webview 的 resize 事件；
+  // 窗口尺寸变化（含右下角拖拽缩放）防抖回传主窗口，让预览比例与控制区同步
+  let sizeReportTimer = 0;
+  unlistenFns.push(
+    await currentWindow.onResized(() => {
+      fitModel();
+      window.clearTimeout(sizeReportTimer);
+      sizeReportTimer = window.setTimeout(() => {
+        void (async () => {
+          const size = await currentWindow.innerSize();
+          const scale = await currentWindow.scaleFactor();
+          await emit("avatar-window-size", {
+            width: Math.round(size.width / scale),
+            height: Math.round(size.height / scale),
+          });
+        })();
+      }, 250);
+    }),
+  );
 });
 
 onBeforeUnmount(() => {
@@ -457,12 +484,30 @@ onBeforeUnmount(() => {
           :style="decorStyle(decor)"
         />
         <canvas
-          v-else
+          v-else-if="decor.kind === 'effect'"
           v-show="decor.enabled"
           class="avatar-decor"
           :data-decor-id="decor.id"
           :style="decorStyle(decor)"
         />
+        <div
+          v-else
+          v-show="decor.enabled"
+          class="avatar-decor avatar-decor-text"
+          :style="decorStyle(decor)"
+        >
+          <span
+            :style="{
+              color: decor.color,
+              fontWeight: decor.bold ? 700 : 400,
+              fontFamily: decor.fontFamily || undefined,
+              WebkitTextStroke: decor.strokeWidth
+                ? `${decor.strokeWidth}px ${decor.strokeColor || '#000000'}`
+                : undefined,
+            }"
+            >{{ decor.text }}</span
+          >
+        </div>
       </template>
     </div>
 

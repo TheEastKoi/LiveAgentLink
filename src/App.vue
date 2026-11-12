@@ -15,6 +15,7 @@ import {
   loadLive2dState,
   modelFileUrl,
   normalizeLinkage,
+  normalizeWindowSize,
   persistLive2d,
   pushStageConfig,
   resetExpression,
@@ -181,6 +182,7 @@ const ruleDraft = ref<TriggerRule>({
   template: "欢迎 {nick} 来到直播间",
 });
 let unlistenAvatarVisibility: UnlistenFn | undefined;
+let unlistenAvatarSize: UnlistenFn | undefined;
 
 function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
   logs.value.unshift({
@@ -386,25 +388,35 @@ const stageSize = computed(
   () => linkageDraft.windowSize ?? { width: 420, height: 560 },
 );
 
-const modelIconUrl = computed(() => {
-  const state = live2dStore.state;
-  const model = currentModel.value;
-  if (!state || !model || !model.icon) return "";
-  return modelFileUrl(state, model, model.icon);
-});
+/** 应用窗口尺寸：立即保存并同步预览，皮套窗口 setSize 防抖避免滑杆拖动时频繁调用 */
+let applySizeTimer = 0;
 
-/** 应用窗口尺寸：立即调整皮套窗口并持久化，预览区比例同步变化 */
 async function applyWindowSize(size: { width: number; height: number }): Promise<void> {
   linkageDraft.windowSize = { width: size.width, height: size.height };
   customSize.width = size.width;
   customSize.height = size.height;
   saveLinkage();
-  try {
-    const win = await Window.getByLabel("avatar");
-    if (win) await win.setSize(new LogicalSize(size.width, size.height));
-  } catch (error) {
-    ElMessage.error(`窗口尺寸应用失败：${String(error)}`);
-  }
+  window.clearTimeout(applySizeTimer);
+  applySizeTimer = window.setTimeout(async () => {
+    try {
+      const win = await Window.getByLabel("avatar");
+      if (!win) return;
+      await win.setSize(new LogicalSize(size.width, size.height));
+      // 回读实际尺寸：被窗口最小尺寸等约束钳制时同步回配置，避免显示与真实不一致
+      const actual = await win.innerSize();
+      const scale = await win.scaleFactor();
+      const actualW = Math.round(actual.width / scale);
+      const actualH = Math.round(actual.height / scale);
+      if (actualW !== size.width || actualH !== size.height) {
+        linkageDraft.windowSize = { width: actualW, height: actualH };
+        customSize.width = actualW;
+        customSize.height = actualH;
+        saveLinkage();
+      }
+    } catch (error) {
+      ElMessage.error(`窗口尺寸应用失败：${String(error)}`);
+    }
+  }, 200);
 }
 
 /** 角色自动适配开关：关闭后进入手动视图（默认居中、自动大小） */
@@ -466,6 +478,13 @@ async function onDecorationFileChange(event: Event): Promise<void> {
       name: file.name || "装饰图片",
       src,
       effect: "",
+      text: "",
+      color: "#ffffff",
+      fontSize: 8,
+      fontFamily: "",
+      strokeColor: "",
+      strokeWidth: 0,
+      bold: false,
       role: "overlay",
       x: 0,
       y: 0,
@@ -478,7 +497,6 @@ async function onDecorationFileChange(event: Event): Promise<void> {
     });
     saveLinkage();
     ElMessage.success("已添加图片图层，可在下方调整大小、位置与层级");
-    void ensureAvatarWindowVisible();
   } catch (error) {
     ElMessage.error(`图片读取失败：${String(error)}`);
   }
@@ -509,12 +527,6 @@ function moveDecoration(id: string, delta: -1 | 1): void {
 const MAX_DECORATION_VIDEO_BYTES = 30 * 1024 * 1024;
 const videoFileInput = ref<HTMLInputElement>();
 const avatarEffects = AVATAR_EFFECTS;
-
-/** 皮套窗口隐藏时自动显示，让用户立即看到装扮效果 */
-async function ensureAvatarWindowVisible(): Promise<void> {
-  if (avatarWindowVisible.value) return;
-  await openAvatarWindow();
-}
 
 function pickDecorationVideo(): void {
   videoFileInput.value?.click();
@@ -547,6 +559,13 @@ async function onDecorationVideoChange(event: Event): Promise<void> {
       name: file.name || "视频",
       src,
       effect: "",
+      text: "",
+      color: "#ffffff",
+      fontSize: 8,
+      fontFamily: "",
+      strokeColor: "",
+      strokeWidth: 0,
+      bold: false,
       role: "overlay",
       x: 0,
       y: 0,
@@ -559,7 +578,6 @@ async function onDecorationVideoChange(event: Event): Promise<void> {
     });
     saveLinkage();
     ElMessage.success("已添加视频图层，可在下方调整大小、位置与层级");
-    void ensureAvatarWindowVisible();
   } catch (error) {
     ElMessage.error(`视频读取失败：${String(error)}`);
   }
@@ -595,6 +613,13 @@ function toggleEffect(effectId: string): void {
       name: `动效 · ${preset.label}`,
       src: "",
       effect: preset.id,
+      text: "",
+      color: "#ffffff",
+      fontSize: 8,
+      fontFamily: "",
+      strokeColor: "",
+      strokeWidth: 0,
+      bold: false,
       role: "overlay",
       x: 0,
       y: 0,
@@ -606,8 +631,7 @@ function toggleEffect(effectId: string): void {
       enabled: true,
     });
     saveLinkage();
-    ElMessage.success(`已开启动效「${preset.label}」，效果立即显示在皮套窗口`);
-    void ensureAvatarWindowVisible();
+    ElMessage.success(`已开启动效「${preset.label}」，效果立即显示在预览区`);
   } catch (error) {
     ElMessage.error(`切换动效失败：${String(error)}`);
   }
@@ -617,10 +641,21 @@ function effectLabel(effectId: string): string {
   return AVATAR_EFFECTS.find((item) => item.id === effectId)?.label ?? "动效";
 }
 
+function effectColor(effectId: string): string {
+  return AVATAR_EFFECTS.find((item) => item.id === effectId)?.color ?? "#8790a5";
+}
+
+/** 动效列表缩略图的镂空 SVG（静态模板字符串，无外部输入） */
+function effectIconSvg(effectId: string): string {
+  const preset = AVATAR_EFFECTS.find((item) => item.id === effectId);
+  if (!preset) return "";
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${preset.icon}</svg>`;
+}
+
 /** 背景 ⇄ 贴图 角色切换：背景强制铺满并沉到最底层；转回贴图给一个居中的默认尺寸 */
 function toggleDecorRole(id: string): void {
   const decor = linkageDraft.decorations.find((item) => item.id === id);
-  if (!decor || decor.kind === "effect") return;
+  if (!decor || decor.kind === "effect" || decor.kind === "text") return;
   if (decor.role === "background") {
     decor.role = "overlay";
     decor.x = 20;
@@ -661,6 +696,9 @@ const imageDecors = computed(() =>
 );
 const videoDecors = computed(() =>
   linkageDraft.decorations.filter((item) => item.kind === "video"),
+);
+const textDecors = computed(() =>
+  linkageDraft.decorations.filter((item) => item.kind === "text"),
 );
 
 function selectDecor(id: string): void {
@@ -707,24 +745,126 @@ const RATIO_PRESETS = [
 ];
 const currentRatio = ref("free");
 
+/** 点比例预设：按当前高度联动宽度，立即应用 */
 function setRatio(id: string): void {
   currentRatio.value = id;
-  applyRatioHeight(customSize.height);
+  const preset = RATIO_PRESETS.find((item) => item.id === id);
+  if (preset) {
+    customSize.width = Math.max(280, Math.round((customSize.height * preset.w) / preset.h));
+    void applyWindowSize({ ...customSize });
+  }
 }
 
-/** 按当前比例用高度推导宽度 */
-function applyRatioHeight(height: number): void {
-  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
-  customSize.height = Math.round(height);
-  if (preset) {
-    customSize.width = Math.max(280, Math.round((height * preset.w) / preset.h));
-  }
+/** 滑杆/输入框在提交（松手/回车）后才应用：拖动过程中数值实时显示，但预览与皮套窗口不逐帧重排，避免角色抖动 */
+function applyCustomSize(): void {
+  currentRatio.value = "free";
+  void applyWindowSize({ ...customSize });
 }
 
 /** 元素属性面板：动效用单个「大小」滑杆同改宽高 */
 function setDecorSize(decor: AvatarDecoration, value: number): void {
   decor.width = value;
   decor.height = value;
+  saveLinkage();
+}
+
+/** ---------- 艺术字 ---------- */
+
+const textDraft = ref("");
+const textColorDraft = ref("#ffd75e");
+
+/** 艺术字可选字体：常规（系统内置）+ 艺术（打包在 public/fonts，均免费商用） */
+const TEXT_FONTS: { label: string; value: string; group: string }[] = [
+  { label: "微软雅黑", value: '"Microsoft YaHei", sans-serif', group: "常规" },
+  { label: "黑体", value: "SimHei, sans-serif", group: "常规" },
+  { label: "宋体", value: "SimSun, serif", group: "常规" },
+  { label: "楷体", value: "KaiTi, serif", group: "常规" },
+  { label: "仿宋", value: "FangSong, serif", group: "常规" },
+  { label: "等线", value: "DengXian, sans-serif", group: "常规" },
+  { label: "幼圆", value: "YouYuan, sans-serif", group: "常规" },
+  {
+    label: "站酷快乐体",
+    value: '"ZCOOL KuaiLe", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+  {
+    label: "站酷高端黑",
+    value: '"ZCOOL GaoDuanHei", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+  {
+    label: "庞门正道标题体",
+    value: '"PangMenZhengDao", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+  {
+    label: "优设标题黑",
+    value: '"YouSheBiaoTiHei", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+  {
+    label: "沐瑶软笔手写",
+    value: '"MuyaoSoftbrush", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+  {
+    label: "悠然小楷",
+    value: '"YouranXiaokai", "Microsoft YaHei", sans-serif',
+    group: "艺术",
+  },
+];
+
+const textFontGroups = computed(() => {
+  const groups: { label: string; items: typeof TEXT_FONTS }[] = [];
+  for (const font of TEXT_FONTS) {
+    let group = groups.find((item) => item.label === font.group);
+    if (!group) {
+      group = { label: font.group, items: [] };
+      groups.push(group);
+    }
+    group.items.push(font);
+  }
+  return groups;
+});
+
+function addTextDecor(): void {
+  const text = textDraft.value.trim();
+  if (!text) {
+    ElMessage.warning("请先输入文字内容");
+    return;
+  }
+  linkageDraft.decorations.push({
+    id: newId(),
+    kind: "text",
+    name: text.length > 12 ? `${text.slice(0, 12)}…` : text,
+    src: "",
+    effect: "",
+    text,
+    color: textColorDraft.value,
+    fontSize: 8,
+    fontFamily: "",
+    strokeColor: "#000000",
+    strokeWidth: 2,
+    bold: true,
+    role: "overlay",
+    x: 20,
+    y: 5,
+    width: 60,
+    height: 10,
+    zIndex: 12,
+    opacity: 100,
+    rotation: 0,
+    enabled: true,
+  });
+  textDraft.value = "";
+  saveLinkage();
+  ElMessage.success("已添加艺术字，可在画布上拖动调整位置");
+}
+
+/** 修改艺术字内容（同步列表里的展示名） */
+function setDecorText(decor: AvatarDecoration, value: string): void {
+  decor.text = value;
+  decor.name = value.length > 12 ? `${value.slice(0, 12)}…` : value;
   saveLinkage();
 }
 
@@ -813,6 +953,23 @@ function exportLogs(): void {
   URL.revokeObjectURL(url);
 }
 
+/** 皮套窗口拖拽缩放后回传尺寸：预览比例同步，控制区显示实际宽高并切到自定义 */
+function onAvatarWindowSize(payload: { width: number; height: number }): void {
+  const size = normalizeWindowSize(payload);
+  if (!size) return;
+  if (
+    linkageDraft.windowSize?.width === size.width &&
+    linkageDraft.windowSize?.height === size.height
+  ) {
+    return; // 与控制区应用的一致（applyWindowSize 回环），不重复保存
+  }
+  linkageDraft.windowSize = size;
+  customSize.width = size.width;
+  customSize.height = size.height;
+  currentRatio.value = "free";
+  saveLinkage();
+}
+
 onMounted(async () => {
   try {
     const [savedSettings, savedRules] = await Promise.all([api.getSettings(), api.listRules()]);
@@ -829,11 +986,16 @@ onMounted(async () => {
     "avatar-window-visibility",
     (event) => { avatarWindowVisible.value = event.payload.visible; },
   );
+  unlistenAvatarSize = await listen<{ width: number; height: number }>(
+    "avatar-window-size",
+    (event) => onAvatarWindowSize(event.payload),
+  );
 });
 
 onBeforeUnmount(() => {
   speechQueue.stop();
   unlistenAvatarVisibility?.();
+  unlistenAvatarSize?.();
 });
 </script>
 
@@ -1408,6 +1570,34 @@ onBeforeUnmount(() => {
                     </div>
                     <div class="decor-add-card">
                       <div class="decor-add-btn is-static">
+                        <span class="decor-add-icon">＋</span>艺术字添加
+                      </div>
+                      <div class="decor-text-form">
+                        <el-input
+                          v-model="textDraft"
+                          size="small"
+                          placeholder="输入文字"
+                          @keyup.enter="addTextDecor"
+                        />
+                        <el-color-picker v-model="textColorDraft" size="small" />
+                        <el-button size="small" type="primary" @click="addTextDecor"
+                          >添加</el-button
+                        >
+                      </div>
+                      <div v-if="textDecors.length" class="decor-thumbs">
+                        <span
+                          v-for="decor in textDecors"
+                          :key="decor.id"
+                          class="decor-thumb decor-thumb-text"
+                          :class="{ active: selectedDecorId === decor.id }"
+                          :style="{ color: decor.color }"
+                          @click="selectDecor(decor.id)"
+                          >{{ decor.text }}</span
+                        >
+                      </div>
+                    </div>
+                    <div class="decor-add-card">
+                      <div class="decor-add-btn is-static">
                         <span class="decor-add-icon">＋</span>特效添加
                       </div>
                       <div class="decor-effect-grid">
@@ -1449,19 +1639,37 @@ onBeforeUnmount(() => {
                       <div class="decor-ratio-slider">
                         <span class="decor-label">高度</span>
                         <el-slider
-                          :model-value="customSize.height"
+                          v-model="customSize.height"
                           size="small"
-                          :min="240"
+                          :min="360"
                           :max="960"
-                          @update:model-value="applyRatioHeight"
+                          @change="applyCustomSize"
                         />
                         <el-input-number
-                          :model-value="customSize.height"
+                          v-model="customSize.height"
                           size="small"
-                          :min="240"
-                          :max="960"
+                          :min="360"
+                          :max="3840"
                           :controls="false"
-                          @update:model-value="applyRatioHeight"
+                          @change="applyCustomSize"
+                        />
+                      </div>
+                      <div class="decor-ratio-slider">
+                        <span class="decor-label">宽度</span>
+                        <el-slider
+                          v-model="customSize.width"
+                          size="small"
+                          :min="280"
+                          :max="1600"
+                          @change="applyCustomSize"
+                        />
+                        <el-input-number
+                          v-model="customSize.width"
+                          size="small"
+                          :min="280"
+                          :max="3840"
+                          :controls="false"
+                          @change="applyCustomSize"
                         />
                       </div>
                       <div class="decor-ratio-slider">
@@ -1479,27 +1687,13 @@ onBeforeUnmount(() => {
                           :max="150"
                           :controls="false"
                         />
-                      </div>
-                      <div class="decor-size-custom">
-                        <el-input-number
-                          v-model="customSize.width"
+                        <el-button
                           size="small"
-                          :min="280"
-                          :max="3840"
-                          :controls="false"
-                          @change="currentRatio = 'free'"
-                        />
-                        <span class="decor-size-x">×</span>
-                        <el-input-number
-                          v-model="customSize.height"
-                          size="small"
-                          :min="360"
-                          :max="3840"
-                          :controls="false"
-                          @change="currentRatio = 'free'"
-                        />
-                        <el-button size="small" type="primary" @click="applyWindowSize({ ...customSize })"
-                          >应用</el-button
+                          text
+                          class="decor-zoom-reset"
+                          title="恢复 100%"
+                          @click="previewZoom = 100"
+                          >恢复</el-button
                         >
                       </div>
                     </div>
@@ -1542,7 +1736,10 @@ onBeforeUnmount(() => {
                     </div>
                     <div
                       class="decor-preview-box"
-                      :style="{ aspectRatio: `${stageSize.width} / ${stageSize.height}` }"
+                      :style="{
+                        aspectRatio: `${stageSize.width} / ${stageSize.height}`,
+                        '--stage-ar': stageSize.width / stageSize.height,
+                      }"
                     >
                       <div
                         class="decor-preview-zoom"
@@ -1551,7 +1748,8 @@ onBeforeUnmount(() => {
                         <StagePreview
                           :decorations="linkageDraft.decorations"
                           :model-view="linkageDraft.modelView"
-                          :model-icon="modelIconUrl"
+                          :model-state="live2dStore.state"
+                          :model-info="currentModel"
                           :selected-id="selectedDecorId"
                           :model-selected="modelSelected"
                           :filter="previewFilter"
@@ -1586,9 +1784,18 @@ onBeforeUnmount(() => {
                             :src="decor.src"
                             muted
                           />
-                          <span v-else class="decor-thumb decor-thumb-effect">{{
-                            effectLabel(decor.effect)
-                          }}</span>
+                          <span
+                            v-else-if="decor.kind === 'effect'"
+                            class="decor-thumb decor-thumb-effect"
+                            :style="{ color: effectColor(decor.effect) }"
+                            v-html="effectIconSvg(decor.effect)"
+                          />
+                          <span
+                            v-else
+                            class="decor-thumb decor-thumb-text"
+                            :style="{ color: decor.color }"
+                            >{{ decor.text }}</span
+                          >
                           <span class="decor-elem-name" :title="decor.name">{{ decor.name }}</span>
                           <el-switch
                             v-model="decor.enabled"
@@ -1691,6 +1898,97 @@ onBeforeUnmount(() => {
                             @change="saveLinkage"
                           />
                         </div>
+                        <template v-else-if="selectedDecor.kind === 'text'">
+                          <div class="decor-prop-row">
+                            <span class="decor-label">内容</span>
+                            <el-input
+                              :model-value="selectedDecor.text"
+                              size="small"
+                              placeholder="输入文字"
+                              @update:model-value="setDecorText(selectedDecor, $event)"
+                            />
+                          </div>
+                          <div class="decor-prop-row">
+                            <span class="decor-label">字体</span>
+                            <el-select
+                              v-model="selectedDecor.fontFamily"
+                              size="small"
+                              clearable
+                              placeholder="默认字体"
+                              style="flex: 1"
+                              @change="saveLinkage"
+                            >
+                              <el-option-group
+                                v-for="group in textFontGroups"
+                                :key="group.label"
+                                :label="group.label"
+                              >
+                                <el-option
+                                  v-for="font in group.items"
+                                  :key="font.value"
+                                  :label="font.label"
+                                  :value="font.value"
+                                />
+                              </el-option-group>
+                            </el-select>
+                          </div>
+                          <div class="decor-prop-row">
+                            <span class="decor-label">字号</span>
+                            <el-slider
+                              v-model="selectedDecor.fontSize"
+                              size="small"
+                              :min="1"
+                              :max="40"
+                              @change="saveLinkage"
+                            />
+                            <el-input-number
+                              v-model="selectedDecor.fontSize"
+                              size="small"
+                              :min="1"
+                              :max="40"
+                              :controls="false"
+                              @change="saveLinkage"
+                            />
+                          </div>
+                          <div class="decor-prop-row">
+                            <span class="decor-label">颜色</span>
+                            <el-color-picker
+                              v-model="selectedDecor.color"
+                              size="small"
+                              @change="saveLinkage"
+                            />
+                            <span class="decor-label decor-label-inline">加粗</span>
+                            <el-switch
+                              v-model="selectedDecor.bold"
+                              size="small"
+                              @change="saveLinkage"
+                            />
+                          </div>
+                          <div class="decor-prop-row">
+                            <span class="decor-label">描边</span>
+                            <el-color-picker
+                              :model-value="selectedDecor.strokeColor || null"
+                              size="small"
+                              @update:model-value="selectedDecor.strokeColor = $event ?? ''"
+                              @change="saveLinkage"
+                            />
+                            <el-slider
+                              v-model="selectedDecor.strokeWidth"
+                              size="small"
+                              :min="0"
+                              :max="12"
+                              @change="saveLinkage"
+                            />
+                            <el-input-number
+                              v-model="selectedDecor.strokeWidth"
+                              size="small"
+                              :min="0"
+                              :max="12"
+                              :controls="false"
+                              @change="saveLinkage"
+                            />
+                          </div>
+                        </template>
                         <template v-else>
                           <div class="decor-prop-row">
                             <span class="decor-label">宽</span>
