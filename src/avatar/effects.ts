@@ -1,0 +1,440 @@
+/**
+ * 直播间装扮的内置粒子动效：零素材、纯 canvas 绘制，随皮套窗口实时渲染。
+ * startAvatarEffect 返回停止函数，图层移除/停用/窗口卸载时必须调用。
+ */
+
+export interface AvatarEffectPreset {
+  id: string;
+  label: string;
+  /** 主题色：选中芯片的高亮配色 */
+  color: string;
+}
+
+export const AVATAR_EFFECTS: AvatarEffectPreset[] = [
+  { id: "snow", label: "飘雪", color: "#a8c8ff" },
+  { id: "sakura", label: "樱花", color: "#f6a8c0" },
+  { id: "star", label: "星光闪烁", color: "#ffd979" },
+  { id: "bubble", label: "上升气泡", color: "#7fd4f0" },
+  { id: "maple", label: "枫叶飘落", color: "#e8925a" },
+  { id: "firefly", label: "萤火虫", color: "#c8e878" },
+  { id: "rain", label: "细雨", color: "#8fa8d8" },
+  { id: "heart", label: "爱心漂浮", color: "#ff8fb8" },
+  { id: "confetti", label: "彩带飘落", color: "#c89bf0" },
+];
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  rot: number;
+  vr: number;
+  phase: number;
+  alpha: number;
+  /** 部分动效按粒子取色（枫叶/爱心/彩带） */
+  color?: string;
+}
+
+interface EffectDef {
+  count: (w: number, h: number) => number;
+  init: (w: number, h: number) => Particle;
+  step: (p: Particle, w: number, h: number, dt: number) => void;
+  draw: (ctx: CanvasRenderingContext2D, p: Particle) => void;
+}
+
+function rand(min: number, max: number): number {
+  return min + Math.random() * (max - min);
+}
+
+/** 粒子数量按图层面积换算，封顶避免小窗口过密、大窗口掉帧 */
+function densityCount(w: number, h: number, per: number, cap: number): number {
+  return Math.max(24, Math.min(cap, Math.round((w * h) / per)));
+}
+
+function respawnTop(p: Particle, w: number): void {
+  p.y = -6;
+  p.x = rand(0, w);
+  p.phase = rand(0, Math.PI * 2);
+}
+
+const EFFECT_DEFS: Record<string, EffectDef> = {
+  snow: {
+    count: (w, h) => densityCount(w, h, 14000, 220),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(-h, 0),
+      vx: rand(-8, 8),
+      vy: rand(18, 55),
+      size: rand(1.2, 3.4),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.5, 1),
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 1.2;
+      p.x += (p.vx + Math.sin(p.phase) * 12) * dt;
+      p.y += p.vy * dt;
+      if (p.y > h + 6) respawnTop(p, w);
+      if (p.x < -6) p.x = w + 6;
+      else if (p.x > w + 6) p.x = -6;
+    },
+    draw: (ctx, p) => {
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    },
+  },
+  sakura: {
+    count: (w, h) => densityCount(w, h, 26000, 130),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(-h, 0),
+      vx: rand(-14, 14),
+      vy: rand(22, 48),
+      size: rand(3, 6.5),
+      rot: rand(0, Math.PI * 2),
+      vr: rand(-2.4, 2.4),
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.65, 1),
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 1.6;
+      p.rot += p.vr * dt;
+      p.x += (p.vx + Math.sin(p.phase) * 18) * dt;
+      p.y += p.vy * dt;
+      if (p.y > h + 8) respawnTop(p, w);
+      if (p.x < -8) p.x = w + 8;
+      else if (p.x > w + 8) p.x = -8;
+    },
+    draw: (ctx, p) => {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot + Math.sin(p.phase) * 0.4);
+      ctx.globalAlpha = p.alpha;
+      // 缺口朝下的扇形花瓣
+      ctx.fillStyle = "#f6b8c8";
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, p.size, Math.PI * 0.15, Math.PI * 0.85);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      ctx.beginPath();
+      ctx.arc(-p.size * 0.25, -p.size * 0.15, p.size * 0.28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    },
+  },
+  star: {
+    count: (w, h) => densityCount(w, h, 9000, 160),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(0, h),
+      vx: 0,
+      vy: 0,
+      size: rand(0.8, 2.4),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: 1,
+    }),
+    step: (p, _w, _h, dt) => {
+      // 用 size 派生每颗星固定的闪烁频率，避免每帧随机导致频率抖动
+      p.phase += dt * (1.4 + p.size);
+    },
+    draw: (ctx, p) => {
+      const twinkle = 0.25 + 0.75 * Math.abs(Math.sin(p.phase));
+      ctx.globalAlpha = twinkle;
+      ctx.fillStyle = "#ffe9a8";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      // 十字星芒
+      ctx.globalAlpha = twinkle * 0.5;
+      ctx.strokeStyle = "#fff6d8";
+      ctx.lineWidth = 0.6;
+      const r = p.size * 3;
+      ctx.beginPath();
+      ctx.moveTo(p.x - r, p.y);
+      ctx.lineTo(p.x + r, p.y);
+      ctx.moveTo(p.x, p.y - r);
+      ctx.lineTo(p.x, p.y + r);
+      ctx.stroke();
+    },
+  },
+  bubble: {
+    count: (w, h) => densityCount(w, h, 32000, 90),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(h * 0.4, h + 20),
+      vx: rand(-6, 6),
+      vy: rand(24, 60),
+      size: rand(2, 7),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.35, 0.8),
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 2;
+      p.x += (p.vx + Math.sin(p.phase) * 10) * dt;
+      p.y -= p.vy * dt;
+      if (p.y < -10) {
+        p.y = h + 10;
+        p.x = rand(0, w);
+      }
+      if (p.x < -10) p.x = w + 10;
+      else if (p.x > w + 10) p.x = -10;
+    },
+    draw: (ctx, p) => {
+      ctx.globalAlpha = p.alpha;
+      ctx.strokeStyle = "rgba(190,225,255,0.9)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = p.alpha * 0.7;
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      ctx.beginPath();
+      ctx.arc(p.x - p.size * 0.35, p.y - p.size * 0.35, p.size * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+    },
+  },
+  maple: {
+    count: (w, h) => densityCount(w, h, 30000, 120),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(-h, 0),
+      vx: rand(-14, 14),
+      vy: rand(26, 58),
+      size: rand(3.5, 7),
+      rot: rand(0, Math.PI * 2),
+      vr: rand(-2.6, 2.6),
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.7, 1),
+      color: ["#e0763a", "#d94f30", "#e8a13c"][Math.floor(rand(0, 3))],
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 1.5;
+      p.rot += p.vr * dt;
+      p.x += (p.vx + Math.sin(p.phase) * 16) * dt;
+      p.y += p.vy * dt;
+      if (p.y > h + 8) respawnTop(p, w);
+      if (p.x < -8) p.x = w + 8;
+      else if (p.x > w + 8) p.x = -8;
+    },
+    draw: (ctx, p) => {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot + Math.sin(p.phase) * 0.35);
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle = p.color ?? "#e0763a";
+      // 枫叶轮廓：五裂瓣用压扁的椭圆近似，叶柄一笔
+      ctx.beginPath();
+      ctx.ellipse(0, 0, p.size, p.size * 0.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(0, p.size * 0.5);
+      ctx.lineTo(0, p.size * 1.3);
+      ctx.strokeStyle = p.color ?? "#e0763a";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.restore();
+    },
+  },
+  firefly: {
+    count: (w, h) => densityCount(w, h, 45000, 70),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(0, h),
+      vx: rand(-12, 12),
+      vy: rand(-10, 10),
+      size: rand(1, 2.2),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.55, 1),
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 2;
+      p.x += (p.vx + Math.sin(p.phase * 0.7) * 14) * dt;
+      p.y += (p.vy + Math.cos(p.phase * 0.9) * 10) * dt;
+      if (p.x < 0) p.vx = Math.abs(p.vx);
+      else if (p.x > w) p.vx = -Math.abs(p.vx);
+      if (p.y < 0) p.vy = Math.abs(p.vy);
+      else if (p.y > h) p.vy = -Math.abs(p.vy);
+    },
+    draw: (ctx, p) => {
+      // 三层同心圆模拟辉光，避免渐变开销
+      const glow = 0.35 + 0.65 * Math.sin(p.phase) ** 2;
+      const r = p.size;
+      ctx.globalAlpha = p.alpha * glow * 0.12;
+      ctx.fillStyle = "#d8f878";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r * 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = p.alpha * glow * 0.3;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = p.alpha * glow;
+      ctx.fillStyle = "#f4ffd8";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fill();
+    },
+  },
+  rain: {
+    count: (w, h) => densityCount(w, h, 9000, 180),
+    init: (w, h) => ({
+      x: rand(0, w * 1.1),
+      y: rand(-h, 0),
+      vx: rand(-60, -25),
+      vy: rand(520, 820),
+      size: rand(0.6, 1.3),
+      rot: 0,
+      vr: 0,
+      phase: 0,
+      alpha: rand(0.25, 0.55),
+    }),
+    step: (p, w, h, dt) => {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.y > h + 14) {
+        p.y = rand(-40, -10);
+        p.x = rand(0, w * 1.1);
+      }
+    },
+    draw: (ctx, p) => {
+      const len = 12 + p.size * 8;
+      ctx.globalAlpha = p.alpha;
+      ctx.strokeStyle = "#a8bede";
+      ctx.lineWidth = p.size;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - p.vx * 0.02, p.y - len);
+      ctx.stroke();
+    },
+  },
+  heart: {
+    count: (w, h) => densityCount(w, h, 60000, 55),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(h * 0.3, h + 15),
+      vx: rand(-6, 6),
+      vy: rand(16, 36),
+      size: rand(4.5, 10),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.5, 0.95),
+      color: ["#ff7eb6", "#ff9ec4", "#f65d96"][Math.floor(rand(0, 3))],
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 1.6;
+      p.rot = Math.sin(p.phase) * 0.22;
+      p.x += (p.vx + Math.sin(p.phase) * 10) * dt;
+      p.y -= p.vy * dt;
+      if (p.y < -15) {
+        p.y = h + 12;
+        p.x = rand(0, w);
+      }
+    },
+    draw: (ctx, p) => {
+      const s = p.size / 5;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.scale(s, s);
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle = p.color ?? "#ff7eb6";
+      ctx.beginPath();
+      ctx.moveTo(0, 2.6);
+      ctx.bezierCurveTo(-5.2, -1.6, -2.6, -5.6, 0, -2.4);
+      ctx.bezierCurveTo(2.6, -5.6, 5.2, -1.6, 0, 2.6);
+      ctx.fill();
+      ctx.restore();
+    },
+  },
+  confetti: {
+    count: (w, h) => densityCount(w, h, 26000, 130),
+    init: (w, h) => ({
+      x: rand(0, w),
+      y: rand(-h, 0),
+      vx: rand(-24, 24),
+      vy: rand(42, 115),
+      size: rand(2.5, 5),
+      rot: rand(0, Math.PI * 2),
+      vr: rand(-5, 5),
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.75, 1),
+      color: ["#ff6b6b", "#ffd93d", "#6bcb77", "#4d96ff", "#c780fa", "#ff9f45"][
+        Math.floor(rand(0, 6))
+      ],
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 2;
+      p.rot += p.vr * dt;
+      p.x += (p.vx + Math.sin(p.phase) * 18) * dt;
+      p.y += p.vy * dt;
+      if (p.y > h + 8) respawnTop(p, w);
+      if (p.x < -8) p.x = w + 8;
+      else if (p.x > w + 8) p.x = -8;
+    },
+    draw: (ctx, p) => {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle = p.color ?? "#ffd93d";
+      ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+      ctx.restore();
+    },
+  },
+};
+
+/** 在画布上启动动效循环；返回停止函数（cancel 动画帧） */
+export function startAvatarEffect(
+  canvas: HTMLCanvasElement,
+  effectId: string,
+): () => void {
+  const def = EFFECT_DEFS[effectId] ?? EFFECT_DEFS.snow;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return () => undefined;
+  let particles: Particle[] = [];
+  let raf = 0;
+  let last = performance.now();
+  const tick = (now: number) => {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      // 尺寸变化（窗口缩放/DPR 变化）时重建缓冲并重铺粒子
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+        particles = [];
+      }
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      if (particles.length === 0) {
+        const total = def.count(w, h);
+        for (let i = 0; i < total; i += 1) particles.push(def.init(w, h));
+      }
+      for (const p of particles) {
+        def.step(p, w, h, dt);
+        def.draw(ctx, p);
+      }
+      ctx.globalAlpha = 1;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => cancelAnimationFrame(raf);
+}

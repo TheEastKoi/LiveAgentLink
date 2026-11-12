@@ -115,9 +115,111 @@ body.avatar-mode {
 .avatar-stage canvas {
   position: absolute;
   inset: 0;
+  z-index: 10;
   width: 100%;
   height: 100%;
   display: block;
+}
+
+/* 直播间装扮图层：位置/尺寸为窗口百分比，zIndex 由用户控制（<10 在角色下层，>10 在上层） */
+.avatar-decor {
+  position: absolute;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
+
+video.avatar-decor {
+  object-fit: cover;
+}
+
+/* 装扮预览区（主窗口左侧）：等比复刻皮套窗口的图层栈 */
+.stage-preview {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  background:
+    repeating-conic-gradient(rgba(255, 255, 255, 0.04) 0% 25%, transparent 0% 50%) 0 0 / 16px 16px,
+    rgba(14, 19, 35, 0.6);
+}
+
+/* 可交互图层容器：定位/层级/旋转作用于它，内部内容铺满 */
+.sp-item {
+  position: absolute;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.sp-item.is-locked {
+  cursor: default;
+}
+
+.sp-item.is-selected {
+  outline: 1px dashed rgba(142, 156, 236, 0.9);
+  outline-offset: 1px;
+}
+
+.stage-preview-decor {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+}
+
+video.stage-preview-decor {
+  object-fit: cover;
+}
+
+/* 右下角缩放手柄 */
+.sp-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 12px;
+  height: 12px;
+  border: 1px solid rgba(230, 236, 255, 0.9);
+  border-radius: 3px;
+  background: #7285d6;
+  cursor: nwse-resize;
+  pointer-events: auto;
+  z-index: 5;
+}
+
+/* 模型占位框：半透明虚线框 + 皮肤缩略图，表示角色在窗口中的位置与大小 */
+.stage-preview-model {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed rgba(142, 156, 236, 0.55);
+  border-radius: 8px;
+  background: rgba(90, 108, 180, 0.12);
+  color: rgba(180, 190, 225, 0.7);
+  font-size: 10px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.stage-preview-model.is-selected {
+  border-color: rgba(190, 200, 255, 0.95);
+  background: rgba(90, 108, 180, 0.22);
+}
+
+.stage-preview-model img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  opacity: 0.85;
+  pointer-events: none;
 }
 
 .speaking .avatar-emotion-badge > span {

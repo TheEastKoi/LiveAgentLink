@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
-import { modelFileUrl, stemOf } from "./link";
+import { modelFileUrl, normalizeLinkage, stemOf } from "./link";
 import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource } from "./live2d";
+import { startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
+import type { AvatarDecoration, AvatarStageConfig, ModelView } from "./link";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 
@@ -23,6 +25,53 @@ const errorMessage = ref("");
 const modelName = ref("");
 const motionNotice = ref("");
 const stageHost = ref<HTMLElement>();
+/** 直播间装扮图层（来自主窗口推送或初始读取的联动配置） */
+const decorations = ref<AvatarDecoration[]>([]);
+/** 角色手动视图：null = 自动适配窗口 */
+const modelView = ref<ModelView | null>(null);
+/** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
+const effectRuns = new Map<string, () => void>();
+
+function stopEffect(id: string): void {
+  effectRuns.get(id)?.();
+  effectRuns.delete(id);
+}
+
+function stopAllEffects(): void {
+  for (const stop of effectRuns.values()) stop();
+  effectRuns.clear();
+}
+
+/** 更新图层并同步动效生命周期：新动效在 canvas 挂载后启动，消失/停用的动效关闭 */
+async function syncStage(config: AvatarStageConfig): Promise<void> {
+  decorations.value = config.decorations;
+  modelView.value = config.modelView;
+  await nextTick();
+  fitModel(); // 角色手动视图变化后立即重定位
+  for (const [id] of effectRuns) {
+    const decor = config.decorations.find((item) => item.id === id);
+    if (!decor || decor.kind !== "effect" || !decor.enabled) stopEffect(id);
+  }
+  startPendingEffects(config.decorations);
+}
+
+/** 为已启用但尚未启动的动效找画布；找不到时稍后重试一次（应对连续推送渲染未落地的瞬间） */
+function startPendingEffects(list: AvatarDecoration[], retried = false): void {
+  const host = stageHost.value;
+  if (!host) return;
+  let pending = false;
+  for (const decor of list) {
+    if (decor.kind !== "effect" || !decor.enabled || effectRuns.has(decor.id)) continue;
+    const canvas = host.querySelector<HTMLCanvasElement>(
+      `canvas[data-decor-id="${decor.id}"]`,
+    );
+    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect));
+    else pending = true;
+  }
+  if (pending && !retried) {
+    window.setTimeout(() => startPendingEffects(decorations.value, true), 120);
+  }
+}
 
 const badgeText = computed(() => {
   if (loadStatus.value === "loading") return "皮肤加载中…";
@@ -86,10 +135,38 @@ function fitModel(): void {
     l2d.resize();
   }
   const aspect = modelAspect(l2d);
-  l2d.scale = Math.min(1, ((width / height) * 0.98) / aspect);
-  l2d.x = width / 2;
-  l2d.y = 0;
-  l2d.centerModel();
+  const baseScale = Math.min(1, ((width / height) * 0.98) / aspect);
+  const view = modelView.value;
+  if (view) {
+    // 手动视图：先按当前缩放取自动居中位置，再叠加用户的平移与缩放。
+    // 注意：渲染器的世界 X 轴相对屏幕是镜像的（CameraController 里 mouseX = width - clientX），
+    // 所以水平位置要从右往左换算，view.x=30 表示模型中心在窗口左侧 30% 处
+    l2d.scale = baseScale * (view.scale / 100);
+    l2d.x = width / 2;
+    l2d.y = 0;
+    l2d.centerModel();
+    l2d.x = width - (view.x / 100) * width;
+    l2d.y += (view.y / 100) * height;
+  } else {
+    l2d.scale = baseScale;
+    l2d.x = width / 2;
+    l2d.y = 0;
+    l2d.centerModel();
+  }
+}
+
+/** 图层定位样式：背景角色强制铺满窗口（位置尺寸锁定） */
+function decorStyle(decor: AvatarDecoration): Record<string, string | number | undefined> {
+  const locked = decor.role === "background";
+  return {
+    left: locked ? "0%" : `${decor.x}%`,
+    top: locked ? "0%" : `${decor.y}%`,
+    width: locked ? "100%" : `${decor.width}%`,
+    height: locked ? "100%" : `${decor.height}%`,
+    zIndex: decor.zIndex,
+    opacity: decor.opacity / 100,
+    transform: decor.rotation ? `rotate(${decor.rotation}deg)` : undefined,
+  };
 }
 
 function destroyModel(): void {
@@ -278,9 +355,15 @@ function onWindowResize(): void {
 
 onMounted(async () => {
   await loadInitial();
+  // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准
+  const initial = normalizeLinkage(cachedState?.linkage);
+  await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
   window.addEventListener("resize", onWindowResize);
   if (!currentWindow) return;
   unlistenFns = [
+    await listen<AvatarStageConfig>("avatar-stage", (event) => {
+      void syncStage(event.payload);
+    }),
     await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<string>("avatar-expression", (event) => {
       if (!l2d) return;
       const name = event.payload;
@@ -318,6 +401,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", onWindowResize);
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
+  stopAllEffects();
   destroyModel();
 });
 </script>
@@ -350,7 +434,37 @@ onBeforeUnmount(() => {
       class="avatar-stage"
       title="按住拖动移动窗口"
       @pointerdown="startDragging"
-    />
+    >
+      <template v-for="decor in decorations" :key="decor.id">
+        <img
+          v-if="decor.kind === 'image'"
+          v-show="decor.enabled"
+          class="avatar-decor"
+          :src="decor.src"
+          :alt="decor.name"
+          :style="decorStyle(decor)"
+          draggable="false"
+        />
+        <video
+          v-else-if="decor.kind === 'video'"
+          v-show="decor.enabled"
+          class="avatar-decor"
+          :src="decor.src"
+          autoplay
+          muted
+          loop
+          playsinline
+          :style="decorStyle(decor)"
+        />
+        <canvas
+          v-else
+          v-show="decor.enabled"
+          class="avatar-decor"
+          :data-decor-id="decor.id"
+          :style="decorStyle(decor)"
+        />
+      </template>
+    </div>
 
     <div v-if="loadStatus !== 'ready'" class="avatar-overlay">
       <strong v-if="loadStatus === 'loading'">正在加载 Live2D 皮肤…</strong>
