@@ -119,6 +119,22 @@ video.stage-preview-decor {
   user-select: none;
 }
 
+/* 功能插件：未注册插件的占位提示 */
+.stage-preview-plugin-missing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  border: 1px dashed rgba(255, 255, 255, 0.5);
+  border-radius: 6px;
+  background: rgba(30, 34, 50, 0.5);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 2.4cqh;
+  pointer-events: none;
+  user-select: none;
+}
+
 /* 拖动时的居中对齐参考线 */
 .sp-guide {
   position: absolute;

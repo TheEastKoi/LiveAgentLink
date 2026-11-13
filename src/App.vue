@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, provide, reactive, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { Window } from "@tauri-apps/api/window";
 
@@ -26,9 +26,16 @@ import {
   triggerMotion,
   type AvatarDecoration,
   type AvatarStageConfig,
+  type DecorationScene,
   type Live2dLinkage,
 } from "./avatar/link";
 import StagePreview from "./avatar/StagePreview.vue";
+// 功能插件注册：import 即完成全部插件注册（pluginRegistry）
+import "./avatar/plugins";
+import { applySkin, defaultSkinIdOf, pluginRegistry } from "./avatar/plugins/registry";
+import type { AvatarPlugin } from "./avatar/plugins/registry";
+import { dispatchGiftChoreography, mainFeed, pluginFeedKey, pushDanmaku } from "./avatar/plugins/feed";
+import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import GamesPanel from "./live-assistant/GamesPanel.vue";
@@ -110,10 +117,11 @@ const rootInput = ref("");
 const selectingSkin = ref("");
 const linkageDraft = reactive<Live2dLinkage>({
   mouthSync: true,
+  dispatchMode: "mechanical",
   aiReplyExpression: "",
-  aiReplyMotion: "",
   eventExpressions: {},
-  eventMotions: {},
+  decorationScenes: [],
+  activeSceneId: "",
   decorations: [],
   modelView: null,
   windowSize: null,
@@ -178,6 +186,9 @@ const speechQueue = new SpeechQueue({
     }
   },
   onError: (message) => addLog("error", "播报失败", message),
+  onMouth: (value) => {
+    void emit("avatar-tts-mouth", value);
+  },
 });
 
 const ruleDialogVisible = ref(false);
@@ -193,6 +204,7 @@ const ruleDraft = ref<TriggerRule>({
 });
 let unlistenAvatarVisibility: UnlistenFn | undefined;
 let unlistenAvatarSize: UnlistenFn | undefined;
+let unlistenAvatarStageRequest: UnlistenFn | undefined;
 
 function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
   logs.value.unshift({
@@ -235,6 +247,9 @@ async function sendSimulatedEvent(): Promise<void> {
     addLog("event", eventTypeLabels.value[event.eventType], `${event.nick} · ${describeEvent(event)}`);
     const expressionKey = { enter: "member", follow: "follow", gift: "gift" }[event.eventType as string];
     if (expressionKey) void fireEventExpression(expressionKey);
+    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
+    if (event.eventType === "danmu" && event.content) void pushDanmaku(event.nick, event.content);
+    if (event.eventType === "gift" && event.giftName) void dispatchGiftChoreography(event.giftName);
     if (!settings.value.enabled) {
       addLog("event", "全局总开关已关闭", "事件已记录，规则与动作未执行");
     } else if (result.matchedRules.length > 0) {
@@ -325,6 +340,43 @@ async function hideAvatarWindow(): Promise<void> {
 
 function syncLinkageDraft(): void {
   Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage));
+}
+
+/** 切换装扮场景：当前装扮改为指向目标场景的数组（共享引用），后续编辑直接落在该场景里 */
+function switchScene(id: string): void {
+  const scene = linkageDraft.decorationScenes.find((item) => item.id === id);
+  if (!scene || scene.id === linkageDraft.activeSceneId) return;
+  linkageDraft.activeSceneId = scene.id;
+  linkageDraft.decorations = scene.decorations;
+  selectedDecorId.value = "";
+  saveLinkage();
+}
+
+function addScene(): void {
+  if (linkageDraft.decorationScenes.length >= 10) {
+    ElMessage.warning("最多 10 个场景");
+    return;
+  }
+  const scene: DecorationScene = {
+    id: `scene-${newId()}`,
+    name: `场景${linkageDraft.decorationScenes.length + 1}`,
+    decorations: [],
+  };
+  linkageDraft.decorationScenes.push(scene);
+  switchScene(scene.id);
+}
+
+function deleteScene(id: string): void {
+  const scenes = linkageDraft.decorationScenes;
+  if (scenes.length <= 1) {
+    ElMessage.warning("至少保留一个场景");
+    return;
+  }
+  const index = scenes.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  scenes.splice(index, 1);
+  if (linkageDraft.activeSceneId === id) switchScene(scenes[0].id);
+  else saveLinkage();
 }
 
 async function refreshLive2d(): Promise<void> {
@@ -665,7 +717,7 @@ function effectIconSvg(effectId: string): string {
 /** 背景 ⇄ 贴图 角色切换：背景强制铺满并沉到最底层；转回贴图给一个居中的默认尺寸 */
 function toggleDecorRole(id: string): void {
   const decor = linkageDraft.decorations.find((item) => item.id === id);
-  if (!decor || decor.kind === "effect" || decor.kind === "text") return;
+  if (!decor || decor.kind === "effect" || decor.kind === "text" || decor.kind === "plugin") return;
   if (decor.role === "background") {
     decor.role = "overlay";
     decor.x = 20;
@@ -783,47 +835,6 @@ function setDecorSize(decor: AvatarDecoration, value: number): void {
 const textDraft = ref("");
 const textColorDraft = ref("#ffd75e");
 
-/** 艺术字可选字体：常规（系统内置）+ 艺术（打包在 public/fonts，均免费商用） */
-const TEXT_FONTS: { label: string; value: string; group: string }[] = [
-  { label: "微软雅黑", value: '"Microsoft YaHei", sans-serif', group: "常规" },
-  { label: "黑体", value: "SimHei, sans-serif", group: "常规" },
-  { label: "宋体", value: "SimSun, serif", group: "常规" },
-  { label: "楷体", value: "KaiTi, serif", group: "常规" },
-  { label: "仿宋", value: "FangSong, serif", group: "常规" },
-  { label: "等线", value: "DengXian, sans-serif", group: "常规" },
-  { label: "幼圆", value: "YouYuan, sans-serif", group: "常规" },
-  {
-    label: "站酷快乐体",
-    value: '"ZCOOL KuaiLe", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-  {
-    label: "站酷高端黑",
-    value: '"ZCOOL GaoDuanHei", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-  {
-    label: "庞门正道标题体",
-    value: '"PangMenZhengDao", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-  {
-    label: "优设标题黑",
-    value: '"YouSheBiaoTiHei", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-  {
-    label: "沐瑶软笔手写",
-    value: '"MuyaoSoftbrush", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-  {
-    label: "悠然小楷",
-    value: '"YouranXiaokai", "Microsoft YaHei", sans-serif',
-    group: "艺术",
-  },
-];
-
 const textFontGroups = computed(() => {
   const groups: { label: string; items: typeof TEXT_FONTS }[] = [];
   for (const font of TEXT_FONTS) {
@@ -878,6 +889,88 @@ function setDecorText(decor: AvatarDecoration, value: string): void {
   saveLinkage();
 }
 
+/** 装扮台预览的插件数据源：直播事件写入 mainFeed，预览画布与皮套窗口（经事件同步）共用同一 inject key */
+provide(pluginFeedKey, mainFeed);
+
+/** ---------- 功能插件 ---------- */
+
+/** 功能插件折叠面板展开态 */
+const pluginsPanelOpen = ref(true);
+/** 已注册插件列表（注册表驱动，新增插件自动出现在面板里） */
+const pluginList: AvatarPlugin[] = pluginRegistry.list();
+
+/** 左侧插件按钮：加入画布，几何与默认配置取自插件注册表 */
+function addPluginDecor(pluginId: string): void {
+  const plugin = pluginRegistry.get(pluginId);
+  if (!plugin) {
+    ElMessage.error(`未知插件：${pluginId}`);
+    return;
+  }
+  const geometry = plugin.defaultGeometry();
+  linkageDraft.decorations.push({
+    id: newId(),
+    kind: "plugin",
+    name: plugin.label,
+    src: "",
+    effect: "",
+    text: "",
+    color: "#ffffff",
+    fontSize: 8,
+    fontFamily: "",
+    strokeColor: "",
+    strokeWidth: 0,
+    bold: false,
+    role: "overlay",
+    x: geometry.x,
+    y: geometry.y,
+    width: geometry.width,
+    height: geometry.height,
+    zIndex: geometry.zIndex,
+    opacity: 100,
+    rotation: 0,
+    enabled: true,
+    pluginId: plugin.id,
+    pluginConfig: plugin.defaultConfig(),
+    skinId: defaultSkinIdOf(plugin),
+  });
+  saveLinkage();
+  ElMessage.success(`已添加插件「${plugin.label}」，可在画布上拖动调整位置`);
+}
+
+/** 元素列表里插件图标的镂空 SVG */
+function pluginIconSvg(pluginId: string): string {
+  const plugin = pluginRegistry.get(pluginId);
+  if (!plugin) return "";
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${plugin.icon}</svg>`;
+}
+
+function pluginColor(pluginId: string): string {
+  return pluginRegistry.get(pluginId)?.color ?? "#8790a5";
+}
+
+/** 选中的插件元素对应的注册表条目（属性面板渲染它的专属配置编辑器） */
+const selectedPlugin = computed<AvatarPlugin | null>(() =>
+  selectedDecor.value?.kind === "plugin"
+    ? pluginRegistry.get(selectedDecor.value.pluginId ?? "") ?? null
+    : null,
+);
+
+/** 换肤 = 应用皮肤的外观预设包（应用后仍可在外观编辑器里逐项微调） */
+function onPluginSkinChange(decor: AvatarDecoration, skinId: string): void {
+  decor.skinId = skinId;
+  const skin = pluginRegistry.get(decor.pluginId ?? "")?.skins.find((item) => item.id === skinId);
+  if (skin && decor.pluginConfig) {
+    decor.pluginConfig = { ...decor.pluginConfig, appearance: applySkin(skin) };
+  }
+  saveLinkage();
+}
+
+/** 插件配置面板整体替换 pluginConfig（含外观） */
+function onPluginPanelUpdate(decor: AvatarDecoration, config: Record<string, unknown>): void {
+  decor.pluginConfig = config;
+  saveLinkage();
+}
+
 async function previewExpression(name: string): Promise<void> {
   await triggerExpression(name, true);
 }
@@ -886,12 +979,11 @@ async function previewMotion(rel: string): Promise<void> {
   await triggerMotion(stemOf(rel));
 }
 
-/** 联动下拉选择后立即触发一次，让皮套窗口和预览窗口都能现场看到效果 */
-function linkagePick(kind: "expression" | "motion", value: string): void {
+/** 联动下拉选择后立即触发一次，让皮套窗口和预览窗口都能现场看到效果；编排区按互动触发处理（表情自动淡回默认） */
+function linkagePick(value: string): void {
   saveLinkage();
   if (!value) return;
-  if (kind === "expression") void triggerExpression(value, true);
-  else void triggerMotion(value);
+  void triggerExpression(value, true, true);
 }
 
 function openRuleDialog(rule?: TriggerRule): void {
@@ -1008,12 +1100,17 @@ onMounted(async () => {
     "avatar-window-size",
     (event) => onAvatarWindowSize(event.payload),
   );
+  // 皮套窗口（创建/获得焦点时）请求补推：它可能在隐藏期间错过配置更新事件，按当前草稿立即同步
+  unlistenAvatarStageRequest = await listen("avatar-stage-request", () => {
+    void pushStageConfig(currentStageConfig());
+  });
 });
 
 onBeforeUnmount(() => {
   speechQueue.stop();
   unlistenAvatarVisibility?.();
   unlistenAvatarSize?.();
+  unlistenAvatarStageRequest?.();
 });
 </script>
 
@@ -1534,27 +1631,216 @@ onBeforeUnmount(() => {
                 <p>把包含 .model3.json 的皮肤文件夹放进上面的根目录，然后重新扫描</p>
               </div>
 
-              <div class="decor-section">
-                <div class="decor-header">
-                  <div>
-                    <strong>直播间装扮</strong>
-                  </div>
-                  <input
-                    ref="decorationFileInput"
-                    type="file"
-                    accept="image/*"
-                    hidden
-                    @change="onDecorationFileChange"
-                  />
-                  <input
-                    ref="videoFileInput"
-                    type="file"
-                    accept="video/mp4,video/webm"
-                    hidden
-                    @change="onDecorationVideoChange"
-                  />
+            </div>
+          </section>
+        </div>
+        </div>
+        <div v-show="live2dSection !== 'skin'">
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">AI 与直播联动</h2>
+                <p class="panel-subtitle">
+                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
+                </p>
+              </div>
+              <span class="soft-badge">已生效于皮套窗口</span>
+            </div>
+            <div class="panel-body">
+              <div class="linkage-row">
+                <div>
+                  <strong>说话时同步口型</strong>
+                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
                 </div>
-                <div class="decor-studio">
+                <el-switch
+                  v-model="linkageDraft.mouthSync"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>表情调度模式</strong>
+                  <p class="field-help">机械式 = 事件映射表情自动触发；AI 全接管 = AI 自主表情动作调度（上线后生效）。两者互斥，动作播完自动恢复、表情自动回默认</p>
+                </div>
+                <el-radio-group
+                  v-model="linkageDraft.dispatchMode"
+                  @change="saveLinkage"
+                >
+                  <el-radio-button value="mechanical">机械调度</el-radio-button>
+                  <el-radio-button value="ai">AI 全接管</el-radio-button>
+                </el-radio-group>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>AI 回复反应</strong>
+                  <p class="field-help">AI 生成回复时触发一次映射的表情</p>
+                </div>
+                <el-select
+                  v-model="linkageDraft.aiReplyExpression"
+                  @change="linkagePick(linkageDraft.aiReplyExpression)"
+                  class="linkage-select"
+                  placeholder="表情"
+                  :disabled="!currentModel || linkageDraft.dispatchMode !== 'mechanical'"
+                >
+                  <el-option value="" label="表情 · 不触发" />
+                  <el-option
+                    v-for="name in expressionOptions"
+                    :key="name"
+                    :value="name"
+                    :label="name"
+                  />
+                </el-select>
+              </div>
+              <div
+                v-for="row in eventExpressionRows"
+                :key="row.key"
+                class="linkage-row"
+              >
+                <div>
+                  <strong>{{ row.label }}</strong>
+                </div>
+                <el-select
+                  v-model="linkageDraft.eventExpressions[row.key]"
+                  @change="linkagePick(linkageDraft.eventExpressions[row.key] || '')"
+                  class="linkage-select"
+                  placeholder="表情"
+                  :disabled="!currentModel || linkageDraft.dispatchMode !== 'mechanical'"
+                >
+                  <el-option value="" label="表情 · 不触发" />
+                  <el-option
+                    v-for="name in expressionOptions"
+                    :key="name"
+                    :value="name"
+                    :label="name"
+                  />
+                </el-select>
+              </div>
+              <p class="field-help">
+                皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
+              </p>
+            </div>
+          </section>
+        </div>
+        <div class="live2d-grid">
+          <div class="live2d-games-slot"><GamesPanel /></div>
+        </div>
+        </div>
+        <div v-show="live2dSection === 'skin'">
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">动作与表情</h2>
+                <p class="panel-subtitle">
+                  {{ currentModel ? `当前皮肤：${currentModel.name}` : "先在上方选择一个皮肤" }}
+                </p>
+              </div>
+              <el-button
+                size="small"
+                text
+                :disabled="!currentModel"
+                @click="resetExpression"
+                >重置表情</el-button
+              >
+            </div>
+            <div class="panel-body">
+              <template v-if="currentModel">
+                <label class="form-label">表情（{{ currentModel.expressions.length }}）</label>
+                <div class="chip-group">
+                  <button
+                    v-for="rel in currentModel.expressions"
+                    :key="rel"
+                    type="button"
+                    class="action-chip"
+                    @click="previewExpression(stemOf(rel))"
+                  >
+                    {{ stemOf(rel) }}
+                  </button>
+                  <span
+                    v-if="!currentModel.expressions.length"
+                    class="field-help"
+                    >该皮肤没有表情文件（.exp3.json）</span
+                  >
+                </div>
+                <label class="form-label chip-gap">动作（{{ currentModel.motions.length }}）</label>
+                <div class="chip-group">
+                  <button
+                    v-for="rel in currentModel.motions"
+                    :key="rel"
+                    type="button"
+                    class="action-chip motion"
+                    @click="previewMotion(rel)"
+                  >
+                    {{ stemOf(rel) }}
+                  </button>
+                  <span v-if="!currentModel.motions.length" class="field-help"
+                    >该皮肤没有动作文件（.motion3.json）</span
+                  >
+                </div>
+              </template>
+              <div v-else class="empty-state compact">
+                <strong>未选择皮肤</strong>
+                <p>选择皮肤后即可在这里点按预览每个表情和动作</p>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">直播间装扮</h2>
+                <p class="panel-subtitle">按场景管理皮套窗口的装扮元素，修改自动保存</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <input
+                ref="decorationFileInput"
+                type="file"
+                accept="image/*"
+                hidden
+                @change="onDecorationFileChange"
+              />
+              <input
+                ref="videoFileInput"
+                type="file"
+                accept="video/mp4,video/webm"
+                hidden
+                @change="onDecorationVideoChange"
+              />
+              <!-- 场景预设：每个场景独立保存一套装扮，点击切换，改动自动存入当前场景；启动时恢复第一位场景 -->
+              <div class="decor-scene-bar">
+                <div class="decor-scene-tabs">
+                  <button
+                    v-for="scene in linkageDraft.decorationScenes"
+                    :key="scene.id"
+                    type="button"
+                    class="decor-scene-tab"
+                    :class="{ active: scene.id === linkageDraft.activeSceneId }"
+                    @click="switchScene(scene.id)"
+                  >
+                    {{ scene.name }}
+                    <span
+                      v-if="linkageDraft.decorationScenes.length > 1"
+                      class="decor-scene-del"
+                      title="删除该场景"
+                      @click.stop="deleteScene(scene.id)"
+                      >×</span
+                    >
+                  </button>
+                  <button
+                    type="button"
+                    class="decor-scene-add"
+                    :disabled="linkageDraft.decorationScenes.length >= 10"
+                    @click="addScene"
+                  >
+                    ＋ 新增场景
+                  </button>
+                </div>
+                <p class="field-help">每个场景独立保存整套装扮，点击切换；当前场景的改动自动保存进该场景，重新打开软件时恢复第一个场景</p>
+              </div>
+              <div class="decor-studio">
                   <!-- 左栏：添加元素 + 展示比例配置 -->
                   <div class="decor-studio-left">
                     <div class="decor-add-card">
@@ -1630,6 +1916,36 @@ onBeforeUnmount(() => {
                           @click="toggleEffect(fx.id)"
                         >
                           {{ fx.label }}
+                        </button>
+                      </div>
+                    </div>
+                    <!-- 功能插件：注册表驱动，新增插件只需在 plugins/index.ts 注册 -->
+                    <div class="decor-add-card">
+                      <button
+                        type="button"
+                        class="decor-add-btn"
+                        @click="pluginsPanelOpen = !pluginsPanelOpen"
+                      >
+                        <span class="decor-add-icon">＋</span>功能插件
+                        <span
+                          class="decor-plugin-caret"
+                          :class="{ open: pluginsPanelOpen }"
+                        >▾</span>
+                      </button>
+                      <div v-if="pluginsPanelOpen" class="decor-plugin-grid">
+                        <button
+                          v-for="plugin in pluginList"
+                          :key="plugin.id"
+                          type="button"
+                          class="decor-plugin-chip"
+                          :style="{ '--fx-color': plugin.color }"
+                          @click="addPluginDecor(plugin.id)"
+                        >
+                          <span
+                            class="decor-plugin-chip-icon"
+                            v-html="pluginIconSvg(plugin.id)"
+                          />
+                          {{ plugin.label }}
                         </button>
                       </div>
                     </div>
@@ -1810,6 +2126,12 @@ onBeforeUnmount(() => {
                             v-html="effectIconSvg(decor.effect)"
                           />
                           <span
+                            v-else-if="decor.kind === 'plugin'"
+                            class="decor-thumb decor-thumb-effect"
+                            :style="{ color: pluginColor(decor.pluginId ?? '') }"
+                            v-html="pluginIconSvg(decor.pluginId ?? '')"
+                          />
+                          <span
                             v-else
                             class="decor-thumb decor-thumb-text"
                             :style="{ color: decor.color }"
@@ -1841,7 +2163,7 @@ onBeforeUnmount(() => {
                             >下移</el-button
                           >
                           <el-button
-                            v-if="decor.kind !== 'effect'"
+                            v-if="decor.kind !== 'effect' && decor.kind !== 'plugin'"
                             size="small"
                             text
                             @click="toggleDecorRole(decor.id)"
@@ -2047,6 +2369,33 @@ onBeforeUnmount(() => {
                           </div>
                         </template>
                       </template>
+                      <template v-if="selectedDecor.kind === 'plugin'">
+                        <div class="decor-prop-row">
+                          <span class="decor-label">皮肤</span>
+                          <el-select
+                            v-model="selectedDecor.skinId"
+                            size="small"
+                            style="flex: 1"
+                            @change="onPluginSkinChange(selectedDecor, selectedDecor.skinId ?? '')"
+                          >
+                            <el-option
+                              v-for="skin in pluginRegistry.get(selectedDecor.pluginId ?? '')?.skins ?? []"
+                              :key="skin.id"
+                              :label="skin.label"
+                              :value="skin.id"
+                            />
+                          </el-select>
+                        </div>
+                        <!-- 插件专属配置编辑器（注册表 Panel，含外观编辑） -->
+                        <component
+                          :is="selectedPlugin?.Panel"
+                          v-if="selectedPlugin?.Panel"
+                          :config="selectedDecor.pluginConfig ?? {}"
+                          :motions="motionOptions"
+                          :expressions="expressionOptions"
+                          @update="onPluginPanelUpdate(selectedDecor, $event)"
+                        />
+                      </template>
                       <div class="decor-prop-row">
                         <span class="decor-label">透明度</span>
                         <el-slider
@@ -2170,180 +2519,6 @@ onBeforeUnmount(() => {
                     <div v-else class="decor-props-empty">在画布或元素列表中选择一个元素</div>
                   </div>
                 </div>
-              </div>
-            </div>
-          </section>
-        </div>
-        </div>
-        <div v-show="live2dSection !== 'skin'">
-        <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">AI 与直播联动</h2>
-                <p class="panel-subtitle">
-                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
-                </p>
-              </div>
-              <span class="soft-badge">已生效于皮套窗口</span>
-            </div>
-            <div class="panel-body">
-              <div class="linkage-row">
-                <div>
-                  <strong>说话时同步口型</strong>
-                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
-                </div>
-                <el-switch
-                  v-model="linkageDraft.mouthSync"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>AI 回复反应</strong>
-                  <p class="field-help">AI 生成回复时触发一次映射的表情和动作</p>
-                </div>
-                <div class="linkage-pair">
-                  <el-select
-                    v-model="linkageDraft.aiReplyExpression"
-                    @change="linkagePick('expression', linkageDraft.aiReplyExpression)"
-                    class="linkage-select"
-                    placeholder="表情"
-                    :disabled="!currentModel"
-                  >
-                    <el-option value="" label="表情 · 不触发" />
-                    <el-option
-                      v-for="name in expressionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                  <el-select
-                    v-model="linkageDraft.aiReplyMotion"
-                    @change="linkagePick('motion', linkageDraft.aiReplyMotion)"
-                    class="linkage-select"
-                    placeholder="动作"
-                    :disabled="!currentModel"
-                  >
-                    <el-option value="" label="动作 · 不触发" />
-                    <el-option
-                      v-for="name in motionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                </div>
-              </div>
-              <div
-                v-for="row in eventExpressionRows"
-                :key="row.key"
-                class="linkage-row"
-              >
-                <div>
-                  <strong>{{ row.label }}</strong>
-                </div>
-                <div class="linkage-pair">
-                  <el-select
-                    v-model="linkageDraft.eventExpressions[row.key]"
-                    @change="linkagePick('expression', linkageDraft.eventExpressions[row.key] || '')"
-                    class="linkage-select"
-                    placeholder="表情"
-                    :disabled="!currentModel"
-                  >
-                    <el-option value="" label="表情 · 不触发" />
-                    <el-option
-                      v-for="name in expressionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                  <el-select
-                    v-model="linkageDraft.eventMotions[row.key]"
-                    @change="linkagePick('motion', linkageDraft.eventMotions[row.key] || '')"
-                    class="linkage-select"
-                    placeholder="动作"
-                    :disabled="!currentModel"
-                  >
-                    <el-option value="" label="动作 · 不触发" />
-                    <el-option
-                      v-for="name in motionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                </div>
-              </div>
-              <p class="field-help">
-                皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
-              </p>
-            </div>
-          </section>
-        </div>
-        <div class="live2d-grid">
-          <div class="live2d-games-slot"><GamesPanel /></div>
-        </div>
-        </div>
-        <div v-show="live2dSection === 'skin'">
-        <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">动作与表情</h2>
-                <p class="panel-subtitle">
-                  {{ currentModel ? `当前皮肤：${currentModel.name}` : "先在上方选择一个皮肤" }}
-                </p>
-              </div>
-              <el-button
-                size="small"
-                text
-                :disabled="!currentModel"
-                @click="resetExpression"
-                >重置表情</el-button
-              >
-            </div>
-            <div class="panel-body">
-              <template v-if="currentModel">
-                <label class="form-label">表情（{{ currentModel.expressions.length }}）</label>
-                <div class="chip-group">
-                  <button
-                    v-for="rel in currentModel.expressions"
-                    :key="rel"
-                    type="button"
-                    class="action-chip"
-                    @click="previewExpression(stemOf(rel))"
-                  >
-                    {{ stemOf(rel) }}
-                  </button>
-                  <span
-                    v-if="!currentModel.expressions.length"
-                    class="field-help"
-                    >该皮肤没有表情文件（.exp3.json）</span
-                  >
-                </div>
-                <label class="form-label chip-gap">动作（{{ currentModel.motions.length }}）</label>
-                <div class="chip-group">
-                  <button
-                    v-for="rel in currentModel.motions"
-                    :key="rel"
-                    type="button"
-                    class="action-chip motion"
-                    @click="previewMotion(rel)"
-                  >
-                    {{ stemOf(rel) }}
-                  </button>
-                  <span v-if="!currentModel.motions.length" class="field-help"
-                    >该皮肤没有动作文件（.motion3.json）</span
-                  >
-                </div>
-              </template>
-              <div v-else class="empty-state compact">
-                <strong>未选择皮肤</strong>
-                <p>选择皮肤后即可在这里点按预览每个表情和动作</p>
-              </div>
             </div>
           </section>
         </div>

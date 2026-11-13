@@ -1283,12 +1283,6 @@ button {
 /* 直播间装扮：皮套窗口装饰图层管理 */
 /* 浅色主题：白卡 + 品牌蓝点缀，与全局 --panel/--border/--brand 一致 */
 
-.decor-section {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-
 .decor-header {
   display: flex;
   align-items: center;
@@ -1299,6 +1293,87 @@ button {
 .decor-header strong {
   color: #35415d;
   font-size: 12px;
+}
+
+/* 场景预设栏：场景页签 + 新增 */
+.decor-scene-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.decor-scene-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.decor-scene-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  color: #4a5670;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.decor-scene-tab:hover {
+  border-color: #b9c3f5;
+  color: var(--brand);
+}
+
+.decor-scene-tab.active {
+  border-color: var(--brand);
+  background: #eef0fd;
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.decor-scene-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  color: #9aa3bb;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.decor-scene-del:hover {
+  background: #fbe3e3;
+  color: #d84a4a;
+}
+
+.decor-scene-add {
+  padding: 6px 12px;
+  border: 1px dashed #b9c3f5;
+  border-radius: 999px;
+  background: transparent;
+  color: #4a56b8;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.decor-scene-add:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: #eef0fd;
+}
+
+.decor-scene-add:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* 三栏：左添加/比例 · 中画布 · 右元素/属性 */
@@ -1425,6 +1500,63 @@ button {
   background: color-mix(in srgb, var(--fx-color) 14%, #ffffff);
   color: #35415d;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--fx-color) 16%, transparent);
+}
+
+/* 功能插件：折叠面板里的插件按钮（注册表驱动） */
+.decor-plugin-caret {
+  margin-left: auto;
+  color: #8790a5;
+  font-size: 10px;
+  transition: transform 150ms ease;
+}
+
+.decor-plugin-caret.open {
+  transform: rotate(180deg);
+}
+
+.decor-plugin-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.decor-plugin-chip {
+  --fx-color: #5b6ee8;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #f7f8fc;
+  color: #6b7488;
+  cursor: pointer;
+  font-size: 10px;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.decor-plugin-chip:hover {
+  border-color: color-mix(in srgb, var(--fx-color) 55%, transparent);
+  background: color-mix(in srgb, var(--fx-color) 10%, #ffffff);
+  color: #35415d;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fx-color) 14%, transparent);
+}
+
+.decor-plugin-chip-icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  color: var(--fx-color);
+}
+
+.decor-plugin-chip-icon svg {
+  width: 100%;
+  height: 100%;
 }
 
 .decor-panel-title {

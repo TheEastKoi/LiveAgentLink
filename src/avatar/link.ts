@@ -7,15 +7,21 @@ import type { Live2dModelInfo, Live2dUiState } from "../types";
 export interface Live2dLinkage {
   /** TTS 播报时同步口型 */
   mouthSync: boolean;
+  /**
+   * 表情调度模式（互斥二选一）：
+   * mechanical = 机械式（事件映射 + AI 回复映射的表情自动触发）；
+   * ai = AI 全接管（AI 自主表情动作调度系统，上线后生效）
+   */
+  dispatchMode: "mechanical" | "ai";
   /** AI 生成回复时触发的表情（表情文件名去后缀，空为不触发） */
   aiReplyExpression: string;
-  /** AI 生成回复时触发的动作（动作文件名去后缀，空为不触发） */
-  aiReplyMotion: string;
   /** 直播事件 → 表情映射（member / follow / gift / like / chat，空为不触发） */
   eventExpressions: Record<string, string>;
-  /** 直播事件 → 动作映射（member / follow / gift / like / chat，空为不触发） */
-  eventMotions: Record<string, string>;
-  /** 直播间装扮图层（皮套窗口内的装饰元素：背景图、贴图、视频、动效） */
+  /** 直播间装扮场景预设：每个场景独立保存一套装扮元素，首位场景为启动默认 */
+  decorationScenes: DecorationScene[];
+  /** 当前激活的场景 id（运行期状态；每次打开软件都会恢复到第一位场景） */
+  activeSceneId: string;
+  /** 直播间装扮图层（= 当前激活场景的 decorations，共享同一数组引用） */
   decorations: AvatarDecoration[];
   /** 角色手动视图：null = 自动适配窗口；x=水平位置%(50 居中)，y=相对自动位置的垂直偏移%（正向下），scale=相对自动缩放%(100=自动大小) */
   modelView: ModelView | null;
@@ -28,6 +34,14 @@ export interface ModelView {
   x: number;
   y: number;
   scale: number;
+}
+
+/** 直播间装扮场景预设 */
+export interface DecorationScene {
+  id: string;
+  name: string;
+  /** 该场景保存的整套装扮元素 */
+  decorations: AvatarDecoration[];
 }
 
 /** 皮套窗口逻辑尺寸 */
@@ -69,8 +83,8 @@ export function normalizeWindowSize(raw: unknown): WindowSize | null {
 /** 直播间装扮图层：位置与尺寸均为相对皮套窗口的百分比，窗口缩放时自动跟随 */
 export interface AvatarDecoration {
   id: string;
-  /** image=静态图片 / video=视频背景 / effect=内置粒子动效 / text=艺术字 */
-  kind: "image" | "video" | "effect" | "text";
+  /** image=静态图片 / video=视频背景 / effect=内置粒子动效 / text=艺术字 / plugin=功能插件 */
+  kind: "image" | "video" | "effect" | "text" | "plugin";
   /** 展示名（默认取文件名、动效名或文字内容） */
   name: string;
   /** 图片/视频内容（dataURL，跨 webview 可直接渲染并随配置持久化）；effect/text 为空串 */
@@ -91,6 +105,12 @@ export interface AvatarDecoration {
   strokeWidth: number;
   /** text 类型：是否加粗 */
   bold: boolean;
+  /** plugin 类型：插件唯一标识（见 plugins/registry.ts，未注册时画布显示占位提示） */
+  pluginId?: string;
+  /** plugin 类型：插件专属配置数据 */
+  pluginConfig?: Record<string, unknown>;
+  /** plugin 类型：当前使用的皮肤 id（插件注册表 skins 之一） */
+  skinId?: string;
   /** 图片/视频的角色：background=背景（强制铺满、锁定位置尺寸）/ overlay=贴图（可自由编辑）；text 固定 overlay */
   role: "background" | "overlay";
   /** 左上角位置（0-100，占窗口宽高百分比）；text 为文字块左上角 */
@@ -118,7 +138,7 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
     .map((item, index) => {
       const role = item.role === "background" ? "background" : "overlay";
       const kind: AvatarDecoration["kind"] =
-        item.kind === "video" || item.kind === "effect" || item.kind === "text"
+        item.kind === "video" || item.kind === "effect" || item.kind === "text" || item.kind === "plugin"
           ? item.kind
           : "image";
       const color = typeof item.color === "string" && /^#[0-9a-fA-F]{6}$/.test(item.color)
@@ -131,7 +151,7 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
       return {
         id: typeof item.id === "string" && item.id ? item.id : `decor-${Date.now()}-${index}`,
         kind,
-        role: (kind === "text" ? "overlay" : role) as AvatarDecoration["role"],
+        role: (kind === "text" || kind === "plugin" ? "overlay" : role) as AvatarDecoration["role"],
         name: typeof item.name === "string" && item.name ? item.name : `图层 ${index + 1}`,
         src: item.src as string,
         effect: typeof item.effect === "string" ? item.effect : "",
@@ -145,6 +165,13 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
         strokeColor,
         strokeWidth: clampNum(item.strokeWidth, 0, 12, 0),
         bold: item.bold === true,
+        pluginId:
+          kind === "plugin" && typeof item.pluginId === "string" ? item.pluginId : "",
+        pluginConfig:
+          kind === "plugin" && item.pluginConfig && typeof item.pluginConfig === "object"
+            ? { ...item.pluginConfig }
+            : {},
+        skinId: kind === "plugin" && typeof item.skinId === "string" ? item.skinId : "",
         x: clampPercent(item.x, 0),
         y: clampPercent(item.y, 0),
         width: clampPercent(item.width, 100),
@@ -180,15 +207,40 @@ export const live2dStore = reactive({
   loading: false,
 });
 
+/** 场景预设规范化：无场景配置时默认 3 个空场景；旧版顶层 decorations 迁移进场景一 */
+export function normalizeScenes(raw: unknown, legacyDecorations: unknown): DecorationScene[] {
+  if (Array.isArray(raw) && raw.length) {
+    const scenes = raw
+      .filter((item): item is Partial<DecorationScene> => !!item && typeof item === "object")
+      .map((item, index) => ({
+        id: typeof item.id === "string" && item.id ? item.id : `scene-${Date.now()}-${index}`,
+        name: typeof item.name === "string" && item.name ? item.name : `场景${index + 1}`,
+        decorations: normalizeDecorations(item.decorations),
+      }));
+    if (scenes.length) return scenes;
+  }
+  return [
+    { id: `scene-${Date.now()}-1`, name: "场景一", decorations: normalizeDecorations(legacyDecorations) },
+    { id: `scene-${Date.now()}-2`, name: "场景二", decorations: [] },
+    { id: `scene-${Date.now()}-3`, name: "场景三", decorations: [] },
+  ];
+}
+
 export function normalizeLinkage(raw: unknown): Live2dLinkage {
   const value = (raw ?? {}) as Partial<Live2dLinkage>;
+  const scenes = normalizeScenes(value.decorationScenes, value.decorations);
   return {
     mouthSync: value.mouthSync !== false,
+    // 旧版双开关配置迁移：AI 自主开关曾开启过则视为 AI 接管
+    dispatchMode: value.dispatchMode === "ai" || (value as { aiAutoEnabled?: boolean }).aiAutoEnabled === true
+      ? "ai"
+      : "mechanical",
     aiReplyExpression: value.aiReplyExpression ?? "",
-    aiReplyMotion: value.aiReplyMotion ?? "",
     eventExpressions: { ...(value.eventExpressions ?? {}) },
-    eventMotions: { ...(value.eventMotions ?? {}) },
-    decorations: normalizeDecorations(value.decorations),
+    decorationScenes: scenes,
+    // 打开软件始终恢复第一位场景：当前装扮直接指向它的数组（共享引用，编辑实时落进场景）
+    activeSceneId: scenes[0]?.id ?? "",
+    decorations: scenes[0]?.decorations ?? [],
     modelView: normalizeModelView(value.modelView),
     windowSize: normalizeWindowSize(value.windowSize),
   };
@@ -233,23 +285,35 @@ export async function loadAvatarModel(id: string): Promise<void> {
   await emit("avatar-load-model", id);
 }
 
-/** 把最新舞台配置（图层 + 角色视图）推送到皮套窗口（窗口隐藏时事件可能丢失，显示窗口后需补推一次） */
+/**
+ * 通知皮套窗口舞台配置已更新。只发轻量脏标记、不携带配置本体——
+ * 跨 WebView 推送含 dataURL 的整包事件会被静默丢弃；皮套窗口收到标记后
+ * 主动拉取持久化配置（推轻量事件 + 拉取式同步）。
+ */
 export async function pushStageConfig(config: AvatarStageConfig): Promise<void> {
-  await emit("avatar-stage", config);
+  void config; // 保留签名兼容既有调用点；实际同步由皮套窗口主动拉取
+  await emit("avatar-stage-dirty");
 }
 
 let expressionGate = 0;
 
-export async function triggerExpression(name: string, force = false): Promise<void> {
+export interface AvatarExpressionEvent {
+  name: string;
+  /** true=直播互动触发，几秒后自动淡回默认表情；false=手动检查，常驻不还原 */
+  autoRevert: boolean;
+}
+
+/** 触发表情；autoRevert 仅直播互动触发时置 true（手动检查点了就常驻看效果） */
+export async function triggerExpression(name: string, force = false, autoRevert = false): Promise<void> {
   if (!name) return;
   const now = Date.now();
   if (!force && now - expressionGate < 2500) return;
   expressionGate = now;
-  await emit("avatar-expression", name);
+  await emit("avatar-expression", { name, autoRevert } satisfies AvatarExpressionEvent);
 }
 
 export async function resetExpression(): Promise<void> {
-  await emit("avatar-expression", "");
+  await emit("avatar-expression", { name: "", autoRevert: false } satisfies AvatarExpressionEvent);
 }
 
 export async function triggerMotion(group: string): Promise<void> {
@@ -281,16 +345,16 @@ export async function avatarSpeechEnded(): Promise<void> {
   await syncSpeaking();
 }
 
-/** 直播事件触发映射表情与动作（member / follow / gift / like / chat） */
+/** 直播事件触发映射表情（member / follow / gift / like / chat）：表情几秒后自动淡回默认；机械式动作联动已移除 */
 export async function fireEventExpression(eventType: string): Promise<void> {
   const linkage = currentLinkage();
-  if (linkage.eventExpressions[eventType]) await triggerExpression(linkage.eventExpressions[eventType]);
-  if (linkage.eventMotions[eventType]) await triggerMotion(linkage.eventMotions[eventType]);
+  if (linkage.dispatchMode !== "mechanical") return;
+  if (linkage.eventExpressions[eventType]) await triggerExpression(linkage.eventExpressions[eventType], false, true);
 }
 
-/** AI 生成回复时触发映射的表情与动作 */
+/** AI 生成回复时触发映射的表情 */
 export async function fireAiReplyExpression(): Promise<void> {
   const linkage = currentLinkage();
-  if (linkage.aiReplyExpression) await triggerExpression(linkage.aiReplyExpression, true);
-  if (linkage.aiReplyMotion) await triggerMotion(linkage.aiReplyMotion);
+  if (linkage.dispatchMode !== "mechanical") return;
+  if (linkage.aiReplyExpression) await triggerExpression(linkage.aiReplyExpression, true, true);
 }

@@ -4,12 +4,23 @@ interface SpeechCallbacks {
   onStart: (text: string) => void;
   onIdle: () => void;
   onError: (message: string) => void;
+  /**
+   * 实时口型能量（0~1），播放期间每帧回调。
+   * 来自 Web Audio 时域 RMS，与出声严格同源——杜绝「嘴先动/声先停」的假口型不同步。
+   */
+  onMouth?: (value: number) => void;
+}
+
+/** 两个播报队列（弹幕 + 助手回复）共用一路输出，单例避免多 AudioContext 抢设备 */
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext {
+  if (!sharedAudioCtx) sharedAudioCtx = new AudioContext();
+  return sharedAudioCtx;
 }
 
 export class SpeechQueue {
   private queue: string[] = [];
-  private audio: HTMLAudioElement | null = null;
-  private objectUrl: string | null = null;
   private cancelPlayback: (() => void) | null = null;
   private draining = false;
   private stopped = false;
@@ -48,12 +59,10 @@ export class SpeechQueue {
     this.queue = [];
     this.cancelPlayback?.();
     this.cancelPlayback = null;
-    this.audio?.pause();
-    this.audio = null;
-    this.revokeObjectUrl();
     this.draining = false;
     const waiters = this.resumeWaiters.splice(0);
     waiters.forEach((resolve) => resolve());
+    this.callbacks.onMouth?.(0);
     this.callbacks.onIdle();
   }
 
@@ -77,7 +86,7 @@ export class SpeechQueue {
         const result = await api.speakText(text);
         if (this.stopped || generation !== this.generation) break;
         this.callbacks.onStart(text);
-        await this.play(result.audioBase64, result.mimeType);
+        await this.play(result.audioBase64);
       } catch (error) {
         if (!this.stopped && generation === this.generation) {
           this.callbacks.onError(error instanceof Error ? error.message : String(error));
@@ -91,61 +100,90 @@ export class SpeechQueue {
     }
   }
 
-  private async play(audioBase64: string, mimeType: string): Promise<void> {
+  /**
+   * Web Audio 播放：BufferSource → AnalyserNode → 输出。
+   * 口型能量直接取自播放链路里的真实波形（RMS），与听到的声音同源同帧，
+   * 比 HTMLAudioElement 的 ended 事件驱动精确，也不受元素缓冲影响。
+   */
+  private async play(audioBase64: string): Promise<void> {
     const binary = atob(audioBase64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) {
       bytes[index] = binary.charCodeAt(index);
     }
-    // 合成服务偶发返回空音频：直接报错让上层重试，否则 Audio 不触发 ended/error，
-    // play() 永久挂起 → 口型停在「播报中」一直动
+    // 合成服务偶发返回空音频：直接报错让上层重试，否则播放永久挂起 → 口型停在「播报中」
     if (bytes.length === 0) {
       throw new Error("合成音频为空");
     }
-    this.objectUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-    const audio = new Audio(this.objectUrl);
-    this.audio = audio;
+    const ctx = getAudioContext();
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {
+        throw new Error("音频输出被系统阻止（AudioContext 未唤醒）");
+      });
+    }
+    // decodeAudioData 会 detach 传入的 buffer，必须传副本
+    const audioBuffer = await ctx.decodeAudioData(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+    );
 
-    // 看门狗：正常情况下 ended/error 会先到；个别环境音频放完却丢事件，
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    analyser.connect(ctx.destination);
+
+    const wave = new Float32Array(analyser.fftSize);
+    let pumping = true;
+    let raf = 0;
+    const pump = (): void => {
+      if (!pumping) return;
+      raf = window.requestAnimationFrame(pump);
+      analyser.getFloatTimeDomainData(wave);
+      let sum = 0;
+      for (let i = 0; i < wave.length; i += 1) sum += wave[i] * wave[i];
+      const rms = Math.sqrt(sum / wave.length);
+      // 语音 RMS 典型 0.05~0.3：去底噪后放大到 0~1
+      const value = Math.min(1, Math.max(0, (rms - 0.015) * 5));
+      this.callbacks.onMouth?.(value);
+    };
+    pump();
+
+    // 看门狗：正常情况下 onended 会先到；个别环境播放完却丢事件，
     // 按音频时长兜底放行，避免队列卡死、皮套嘴一直动
-    let watchdog = window.setTimeout(() => resolveOnce(), 120_000);
+    let watchdog = window.setTimeout(() => resolveOnce(), audioBuffer.duration * 1000 + 8_000);
     let settled = false;
     let resolveOnce: () => void = () => {};
     try {
-      await new Promise<void>((resolve, reject) => {
+      await new Promise<void>((resolve) => {
         resolveOnce = () => {
           if (settled) return;
           settled = true;
           resolve();
         };
-        const settleReject = (error: Error) => {
-          if (settled) return;
-          settled = true;
-          reject(error);
-        };
-        this.cancelPlayback = resolveOnce;
-        audio.onloadedmetadata = () => {
-          if (Number.isFinite(audio.duration) && audio.duration > 0) {
-            window.clearTimeout(watchdog);
-            watchdog = window.setTimeout(() => resolveOnce(), audio.duration * 1000 + 8_000);
+        this.cancelPlayback = () => {
+          try {
+            source.stop();
+          } catch {
+            // 未 start 或已停止时 stop() 会抛错，忽略
           }
+          resolveOnce();
         };
-        audio.onended = () => resolveOnce();
-        audio.onerror = () => settleReject(new Error("浏览器无法播放合成音频"));
-        void audio.play().catch(() => settleReject(new Error("音频播放被系统阻止")));
+        source.onended = () => resolveOnce();
+        source.start();
       });
     } finally {
+      pumping = false;
+      window.cancelAnimationFrame(raf);
       window.clearTimeout(watchdog);
       this.cancelPlayback = null;
-      this.audio = null;
-      this.revokeObjectUrl();
-    }
-  }
-
-  private revokeObjectUrl(): void {
-    if (this.objectUrl) {
-      URL.revokeObjectURL(this.objectUrl);
-      this.objectUrl = null;
+      this.callbacks.onMouth?.(0);
+      try {
+        analyser.disconnect();
+        source.disconnect();
+      } catch {
+        // 已断开的节点再次 disconnect 会抛错，忽略
+      }
     }
   }
 }

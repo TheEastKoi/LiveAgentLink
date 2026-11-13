@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { startAvatarEffect } from "./effects";
+import { pluginStageComponent } from "./plugins/registry";
 import { stemOf } from "./link";
 import type { AvatarDecoration, ModelView } from "./link";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
@@ -113,8 +114,8 @@ const playback = new AvatarPlayback(() => l2d);
 
 async function bindPreviewEvents(): Promise<void> {
   const { listen } = await import("@tauri-apps/api/event");
-  unlistenExpression = await listen<string>("avatar-expression", (event) => {
-    playback.applyExpression(event.payload);
+  unlistenExpression = await listen<{ name: string; autoRevert: boolean }>("avatar-expression", (event) => {
+    playback.applyExpression(event.payload.name, event.payload.autoRevert);
   });
   unlistenMotion = await listen<string>("avatar-motion", (event) => {
     if (event.payload) void playback.applyMotion(event.payload);
@@ -481,6 +482,21 @@ onBeforeUnmount(() => {
           class="stage-preview-decor"
           :data-decor-id="decor.id"
         />
+        <component
+          :is="pluginStageComponent(decor.pluginId ?? '')"
+          v-else-if="decor.kind === 'plugin' && pluginStageComponent(decor.pluginId ?? '')"
+          v-show="decor.enabled"
+          :config="decor.pluginConfig ?? {}"
+          :skin-id="decor.skinId ?? ''"
+          :readonly="false"
+        />
+        <div
+          v-else-if="decor.kind === 'plugin'"
+          v-show="decor.enabled"
+          class="stage-preview-plugin-missing"
+        >
+          未知插件：{{ decor.pluginId || "（未设置）" }}
+        </div>
         <div v-else v-show="decor.enabled" class="stage-preview-text">
           <span
             :style="{

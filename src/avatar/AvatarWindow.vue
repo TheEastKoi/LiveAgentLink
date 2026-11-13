@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, provide, ref } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,6 +7,8 @@ import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
 import { modelFileUrl, normalizeLinkage, stemOf } from "./link";
+import { pluginStageComponent } from "./plugins/registry";
+import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
 import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource, preserveHiDpiBacking } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarEffect } from "./effects";
@@ -31,6 +33,9 @@ const decorations = ref<AvatarDecoration[]>([]);
 const modelView = ref<ModelView | null>(null);
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
 const effectRuns = new Map<string, () => void>();
+/** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
+const feed = createFeed();
+provide(pluginFeedKey, feed);
 
 function stopEffect(id: string): void {
   effectRuns.get(id)?.();
@@ -53,6 +58,17 @@ async function syncStage(config: AvatarStageConfig): Promise<void> {
     if (!decor || decor.kind !== "effect" || !decor.enabled) stopEffect(id);
   }
   startPendingEffects(config.decorations);
+}
+
+/** 舞台配置拉取式同步：主窗口只发轻量脏标记（大体积推送事件会静默丢失），这里主动拉持久化配置对齐 */
+async function resyncStage(): Promise<void> {
+  try {
+    cachedState = await api.getLive2dState();
+    const linkage = normalizeLinkage(cachedState?.linkage);
+    await syncStage({ decorations: linkage.decorations, modelView: linkage.modelView });
+  } catch {
+    // 拉取失败保持现状，等下一次脏标记再补
+  }
 }
 
 /** 为已启用但尚未启动的动效找画布；找不到时稍后重试一次（应对连续推送渲染未落地的瞬间） */
@@ -78,7 +94,9 @@ let l2d: AvatarLive2DModel | null = null;
 let canvasEl: HTMLCanvasElement | null = null;
 let audioContext: AudioContext | null = null;
 let mouthValue = 0;
-let speakPhase = 0;
+/** TTS 口型：来自主窗口 Web Audio 时域能量，与出声同源；250ms 未更新自动失效 */
+let ttsMouthValue = 0;
+let ttsMouthAt = 0;
 /** 演唱口型：来自主窗口 Web Audio 频谱能量，400ms 未更新自动失效（演唱暂停/结束） */
 let singMouthValue = 0;
 let singMouthAt = 0;
@@ -91,17 +109,19 @@ let loadToken = 0;
 
 /** 口型驱动：包进模型 update 的最前面，保证写在动作/表情求值之前（与官方 lipsync 同一时机） */
 function driveMouth(model: AvatarLive2DModel): void {
+  const now = performance.now();
   let target = 0;
-  if (performance.now() - singMouthAt < 400) {
-    // 演唱优先：真实音频能量，覆盖 TTS 假口型
+  if (now - singMouthAt < 400) {
+    // 演唱优先：真实音频能量，覆盖 TTS 口型
     target = singMouthValue;
-  } else if (speaking.value) {
-    // 约 1~1.3Hz 的开合节奏（接近自然说话频率）；帧率越高相位增量要越小，
-    // 原来按每帧 0.32 rad 推进，60fps 下约 3Hz，看起来就是嘴部快速抖动
-    speakPhase += 0.11 + Math.random() * 0.03;
-    target = 0.15 + 0.55 * Math.abs(Math.sin(speakPhase));
+  } else if (speaking.value && now - ttsMouthAt < 250) {
+    // TTS：真实音频 RMS 能量（主窗口播放链路逐帧采样），不再是随机假开合
+    target = ttsMouthValue;
   }
-  mouthValue += (target - mouthValue) * 0.3;
+  // 快开慢合：开口跟能量迅速到位，收尾缓慢回落，接近真实发音的松弛感
+  const ease = target > mouthValue ? 0.55 : 0.22;
+  mouthValue += (target - mouthValue) * ease;
+  if (mouthValue < 0.01) mouthValue = 0;
   model.setParameter("ParamMouthOpenY", mouthValue);
 }
 
@@ -356,11 +376,11 @@ onMounted(async () => {
   window.addEventListener("resize", onWindowResize);
   if (!currentWindow) return;
   unlistenFns = [
-    await listen<AvatarStageConfig>("avatar-stage", (event) => {
-      void syncStage(event.payload);
+    await listen("avatar-stage-dirty", () => {
+      void resyncStage();
     }),
-    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<string>("avatar-expression", (event) => {
-      playback.applyExpression(event.payload);
+    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<{ name: string; autoRevert: boolean }>("avatar-expression", (event) => {
+      playback.applyExpression(event.payload.name, event.payload.autoRevert);
     }),
     await listen<string>("avatar-motion", async (event) => {
       if (!event.payload) return;
@@ -373,12 +393,27 @@ onMounted(async () => {
       singMouthValue = Math.min(1, Math.max(0, event.payload));
       singMouthAt = performance.now();
     }),
+    await listen<number>("avatar-tts-mouth", (event) => {
+      ttsMouthValue = Math.min(1, Math.max(0, event.payload));
+      ttsMouthAt = performance.now();
+    }),
+    await listen<{ channel: FeedChannel; item: unknown }>("avatar-plugin-data", (event) => {
+      applyRemoteItem(feed, event.payload.channel, event.payload.item);
+    }),
     await listen("avatar-reset", resetPose),
     await currentWindow.onCloseRequested(async (event) => {
       event.preventDefault();
       await hideWindow();
     }),
   ];
+  // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
+  // 隐藏期间错过的 avatar-stage 更新一次性对齐（含场景切换、元素拖动结果）
+  await emit("avatar-stage-request");
+  unlistenFns.push(
+    await currentWindow.onFocusChanged(({ payload: focused }) => {
+      if (focused) void emit("avatar-stage-request");
+    }),
+  );
   // 兜底：部分环境窗口缩放不触发 webview 的 resize 事件；
   // 窗口尺寸变化（含右下角拖拽缩放）防抖回传主窗口，让预览比例与控制区同步
   let sizeReportTimer = 0;
@@ -449,6 +484,16 @@ onBeforeUnmount(() => {
           class="avatar-decor"
           :data-decor-id="decor.id"
           :style="decorStyle(decor)"
+        />
+        <component
+          :is="pluginStageComponent(decor.pluginId ?? '')"
+          v-else-if="decor.kind === 'plugin' && pluginStageComponent(decor.pluginId ?? '')"
+          v-show="decor.enabled"
+          class="avatar-decor"
+          :style="decorStyle(decor)"
+          :config="decor.pluginConfig ?? {}"
+          :skin-id="decor.skinId ?? ''"
+          :readonly="true"
         />
         <div
           v-else

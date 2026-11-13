@@ -13,6 +13,11 @@ import {
   avatarSpeechEnded,
 } from "../avatar/link";
 import {
+  dispatchGiftChoreography,
+  pushDanmaku,
+  pushSubtitle,
+} from "../avatar/plugins/feed";
+import {
   createDefaultAssistantConfig,
   type AssistantConfig,
   type AssistantEvent,
@@ -256,6 +261,9 @@ const speechQueue = new SpeechQueue({
     }
   },
   onError: (message) => addRecord("error", "TTS 播报失败", message),
+  onMouth: (value) => {
+    void emitTauri("avatar-tts-mouth", value);
+  },
 });
 
 function addRecord(kind: string, text: string, detail = ""): void {
@@ -315,6 +323,15 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
         replied.value += 1;
         if (record.ruleName.includes("AI")) aiReplied = true;
       }
+      // AI 回复进字幕插件
+      if (record.ruleName.includes("AI") && record.text) void pushSubtitle(record.text, "ai");
+    }
+    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
+    if (event.type === "chat" && event.content) {
+      void pushDanmaku(event.user?.nickname ?? "观众", event.content);
+    }
+    if (event.type === "gift" && event.gift) {
+      void dispatchGiftChoreography(event.gift.name);
     }
     // Live2D 联动：直播事件按映射触发表情，AI 回复优先使用专属表情
     if (aiReplied) void fireAiReplyExpression();
