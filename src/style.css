@@ -1872,6 +1872,22 @@ button {
   white-space: nowrap;
 }
 
+/* 元素列表里艺术字的固定图标：「字」字形，用元素自身颜色做淡色底，不用内容当图标 */
+.decor-thumb-glyph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .decor-label-inline {
   width: auto !important;
   margin-left: 4px;

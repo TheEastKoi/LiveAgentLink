@@ -205,9 +205,10 @@ export function frameStyle(appearance: PluginAppearance): Record<string, string 
 }
 
 /**
- * 图片边框层：素材只画在「边框带」里——整图等比例放大（cover）铺满外扩裁剪框，
- * mask 挖出内容区、只留 borderWidth 宽的外圈，背景图与插件内容都不会被盖住；
- * 边框区域调大 = 整张框图等比例放大，不拉伸不变形。返回 null = 无图片边框。
+ * 图片边框层：用 CSS border-image 九宫格绘制——图片四边对齐边框带四边，四角取图片四角，
+ * 中心不填充（content 透明），插件内容照常显示；不依赖 mask，合成渲染路径稳定，
+ * 主窗口预览/皮套窗口表现一致。边框带宽度 = borderWidth，随「边框区域」调节。
+ * 返回 null = 无图片边框。
  */
 export function frameImageStyle(
   appearance: PluginAppearance,
@@ -217,17 +218,12 @@ export function frameImageStyle(
   }
   const w = Math.round(appearance.borderWidth);
   return {
-    borderRadius: `${appearance.borderRadius + w}px`,
     boxSizing: "border-box",
     border: `${w}px solid transparent`,
-    backgroundImage: `url("${appearance.borderImage}")`,
-    backgroundSize: "cover",
-    backgroundPosition: "center",
-    backgroundRepeat: "no-repeat",
-    WebkitMask: "linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0)",
-    WebkitMaskComposite: "xor",
-    mask: "linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0)",
-    maskComposite: "exclude",
+    borderImageSource: `url("${appearance.borderImage}")`,
+    borderImageSlice: "25%",
+    borderImageWidth: `${w}px`,
+    borderImageRepeat: "stretch",
   };
 }
 

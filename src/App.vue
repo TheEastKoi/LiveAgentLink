@@ -2133,9 +2133,13 @@ onBeforeUnmount(() => {
                           />
                           <span
                             v-else
-                            class="decor-thumb decor-thumb-text"
-                            :style="{ color: decor.color }"
-                            >{{ decor.text }}</span
+                            class="decor-thumb decor-thumb-glyph"
+                            :style="{
+                              color: decor.color,
+                              background: decor.color ? `${decor.color}1f` : 'rgba(135,144,165,0.12)',
+                              borderColor: decor.color ? `${decor.color}55` : 'rgba(135,144,165,0.3)',
+                            }"
+                            >字</span
                           >
                           <span class="decor-elem-name" :title="decor.name">{{ decor.name }}</span>
                           <el-switch

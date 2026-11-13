@@ -162,8 +162,11 @@ function fitModel(): void {
 
 /** 图层定位样式：背景角色强制铺满窗口（位置尺寸锁定）；text 类型自适应内容，只定位不设定宽高 */
 function decorStyle(decor: AvatarDecoration): Record<string, string | number | undefined> {
+  // position 必须内联：插件根节点（PluginShell）的 scoped 样式带 position:relative，
+  // 特异性高于全局 .avatar-decor 的 absolute，会退化成 flow 布局导致位置全错
   if (decor.kind === "text") {
     return {
+      position: "absolute",
       left: `${decor.x}%`,
       top: `${decor.y}%`,
       zIndex: decor.zIndex,
@@ -174,6 +177,7 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
   }
   const locked = decor.role === "background";
   return {
+    position: "absolute",
     left: locked ? "0%" : `${decor.x}%`,
     top: locked ? "0%" : `${decor.y}%`,
     width: locked ? "100%" : `${decor.width}%`,
@@ -542,8 +546,7 @@ onBeforeUnmount(() => {
       class="avatar-context-menu"
       @click.stop
       @contextmenu.prevent
-    >
-      <div class="context-title">皮套窗口</div>
+    >      <div class="context-title">皮套窗口</div>
       <button
         type="button"
         @click="
