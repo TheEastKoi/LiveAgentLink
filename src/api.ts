@@ -77,4 +77,22 @@ export const api = {
     invoke<Live2dUiState>("set_live2d_root", { path }),
   /** 皮套窗口缩放比例约束：null 表示自定义（自由缩放），否则缩放时保持该宽高比 */
   setAvatarAspect: (aspect: number | null) => invoke<void>("set_avatar_aspect", { aspect }),
+  /** 本地弹幕模拟服务（mock）运行状态 */
+  mockState: () => invoke<MockState>("mock_state"),
+  mockStart: (port?: number) => invoke<MockState>("mock_start", { port: port ?? null }),
+  mockStop: () => invoke<MockState>("mock_stop"),
 };
+
+/** 模拟弹幕服务的运行状态 */
+export interface MockState {
+  running: boolean;
+  port: number;
+  script: string | null;
+  error: string | null;
+}
+
+/** 模拟服务输出的一行日志（事件名 mock-log） */
+export interface MockLogLine {
+  stream: "out" | "err";
+  line: string;
+}

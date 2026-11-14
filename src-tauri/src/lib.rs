@@ -8,6 +8,7 @@ mod engagement;
 mod engine;
 mod games;
 mod live2d;
+mod mock;
 mod protocol;
 mod songs;
 mod storage;
@@ -1254,6 +1255,28 @@ fn save_live2d_state(
         .map_err(|error| error.to_string())
 }
 
+/// 模拟弹幕服务的运行状态（前端「运行日志」页的开关读它）
+#[tauri::command]
+fn mock_state(service: State<mock::MockService>) -> mock::MockState {
+    service.state()
+}
+
+/// 启动模拟弹幕服务
+#[tauri::command]
+fn mock_start(
+    app: AppHandle,
+    service: State<mock::MockService>,
+    port: Option<u16>,
+) -> Result<mock::MockState, String> {
+    service.start(&app, port)
+}
+
+/// 停止模拟弹幕服务
+#[tauri::command]
+fn mock_stop(service: State<mock::MockService>) -> mock::MockState {
+    service.stop()
+}
+
 /// 皮套窗口缩放比例约束：Some(宽/高) 锁比例，None 自定义（自由缩放）
 #[tauri::command]
 fn set_avatar_aspect(aspect: Option<f64>) {
@@ -1424,6 +1447,7 @@ pub fn run() {
                 danmaku_device_id,
             });
             app.manage(bridge);
+            app.manage(mock::MockService::default());
             // 直连模式：启动时就拉起弹幕直连客户端（未绑定房间则保持停止）
             if startup_danmaku_source == "direct" && !startup_room_url.trim().is_empty() {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -1495,8 +1519,19 @@ pub fn run() {
             get_live2d_state,
             save_live2d_state,
             set_live2d_root,
-            set_avatar_aspect
+            set_avatar_aspect,
+            mock_state,
+            mock_start,
+            mock_stop
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running LiveAgentLink");
+        .build(tauri::generate_context!())
+        .expect("error while building LiveAgentLink")
+        .run(|app_handle, event| {
+            // 退出时把 mock 子进程一起收掉，别留孤儿 node
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(service) = app_handle.try_state::<mock::MockService>() {
+                    service.stop();
+                }
+            }
+        });
 }

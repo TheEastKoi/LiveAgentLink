@@ -5,7 +5,7 @@ import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { Window } from "@tauri-apps/api/window";
 
-import { api } from "./api";
+import { api, type MockState } from "./api";
 import { SpeechQueue } from "./speech";
 import {
   currentLinkage,
@@ -210,6 +210,50 @@ const ruleDraft = ref<TriggerRule>({
 let unlistenAvatarVisibility: UnlistenFn | undefined;
 let unlistenAvatarSize: UnlistenFn | undefined;
 let unlistenAvatarStageRequest: UnlistenFn | undefined;
+let unlistenMockLog: UnlistenFn | undefined;
+
+/** 本地弹幕模拟服务（mock）：进程由 Rust 侧托管，这里只管开关与日志 */
+const mockState = reactive<MockState>({ running: false, port: 8790, script: null, error: null });
+const mockPort = ref(8790);
+const mockBusy = ref(false);
+let mockPollTimer = 0;
+
+async function refreshMockState(): Promise<void> {
+  try {
+    Object.assign(mockState, await api.mockState());
+  } catch {
+    // 旧内核没有该命令时静默，不影响其它功能
+  }
+}
+
+async function setMockEnabled(enabled: boolean): Promise<void> {
+  // 连点保护：两次 start 并发会各起一个 node，前一个就成了孤儿进程
+  if (mockBusy.value) return;
+  mockBusy.value = true;
+  try {
+    const next = enabled ? await api.mockStart(mockPort.value) : await api.mockStop();
+    Object.assign(mockState, next);
+    if (enabled) {
+      mockPort.value = next.port;
+      addLog("event", "模拟弹幕已启动", "端口 " + next.port + "，去「直播采集」绑定直播间后即可收到模拟事件");
+    } else {
+      addLog("action", "模拟弹幕已停止");
+    }
+  } catch (error) {
+    addLog("error", "模拟弹幕启停失败", String(error));
+    ElMessage.error(String(error));
+    await refreshMockState();
+  } finally {
+    mockBusy.value = false;
+  }
+}
+
+const mockEnabled = computed({
+  get: () => mockState.running,
+  set: (value: boolean) => {
+    void setMockEnabled(value);
+  },
+});
 
 function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
   logs.value.unshift({
@@ -1218,10 +1262,21 @@ onMounted(async () => {
     // 皮套窗口可能错过比例切换事件，这里补推一次当前尺寸模式
     void pushWindowRatio(currentRatio.value);
   });
+  await refreshMockState();
+  mockPort.value = mockState.port || 8790;
+  // mock 也可能被外部脚本启停，轮询让开关状态保持一致
+  mockPollTimer = window.setInterval(() => {
+    void refreshMockState();
+  }, 3000);
+  unlistenMockLog = await listen<{ stream: "out" | "err"; line: string }>("mock-log", (event) => {
+    addLog(event.payload.stream === "err" ? "error" : "event", "模拟弹幕", event.payload.line);
+  });
 });
 
 onBeforeUnmount(() => {
   speechQueue.stop();
+  window.clearInterval(mockPollTimer);
+  unlistenMockLog?.();
   unlistenAvatarVisibility?.();
   unlistenAvatarSize?.();
   unlistenAvatarStageRequest?.();
@@ -2766,6 +2821,24 @@ onBeforeUnmount(() => {
               ><el-button size="small" @click="exportLogs">导出</el-button
               ><el-button size="small" text @click="logs = []">清空</el-button>
             </div>
+          </div>
+          <div class="mock-bar" :class="{ 'is-on': mockState.running }">
+            <span class="mock-title">模拟弹幕</span>
+            <el-switch v-model="mockEnabled" :loading="mockBusy" size="small" />
+            <span class="mock-status">
+              {{ mockState.running ? "运行中 · 端口 " + mockState.port : mockState.error || "未启动" }}
+            </span>
+            <el-input-number
+              v-model="mockPort"
+              class="mock-port"
+              :min="1024"
+              :max="65535"
+              :step="1"
+              :disabled="mockState.running || mockBusy"
+              size="small"
+              controls-position="right"
+            />
+            <span class="mock-hint">启动后去「直播采集」绑定直播间，模拟事件会进这里</span>
           </div>
           <div v-if="filteredLogs.length" class="log-list logs-full">
             <div

@@ -970,6 +970,50 @@ button {
   max-height: 560px;
   overflow-y: auto;
 }
+/* 「运行日志」页顶部的模拟弹幕开关 */
+.mock-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border: 1px dashed rgba(130, 142, 180, 0.32);
+  border-radius: 10px;
+  background: #f8f9fc;
+  transition: background 200ms ease, border-color 200ms ease;
+}
+
+.mock-bar.is-on {
+  border-style: solid;
+  border-color: rgba(80, 176, 132, 0.45);
+  background: #f2fbf6;
+}
+
+.mock-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #333d61;
+}
+
+.mock-status {
+  font-size: 10px;
+  color: #8790a5;
+  font-family: ui-monospace, monospace;
+}
+
+.mock-bar.is-on .mock-status {
+  color: #2f9c6a;
+}
+
+.mock-port {
+  width: 108px;
+}
+
+.mock-hint {
+  margin-left: auto;
+  font-size: 10px;
+  color: #a2abba;
+}
 .logs-full {
   min-height: 520px;
 }

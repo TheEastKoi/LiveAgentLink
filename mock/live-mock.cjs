@@ -164,14 +164,24 @@ async function sendEvent(kind, viewer, extra = {}) {
     title: "Mock 直播间",
     tabId: 1,
   });
-  const res = await fetch(`${BRIDGE}/v1/frames`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-live-agent-token": state.token,
-    },
-    body,
-  });
+  // 软件没开（或刚重启）时桥接会连不上，这里不能把整个 mock 进程带崩
+  let res = null;
+  try {
+    res = await fetch(`${BRIDGE}/v1/frames`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-live-agent-token": state.token,
+      },
+      body,
+    });
+  } catch (error) {
+    const entry = { time: new Date().toLocaleTimeString(), kind, nick: viewer.nick, status: 0, ok: false, error: "桥接未连接" };
+    state.log.unshift(entry);
+    if (state.log.length > 50) state.log.pop();
+    console.warn("[frames] 桥接未连接，事件已丢弃", String(error && error.message ? error.message : error));
+    return { status: 0, entry };
+  }
   const entry = { time: new Date().toLocaleTimeString(), kind, nick: viewer.nick, status: res.status, ok: res.status === 202 };
   state.log.unshift(entry);
   if (state.log.length > 50) state.log.pop();
@@ -472,6 +482,11 @@ const server = http.createServer((req, res) => {
 });
 
 state.token = findToken();
+// 单次请求失败不该带走整个 mock 进程（软件重启、桥接断开都可能触发）
+process.on("unhandledRejection", (reason) => {
+  console.warn("[mock] 未处理的异步错误（已忽略）", String(reason && reason.message ? reason.message : reason));
+});
+
 server.listen(MOCK_PORT, "127.0.0.1", () => {
   console.log(`直播弹幕 Mock 已启动： http://127.0.0.1:${MOCK_PORT}`);
   console.log(`目标桥接： ${BRIDGE}${state.token ? "（令牌已自动读取）" : "（令牌未找到，请在页面手动填写）"}`);
