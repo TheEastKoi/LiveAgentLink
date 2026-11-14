@@ -227,6 +227,7 @@ async function bindRoom() {
     const text = await res.text();
     console.log(`[bind] ${res.status} ${text}`);
     void postPage();
+    if (res.ok) startDefaultAuto();
     return { ok: res.ok, status: res.status, body: text };
   } catch (error) {
     console.log(`[bind] 失败：${error.message}`);
@@ -261,6 +262,14 @@ const GIFTS = [
 
 // ---------- 自动播放 ----------
 let autoTimer = null;
+/** 绑定成功后默认自动刷事件：软件里一开 mock 就能看到弹幕/礼物/进场等效果。
+ *  想安静调试手动发事件时，用 MOCK_AUTO=0 启动，或在控制台页面关掉「开启」。 */
+function startDefaultAuto() {
+  if (process.env.MOCK_AUTO === "0") return;
+  if (autoTimer) return;
+  autoTick(Number(process.env.MOCK_RATE) || 18, ["chat", "chat", "member", "like", "gift", "follow"]);
+  console.log("[mock] 已自动开始刷事件（约 18 条/分钟，可在控制台页面关闭）");
+}
 function autoTick(ratePerMin, scenes) {
   const interval = Math.max(200, Math.floor(60000 / Math.max(1, ratePerMin)));
   clearInterval(autoTimer);

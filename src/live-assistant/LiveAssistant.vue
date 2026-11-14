@@ -378,7 +378,20 @@ async function drainFrames(): Promise<void> {
         addRecord("warning", "事件洪泛保护", `直播间事件过多，已丢弃 ${dropped} 个积压帧，仅处理最新`);
       }
       try {
-        await processFrame(mergeFrames(batch));
+        // 看门狗：AI/点歌等调用偶尔会很慢（Rust 侧最长 20s~180s），串行等待会把后续弹幕全部堵住，
+        // 表现成「mock 开了但界面毫无反应」。超时后先放行下一批，超时的那次结果回来仍会正常落库。
+        let watchdog = 0;
+        const guard = new Promise<void>((resolve) => {
+          watchdog = window.setTimeout(() => {
+            addRecord("warning", "事件处理超时", "单批事件处理超过 20 秒仍未返回，已跳过等待，后续事件继续处理");
+            resolve();
+          }, 20_000);
+        });
+        try {
+          await Promise.race([processFrame(mergeFrames(batch)), guard]);
+        } finally {
+          window.clearTimeout(watchdog);
+        }
       } catch (error) {
         addRecord("error", "帧处理失败", String(error));
       }
