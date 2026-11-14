@@ -656,6 +656,7 @@ async fn run_connection<S>(
                                     );
                                 }
                                 if decoded.payload_type == "close" {
+                                    eprintln!("[danmaku] 服务端下发 close 帧（payload_type=close），准备重连");
                                     emit_status(app, "disconnected", "抖音服务器关闭了连接，即将重连…".to_owned());
                                     return;
                                 }
@@ -690,7 +691,10 @@ async fn run_connection<S>(
                         eprintln!("[danmaku] 读取失败：{error}");
                         return;
                     }
-                    None => return,
+                    None => {
+                        eprintln!("[danmaku] 服务端关闭连接（无错误），准备重连");
+                        return;
+                    }
                 }
             }
             _ = stop_notify.notified() => return,

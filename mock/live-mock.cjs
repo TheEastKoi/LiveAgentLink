@@ -134,7 +134,7 @@ const BUILDERS = {
       pu64(6, 1), // combo_count
       pmsg(7, userMsg(u)),
       pu64(9, 1), // repeat_end = 1：组合结束，助手只在这一帧触发
-      pu64(11, 1), // group_count
+      pu64(11, 0), // group_id（组合 id，不是数量）
       pmsg(12, [
         pstr(2, `送出了${gift.name}`),
         pu64(5, BigInt(gift.id)),

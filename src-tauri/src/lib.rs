@@ -959,6 +959,17 @@ async fn process_assistant_event(
     }
     records.extend(early_records);
     let ai_configured = !config.ai_base_url.trim().is_empty() && !config.ai_model.trim().is_empty();
+    // 礼物答谢：机械规则先出模板文案，AI 可用时改由 AI 现场写一句感谢再发，
+    // 避免观众连续送礼时反复看到同一句「老板大气」；AI 失败/正忙时静默保留模板。
+    if event.event_type == protocol::AssistantEventType::Gift {
+        if let Some(index) = plans.iter().position(|plan| plan.rule_id == "preset-gift") {
+            if (config.ai_enabled || ai_voice_only) && ai_configured {
+                if let Ok((plan, _)) = state.assistant.reply_gift_with_ai(&event).await {
+                    plans[index] = plan;
+                }
+            }
+        }
+    }
     if (config.ai_enabled || ai_voice_only)
         && ai_configured
         && plans.is_empty()
@@ -1354,6 +1365,13 @@ pub fn run() {
                     if let Some(existing) = assistant_rules.iter_mut().find(|rule| rule.id == preset.id) {
                         if matches!(preset.scope, assistant::RuleScope::Like | assistant::RuleScope::LevelUp) {
                             existing.enabled = true;
+                        }
+                        // 礼物答谢旧版只有一句「老板大气」的固定模板，升级为带数量的多模板；
+                        // 用户自己改过文案的不覆盖
+                        if preset.id == "preset-gift"
+                            && existing.replies == vec!["感谢 {nickname} 送出的{gift}，老板大气！".to_owned()]
+                        {
+                            existing.replies = preset.replies.clone();
                         }
                     } else {
                         assistant_rules.push(preset);

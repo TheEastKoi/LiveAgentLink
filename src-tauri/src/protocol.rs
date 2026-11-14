@@ -159,8 +159,10 @@ struct GiftMessage {
     user: Option<User>,
     #[prost(uint32, tag = "9")]
     repeat_end: u32,
+    // 注意：tag 11 是 group_id（抖音的组合/队伍 id，接近时间戳大小的随机数），
+    // 不是「组队数量」；早前误当数量读出来会让答谢写成「小心心 ×1794682836」
     #[prost(uint64, tag = "11")]
-    group_count: u64,
+    group_id: u64,
     #[prost(message, optional, tag = "12")]
     gift: Option<GiftStruct>,
 }
@@ -720,11 +722,7 @@ pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
                 } else {
                     data.gift.as_ref().map(|gift| gift.id).unwrap_or_default()
                 };
-                let count = data
-                    .repeat_count
-                    .max(data.combo_count)
-                    .max(data.group_count)
-                    .max(1);
+                let count = data.repeat_count.max(data.combo_count).max(1).min(9999);
                 let completed = data.repeat_end != 0;
                 output.can_reply = completed || count <= 1;
                 output.gift = Some(GiftInfo {
