@@ -35,6 +35,14 @@ impl Song {
     }
 }
 
+/// 一行歌词（来自 QQ 音乐 LRC，时间轴已换算成毫秒）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricLine {
+    pub time_ms: i64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongSnapshot {
@@ -69,6 +77,146 @@ pub struct SingAudio {
     pub file: String,
     /// true = 已用演唱引擎转换（SVC 音色）
     pub converted: bool,
+}
+
+/// 封面代理：浏览器直接 <img src> 会因跨域把 canvas 污染，前端就取不到主色调。
+/// 这里由 Rust 下载后用 data URL 回传，前端解码出来是「同源」图片，能安全取样。
+pub async fn fetch_cover(url: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let url = url.trim();
+    if !url.starts_with("https://") {
+        return Err("封面地址无效".to_owned());
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(url) {
+            return Ok(hit.clone());
+        }
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("下载封面失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("下载封面返回 {}", response.status()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取封面失败：{error}"))?;
+    if bytes.is_empty() || bytes.len() > 4_000_000 {
+        return Err("封面数据异常".to_owned());
+    }
+    let mime = if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(b"RIFF") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    let encoded = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() < 64 {
+            map.insert(url.to_owned(), encoded.clone());
+        }
+    }
+    Ok(encoded)
+}
+
+/// 拉取 QQ 音乐歌词：接口返回 base64 编码的 LRC 文本，这里解码并解析成时间轴。
+pub async fn fetch_lyrics(songmid: &str) -> Result<Vec<LyricLine>, String> {
+    use base64::Engine as _;
+    let songmid = songmid.trim();
+    if songmid.is_empty() {
+        return Err("这首歌缺少 songmid，没有歌词".to_owned());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let body = serde_json::json!({
+        "req_0": {
+            "module": "music.musichallSong.PlayLyricInfo",
+            "method": "GetPlayLyricInfo",
+            "param": { "songMID": songmid, "songID": 0, "format": "json", "crypt": 0 }
+        }
+    });
+    let data: serde_json::Value = client
+        .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .header("Referer", "https://y.qq.com/")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("获取歌词失败：{error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("解析歌词失败：{error}"))?;
+    let encoded = data
+        .pointer("/req_0/data/lyric")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if encoded.is_empty() {
+        return Err("这首歌暂无歌词".to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("歌词解码失败：{error}"))?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let lines = parse_lrc(&raw);
+    if lines.is_empty() {
+        return Err("这首歌暂无歌词".to_owned());
+    }
+    Ok(lines)
+}
+
+/// 解析 LRC：一行可以带多个时间戳；[ti:]/[ar:] 这类标签会被自然忽略。
+fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim_start();
+        let mut stamps = Vec::new();
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else { break };
+            if let Some(ms) = parse_stamp(&stripped[..end]) {
+                stamps.push(ms);
+            }
+            rest = &stripped[end + 1..];
+        }
+        let text = rest.trim();
+        if stamps.is_empty() || text.is_empty() {
+            continue;
+        }
+        for time_ms in stamps {
+            lines.push(LyricLine {
+                time_ms,
+                text: text.to_owned(),
+            });
+        }
+    }
+    lines.sort_by_key(|line| line.time_ms);
+    lines.dedup_by(|a, b| a.time_ms == b.time_ms && a.text == b.text);
+    lines
+}
+
+/// [mm:ss.xx] → 毫秒；不是时间戳就返回 None
+fn parse_stamp(tag: &str) -> Option<i64> {
+    let (minute, second) = tag.split_once(':')?;
+    let minute: i64 = minute.trim().parse().ok()?;
+    let second: f64 = second.trim().parse().ok()?;
+    if !second.is_finite() {
+        return None;
+    }
+    Some(minute * 60_000 + (second * 1000.0).round() as i64)
 }
 
 /// 演唱缓存文件名：原始试听音频与 SVC 转换结果分开缓存
@@ -261,9 +409,36 @@ impl SongManager {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let item = list
-            .first()
-            .ok_or_else(|| "QQ 音乐没有搜到这首歌".to_owned())?;
+        // 取候选里最像的一首：QQ 的搜索是模糊匹配，直接拿第一条常常会播到不相干的歌
+        let mut best: Option<(serde_json::Value, f64)> = None;
+        for candidate in list {
+            let title = decode_entities(
+                candidate
+                    .get("songname")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            );
+            let artist = candidate
+                .get("singer")
+                .and_then(serde_json::Value::as_array)
+                .map(|singers| {
+                    singers
+                        .iter()
+                        .filter_map(|singer| singer.get("name")?.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .unwrap_or_default();
+            let score = song_match_score(query, &title, &artist);
+            if best.as_ref().is_none_or(|(_, best)| score > *best) {
+                best = Some((candidate, score));
+            }
+        }
+        let (item, score) = best.ok_or_else(|| "QQ 音乐没有搜到这首歌".to_owned())?;
+        // 分数太低说明只是「带了几个字」的无关结果，宁可当没搜到
+        if score < 0.45 {
+            return Err("QQ 音乐没有搜到这首歌".to_owned());
+        }
         Ok(Song {
             id: item
                 .get("songid")
@@ -393,6 +568,32 @@ impl SongManager {
     }
 }
 
+#[cfg(test)]
+mod lyric_tests {
+    use super::parse_lrc;
+
+    #[test]
+    fn parses_lrc_with_tags_and_multiple_stamps() {
+        let raw = "[ti:晴天]\n[ar:周杰伦]\n[offset:0]\n[00:00.00]晴天 - 周杰伦\n[00:02.25]词：周杰伦\n[00:13.50][00:20.00]副歌\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].time_ms, 0);
+        assert_eq!(lines[0].text, "晴天 - 周杰伦");
+        assert_eq!(lines[1].time_ms, 2250);
+        assert_eq!(lines[2].time_ms, 13500);
+        assert_eq!(lines[3].time_ms, 20000);
+    }
+
+    #[tokio::test]
+    #[ignore = "需要联网访问 QQ 音乐"]
+    async fn fetches_live_lyrics() {
+        let lines = super::fetch_lyrics("0039MnYb0qxYhV").await.expect("lyrics");
+        assert!(lines.len() > 10, "歌词行数太少：{}", lines.len());
+        assert!(lines.windows(2).all(|pair| pair[0].time_ms <= pair[1].time_ms));
+        assert!(!lines[0].text.is_empty());
+    }
+}
+
 fn snapshot(state: &SongState, now: i64) -> SongSnapshot {
     SongSnapshot {
         current: state.current.clone(),
@@ -426,6 +627,86 @@ fn decode_entities(text: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
+}
+
+/// 匹配用的归一化：转小写，去掉空白与常见中英标点
+fn normalize_match_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| {
+            !character.is_whitespace()
+                && !matches!(
+                    character,
+                    '《' | '》' | '，' | '。' | '！' | '？' | '、' | '·' | '（' | '）'
+                        | ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '-'
+                        | '_' | '&' | '+' | '/' | '~'
+                )
+        })
+        .flat_map(|character| character.to_lowercase())
+        .collect()
+}
+
+/// 二元组 Dice 系数，用来衡量两个名字的相似程度（0..1）
+fn bigram_dice(left: &str, right: &str) -> f64 {
+    let left_chars = left.chars().collect::<Vec<_>>();
+    let right_chars = right.chars().collect::<Vec<_>>();
+    if left_chars.len() < 2 || right_chars.len() < 2 {
+        return if left == right { 1.0 } else { 0.0 };
+    }
+    let mut used = vec![false; right_chars.len()];
+    let mut hit = 0usize;
+    for index in 0..left_chars.len() - 1 {
+        for start in 0..right_chars.len() - 1 {
+            if !used[start]
+                && left_chars[index] == right_chars[start]
+                && left_chars[index + 1] == right_chars[start + 1]
+            {
+                used[start] = true;
+                hit += 1;
+                break;
+            }
+        }
+    }
+    let total = (left_chars.len() - 1) + (right_chars.len() - 1);
+    (2.0 * hit as f64) / total as f64
+}
+
+/// 歌名相似度：完全一致最高，包含关系按覆盖比例给分，其余走二元组相似
+fn title_similarity(query: &str, title: &str) -> f64 {
+    if query == title {
+        return 1.0;
+    }
+    let query_len = query.chars().count() as f64;
+    let title_len = title.chars().count() as f64;
+    let dice = bigram_dice(query, title);
+    // 查询里包含歌名：歌名至少占一半才认为点的是这首，否则只是碰巧带了几个字
+    if title_len >= 2.0 && query.contains(title) && title_len * 2.0 >= query_len {
+        return dice.max(0.55 + 0.35 * (title_len / query_len));
+    }
+    // 查询是歌名的一部分（少打了几个字）
+    if title.contains(query) {
+        return dice.max(0.82);
+    }
+    dice
+}
+
+/// 给搜索结果打分：歌名越像分越高，命中歌手名再加分
+fn song_match_score(query: &str, title: &str, artist: &str) -> f64 {
+    let query = normalize_match_text(query);
+    let title = normalize_match_text(title);
+    let artist = normalize_match_text(artist);
+    if query.is_empty() || title.is_empty() {
+        return 0.0;
+    }
+    let mut score = title_similarity(&query, &title);
+    if !artist.is_empty() && (query.contains(&artist) || artist.contains(&query)) {
+        // 「歌名 歌手」这种输入：去掉歌手再比一次歌名
+        let stripped = query.replace(&artist, "");
+        if !stripped.is_empty() {
+            score = score.max(title_similarity(&stripped, &title));
+        }
+        score = (score + 0.12).min(1.0);
+    }
+    score
 }
 
 #[cfg(target_os = "windows")]
@@ -542,6 +823,14 @@ mod tests {
         let manager = SongManager::new().unwrap();
         manager.add_song(song("1", "u1"), 1000).unwrap();
         assert_eq!(manager.snapshot(6000).elapsed_ms, 5000);
+    }
+
+    #[test]
+    fn match_score_prefers_exact_title() {
+        assert_eq!(song_match_score("晴天", "晴天", "周杰伦"), 1.0);
+        assert!(song_match_score("晴天 周杰伦", "晴天", "周杰伦") > 0.9);
+        assert!(song_match_score("起飞了", "晴天", "周杰伦") < 0.2);
+        assert!(song_match_score("这首歌根本不存在xyz", "XY&Z", "松本梨香") < 0.45);
     }
 
     #[test]

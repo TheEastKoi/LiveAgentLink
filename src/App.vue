@@ -16,8 +16,11 @@ import {
   modelFileUrl,
   normalizeLinkage,
   normalizeWindowSize,
+  normalizeWindowRatio,
   persistLive2d,
   pushStageConfig,
+  pushWindowRatio,
+  snapToRatio,
   resetExpression,
   avatarSpeechStarted,
   avatarSpeechEnded,
@@ -28,6 +31,7 @@ import {
   type AvatarStageConfig,
   type DecorationScene,
   type Live2dLinkage,
+  type WindowRatioId,
 } from "./avatar/link";
 import StagePreview from "./avatar/StagePreview.vue";
 // 功能插件注册：import 即完成全部插件注册（pluginRegistry）
@@ -125,6 +129,7 @@ const linkageDraft = reactive<Live2dLinkage>({
   decorations: [],
   modelView: null,
   windowSize: null,
+  windowRatio: "9:16",
 });
 const eventExpressionRows: { key: string; label: string }[] = [
   { key: "member", label: "观众进场" },
@@ -442,43 +447,91 @@ function currentStageConfig(): AvatarStageConfig {
   };
 }
 
-/** 皮套窗口自定义尺寸（宽×高，逻辑像素） */
-const customSize = reactive({ width: 420, height: 560 });
+/** 皮套窗口默认尺寸：9:16 竖屏直播画布（432×768 恰好是整数比例） */
+const AVATAR_DEFAULT_SIZE = { width: 432, height: 768 };
 
-/** 预览区显示的窗口比例：未设置时用默认 420×560 */
+/** 皮套窗口自定义尺寸（宽×高，逻辑像素） */
+const customSize = reactive({ ...AVATAR_DEFAULT_SIZE });
+
+/** 预览区显示的窗口比例：未设置时用默认 9:16 */
 const stageSize = computed(
-  () => linkageDraft.windowSize ?? { width: 420, height: 560 },
+  () => linkageDraft.windowSize ?? { ...AVATAR_DEFAULT_SIZE },
 );
 
 /** 应用窗口尺寸：立即保存并同步预览，皮套窗口 setSize 防抖避免滑杆拖动时频繁调用 */
 let applySizeTimer = 0;
 
+/**
+ * 正在程序化设置的窗口尺寸。皮套窗口在 setSize 过程中会回传若干中间尺寸，
+ * 若不屏蔽会被 onAvatarWindowSize 当成用户拖拽结果再吸附一次，窗口就会被
+ * 钳到最小值（实测 509→280）。这里记录目标值，回传一致才放行。
+ */
+let programmaticResize: { width: number; height: number; until: number } | null = null;
+
 async function applyWindowSize(size: { width: number; height: number }): Promise<void> {
-  linkageDraft.windowSize = { width: size.width, height: size.height };
-  customSize.width = size.width;
-  customSize.height = size.height;
+  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
+  const target = preset ? snapToRatio(size, preset.id) : size;
+  linkageDraft.windowSize = { width: target.width, height: target.height };
+  customSize.width = target.width;
+  customSize.height = target.height;
   saveLinkage();
   window.clearTimeout(applySizeTimer);
   applySizeTimer = window.setTimeout(async () => {
+    programmaticResize = { ...target, until: Date.now() + 1500 };
     try {
       const win = await Window.getByLabel("avatar");
-      if (!win) return;
-      await win.setSize(new LogicalSize(size.width, size.height));
+      if (!win) {
+        programmaticResize = null;
+        return;
+      }
+      await win.setSize(new LogicalSize(target.width, target.height));
       // 回读实际尺寸：被窗口最小尺寸等约束钳制时同步回配置，避免显示与真实不一致
       const actual = await win.innerSize();
       const scale = await win.scaleFactor();
       const actualW = Math.round(actual.width / scale);
       const actualH = Math.round(actual.height / scale);
-      if (actualW !== size.width || actualH !== size.height) {
-        linkageDraft.windowSize = { width: actualW, height: actualH };
-        customSize.width = actualW;
-        customSize.height = actualH;
+      if (Math.abs(actualW - target.width) > 2 || Math.abs(actualH - target.height) > 2) {
+        const corrected = preset
+          ? snapToRatio({ width: actualW, height: actualH }, preset.id)
+          : { width: actualW, height: actualH };
+        linkageDraft.windowSize = { ...corrected };
+        customSize.width = corrected.width;
+        customSize.height = corrected.height;
         saveLinkage();
       }
     } catch (error) {
       ElMessage.error(`窗口尺寸应用失败：${String(error)}`);
+    } finally {
+      programmaticResize = null;
     }
   }, 200);
+}
+
+/**
+ * 启动时按持久化的尺寸模式还原窗口：锁比例模式按该比例吸附（旧配置里 3:4 等
+ * 非预设尺寸会被纠正），自定义模式保留上次保存的宽高不动。
+ */
+function applyStartupWindow(): void {
+  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
+  if (!preset) {
+    if (linkageDraft.windowSize) {
+      customSize.width = linkageDraft.windowSize.width;
+      customSize.height = linkageDraft.windowSize.height;
+      void applyWindowSize({ ...customSize });
+    }
+    return;
+  }
+  const baseWidth = linkageDraft.windowSize?.width ?? AVATAR_DEFAULT_SIZE.width;
+  const snapped = snapToRatio({ width: baseWidth, height: 0 }, preset.id);
+  customSize.width = snapped.width;
+  customSize.height = snapped.height;
+  if (
+    linkageDraft.windowSize?.width === snapped.width &&
+    linkageDraft.windowSize?.height === snapped.height
+  ) {
+    return;
+  }
+  void applyWindowSize(snapped);
 }
 
 /** 角色自动适配开关：关闭后进入手动视图（默认居中、自动大小） */
@@ -799,22 +852,61 @@ const allFiltersOn = computed(
 );
 
 /** 展示比例配置：比例预设 + 高度滑杆推导宽度，也可自定义宽高 */
-const RATIO_PRESETS = [
+const RATIO_PRESETS: { id: Exclude<WindowRatioId, "free">; w: number; h: number }[] = [
   { id: "4:3", w: 4, h: 3 },
   { id: "16:9", w: 16, h: 9 },
   { id: "1:1", w: 1, h: 1 },
   { id: "9:16", w: 9, h: 16 },
 ];
-const currentRatio = ref("free");
+/**
+ * 尺寸模式（持久化在联动配置里）：free = 自定义；其余为锁定比例，
+ * 皮套窗口拖拽时只能等比缩放。写入时同步通知皮套窗口。
+ */
+const currentRatio = computed<WindowRatioId>({
+  get: () => normalizeWindowRatio(linkageDraft.windowRatio),
+  set: (value) => {
+    const next = normalizeWindowRatio(value);
+    if (linkageDraft.windowRatio === next) return;
+    linkageDraft.windowRatio = next;
+    saveLinkage();
+    void pushWindowRatio(next);
+  },
+});
 
-/** 点比例预设：按当前高度联动宽度，立即应用 */
+/** 点比例预设：锁定该比例，并按当前高度联动宽度立即应用；「自定义」只切模式不改尺寸 */
 function setRatio(id: string): void {
-  currentRatio.value = id;
-  const preset = RATIO_PRESETS.find((item) => item.id === id);
-  if (preset) {
-    customSize.width = Math.max(280, Math.round((customSize.height * preset.w) / preset.h));
+  const next = normalizeWindowRatio(id);
+  currentRatio.value = next;
+  const preset = RATIO_PRESETS.find((item) => item.id === next);
+  if (!preset) {
     void applyWindowSize({ ...customSize });
+    return;
   }
+  const height = Math.min(3840, Math.max(360, Math.round(customSize.height)));
+  const width = Math.min(3840, Math.max(280, Math.round((height * preset.w) / preset.h)));
+  void applyWindowSize({ width, height: Math.round((width * preset.h) / preset.w) });
+}
+
+/** 控制区改「高度」：锁比例时宽度按比例联动，自定义时只改高度 */
+function applySizeFromHeight(): void {
+  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
+  if (!preset) {
+    applyCustomSize();
+    return;
+  }
+  const height = Math.min(3840, Math.max(360, Math.round(customSize.height)));
+  const width = Math.min(3840, Math.max(280, Math.round((height * preset.w) / preset.h)));
+  void applyWindowSize({ width, height: Math.round((width * preset.h) / preset.w) });
+}
+
+/** 控制区改「宽度」：锁比例时高度按比例联动，自定义时只改宽度 */
+function applySizeFromWidth(): void {
+  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
+  if (!preset) {
+    applyCustomSize();
+    return;
+  }
+  void applyWindowSize(snapToRatio({ ...customSize }, preset.id));
 }
 
 /** 滑杆/输入框在提交（松手/回车）后才应用：拖动过程中数值实时显示，但预览与皮套窗口不逐帧重排，避免角色抖动 */
@@ -944,6 +1036,11 @@ function pluginIconSvg(pluginId: string): string {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${plugin.icon}</svg>`;
 }
 
+/** 元素列表里艺术字的图标：与动效/插件一致的镂空线性图标（「T」字形） */
+function textIconSvg(): string {
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h14M12 6v12M9 18h6" /></svg>';
+}
+
 function pluginColor(pluginId: string): string {
   return pluginRegistry.get(pluginId)?.color ?? "#8790a5";
 }
@@ -1063,20 +1160,34 @@ function exportLogs(): void {
   URL.revokeObjectURL(url);
 }
 
-/** 皮套窗口拖拽缩放后回传尺寸：预览比例同步，控制区显示实际宽高并切到自定义 */
+/** 皮套窗口拖拽缩放后回传尺寸：锁比例时按该比例吸附，自定义时直接采用 */
 function onAvatarWindowSize(payload: { width: number; height: number }): void {
-  const size = normalizeWindowSize(payload);
-  if (!size) return;
+  const raw = normalizeWindowSize(payload);
+  if (!raw) return;
+  if (programmaticResize) {
+    if (Date.now() > programmaticResize.until) {
+      programmaticResize = null;
+    } else {
+      // 程序化 setSize 期间的中间尺寸与最终回传都跳过：目标值已在 applyWindowSize 里保存过
+      return;
+    }
+  }
+  const preset = RATIO_PRESETS.find((item) => item.id === currentRatio.value);
+  const size = preset ? snapToRatio(raw, preset.id) : raw;
   if (
     linkageDraft.windowSize?.width === size.width &&
     linkageDraft.windowSize?.height === size.height
   ) {
     return; // 与控制区应用的一致（applyWindowSize 回环），不重复保存
   }
-  linkageDraft.windowSize = size;
+  if (preset && (size.width !== raw.width || size.height !== raw.height)) {
+    // 锁比例模式下窗口若偏离比例（例如最小尺寸钳制），主动纠回该比例
+    void applyWindowSize(size);
+    return;
+  }
+  linkageDraft.windowSize = { ...size };
   customSize.width = size.width;
   customSize.height = size.height;
-  currentRatio.value = "free";
   saveLinkage();
 }
 
@@ -1089,7 +1200,8 @@ onMounted(async () => {
   } catch (error) {
     addLog("error", "初始化失败", String(error));
   }
-  void refreshLive2d();
+  await refreshLive2d();
+  applyStartupWindow();
   const avatar = await Window.getByLabel("avatar");
   avatarWindowVisible.value = (await avatar?.isVisible()) ?? false;
   unlistenAvatarVisibility = await listen<{ visible: boolean }>(
@@ -1103,6 +1215,8 @@ onMounted(async () => {
   // 皮套窗口（创建/获得焦点时）请求补推：它可能在隐藏期间错过配置更新事件，按当前草稿立即同步
   unlistenAvatarStageRequest = await listen("avatar-stage-request", () => {
     void pushStageConfig(currentStageConfig());
+    // 皮套窗口可能错过比例切换事件，这里补推一次当前尺寸模式
+    void pushWindowRatio(currentRatio.value);
   });
 });
 
@@ -1966,7 +2080,7 @@ onBeforeUnmount(() => {
                           type="button"
                           class="decor-size-chip"
                           :class="{ active: currentRatio === 'free' }"
-                          @click="currentRatio = 'free'"
+                          @click="setRatio('free')"
                         >
                           自定义
                         </button>
@@ -1978,7 +2092,7 @@ onBeforeUnmount(() => {
                           size="small"
                           :min="360"
                           :max="960"
-                          @change="applyCustomSize"
+                          @change="applySizeFromHeight"
                         />
                         <el-input-number
                           v-model="customSize.height"
@@ -1986,7 +2100,7 @@ onBeforeUnmount(() => {
                           :min="360"
                           :max="3840"
                           :controls="false"
-                          @change="applyCustomSize"
+                          @change="applySizeFromHeight"
                         />
                       </div>
                       <div class="decor-ratio-slider">
@@ -1996,7 +2110,7 @@ onBeforeUnmount(() => {
                           size="small"
                           :min="280"
                           :max="1600"
-                          @change="applyCustomSize"
+                          @change="applySizeFromWidth"
                         />
                         <el-input-number
                           v-model="customSize.width"
@@ -2004,7 +2118,7 @@ onBeforeUnmount(() => {
                           :min="280"
                           :max="3840"
                           :controls="false"
-                          @change="applyCustomSize"
+                          @change="applySizeFromWidth"
                         />
                       </div>
                       <div class="decor-ratio-slider">
@@ -2133,14 +2247,9 @@ onBeforeUnmount(() => {
                           />
                           <span
                             v-else
-                            class="decor-thumb decor-thumb-glyph"
-                            :style="{
-                              color: decor.color,
-                              background: decor.color ? `${decor.color}1f` : 'rgba(135,144,165,0.12)',
-                              borderColor: decor.color ? `${decor.color}55` : 'rgba(135,144,165,0.3)',
-                            }"
-                            >字</span
-                          >
+                            class="decor-thumb decor-thumb-effect"
+                            v-html="textIconSvg()"
+                          />
                           <span class="decor-elem-name" :title="decor.name">{{ decor.name }}</span>
                           <el-switch
                             v-model="decor.enabled"

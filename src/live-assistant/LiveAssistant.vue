@@ -323,8 +323,10 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
         replied.value += 1;
         if (record.ruleName.includes("AI")) aiReplied = true;
       }
-      // AI 回复进字幕插件
-      if (record.ruleName.includes("AI") && record.text) void pushSubtitle(record.text, "ai");
+      // 回复正文进字幕插件：AI 与机械回复都要显示，AI 回复额外带标签
+      if (record.text && ["rehearsal", "queued", "info"].includes(record.status)) {
+        void pushSubtitle(record.text, record.ruleName.includes("AI") ? "ai" : "tts");
+      }
     }
     // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
     if (event.type === "chat" && event.content) {

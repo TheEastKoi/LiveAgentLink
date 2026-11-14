@@ -8,7 +8,7 @@ import { defaultAppearance } from "./registry";
 /**
  * 插件外观编辑器（复杂换肤）。
  * 背景：实色 / 渐变 / 透明 + 可选背景图；
- * 边框：无 / 实色 / 渐变 / 图片，边框带向外扩充（不压缩内容区），线宽控制厚度；
+ * 边框：无 / 实色 / 渐变 / 图片，线宽控制厚度；
  * 字体：族 / 颜色 / 字号 / 加粗。修改通过 update 事件整体发回。
  */
 const props = defineProps<{
@@ -201,7 +201,7 @@ async function onImageFileChange(event: Event, key: ImageKey): Promise<void> {
       </el-radio-group>
     </div>
 
-    <div class="plugin-appr-title">边框（向外扩充，不压缩内容区）</div>
+    <div class="plugin-appr-title">边框</div>
     <div class="decor-prop-row">
       <span class="decor-label">样式</span>
       <el-radio-group
@@ -294,7 +294,7 @@ async function onImageFileChange(event: Event, key: ImageKey): Promise<void> {
           @update:model-value="patch({ borderWidth: $event })"
         />
       </div>
-      <div v-if="appearance.borderType !== 'image'" class="decor-prop-row">
+      <div class="decor-prop-row">
         <span class="decor-label">圆角</span>
         <el-slider
           :model-value="appearance.borderRadius"

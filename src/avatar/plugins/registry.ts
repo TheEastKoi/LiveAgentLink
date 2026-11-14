@@ -130,6 +130,17 @@ export function applySkin(skin: PluginSkin): PluginAppearance {
   return { ...defaultAppearance(), ...skin.patch };
 }
 
+/**
+ * 内容/背景层的实际圆角：图片边框的内边界永远是直角（border-image 不能画圆角内边），
+ * 背景按 borderRadius 切圆角就会在四角露出一块三角缝隙、透出皮套窗口背景。
+ * 所以图片边框时内容区按直角收边（外圈圆角由边框裁剪框负责），边框带与背景严丝合缝。
+ */
+export function innerRadius(appearance: PluginAppearance): number {
+  const isImageBorder =
+    appearance.borderType === "image" && appearance.borderWidth > 0 && !!appearance.borderImage;
+  return isImageBorder ? 0 : appearance.borderRadius;
+}
+
 /** 背景层样式：实色/渐变/透明填充 + 可选背景图（叠在填充之上），圆角跟随外观 */
 export function backdropStyle(appearance: PluginAppearance): Record<string, string | undefined> {
   const colorLayer =
@@ -139,7 +150,7 @@ export function backdropStyle(appearance: PluginAppearance): Record<string, stri
         ? `linear-gradient(${appearance.bgGradientAngle}deg, ${rgba(appearance.bgColor, appearance.bgOpacity)}, ${rgba(appearance.bgColor2, appearance.bgOpacity)})`
         : "transparent";
   const style: Record<string, string | undefined> = {
-    borderRadius: `${appearance.borderRadius}px`,
+    borderRadius: `${innerRadius(appearance)}px`,
   };
   if (appearance.bgImage && appearance.bgImageLayer !== "top") {
     // 背景图叠在填充色之上（「内容上」图层时移到内容层之上，见 bgImageTop）
@@ -234,7 +245,7 @@ export function contentStyle(
 ): Record<string, string | undefined> {
   return {
     padding: `${appearance.padding}px`,
-    borderRadius: `${appearance.borderRadius}px`,
+    borderRadius: `${innerRadius(appearance)}px`,
     color: appearance.fontColor,
     fontFamily: appearance.fontFamily || undefined,
     fontWeight: appearance.bold ? "700" : "400",

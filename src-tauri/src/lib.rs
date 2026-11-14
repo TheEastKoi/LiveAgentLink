@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod avatar_frame;
 mod assistant;
 mod bridge;
 mod danmaku;
@@ -361,6 +363,16 @@ async fn request_song(
         start_song_playback(&app, state.inner(), &snapshot)?;
     }
     Ok(snapshot)
+}
+
+#[tauri::command]
+async fn song_cover(url: String) -> Result<String, String> {
+    songs::fetch_cover(&url).await
+}
+
+#[tauri::command]
+async fn song_lyrics(songmid: String) -> Result<Vec<songs::LyricLine>, String> {
+    songs::fetch_lyrics(&songmid).await
 }
 
 #[tauri::command]
@@ -913,15 +925,24 @@ async fn process_assistant_event(
             Ok(Some(plan)) => plans.push(plan),
             Ok(None) => {}
             Err(error) => {
-                return Ok(AssistantProcessResult {
-                    records: vec![AssistantDispatch {
-                        rule_name: "弹幕点歌".to_owned(),
-                        text: String::new(),
-                        status: "error".to_owned(),
-                        detail: error,
-                    }],
-                    token_used: state.assistant.tokens(),
+                records.push(AssistantDispatch {
+                    rule_name: "弹幕点歌".to_owned(),
+                    text: String::new(),
+                    status: "error".to_owned(),
+                    detail: error.clone(),
                 });
+                // 观众看不到运行日志：点歌失败也要在公屏回一句，
+                // 走和正常回复完全相同的发送通道（演练模式、队列、限流一致）
+                if let Some(user) = event.user.as_ref() {
+                    let _ = state.assistant.reserve_external(&user.id);
+                    plans.push(ReplyPlan {
+                        rule_id: "song-request".to_owned(),
+                        rule_name: "弹幕点歌".to_owned(),
+                        text: song_fallback_text(&event, &error),
+                        user_id: user.id.clone(),
+                        event_id: event.id.clone(),
+                    });
+                }
             }
         }
     }
@@ -1067,6 +1088,35 @@ fn validate_event(event: &LiveEvent) -> Result<(), String> {
     Ok(())
 }
 
+/// 点歌失败时给观众的公屏回话：按失败原因换一句话，避免静默
+fn song_fallback_text(event: &AssistantEvent, error: &str) -> String {
+    let nick = event
+        .user
+        .as_ref()
+        .map(|user| user.nickname.as_str())
+        .unwrap_or("你");
+    let content = event.content.as_deref().unwrap_or_default().trim();
+    let query: String = content
+        .strip_prefix("点歌")
+        .unwrap_or_default()
+        .trim_start_matches([' ', ':', '：', '，', ','])
+        .trim()
+        .chars()
+        .take(30)
+        .collect();
+    if error.contains("没有搜到") {
+        format!("{nick} 点的《{query}》没搜到，换个歌名或者带上歌手名再试试~")
+    } else if error.contains("队列已满") {
+        format!("点歌队列已经排满啦，{nick} 稍等一会儿再来点吧~")
+    } else if error.contains("正在播放或已在队列中") {
+        format!("这首已经在歌单里啦，{nick} 耐心等等哦~")
+    } else if error.contains("点歌格式") {
+        format!("{nick}，点歌格式是「点歌 歌名」，例如：点歌 晴天~")
+    } else {
+        format!("{nick} 的点歌没成功（{error}），等会儿再试试~")
+    }
+}
+
 async fn song_plan_from_event(
     event: &AssistantEvent,
     config: &AssistantConfig,
@@ -1202,6 +1252,19 @@ fn save_live2d_state(
         .repository
         .save_json_setting("live2d_state", &saved)
         .map_err(|error| error.to_string())
+}
+
+/// 皮套窗口缩放比例约束：Some(宽/高) 锁比例，None 自定义（自由缩放）
+#[tauri::command]
+fn set_avatar_aspect(aspect: Option<f64>) {
+    #[cfg(windows)]
+    {
+        avatar_frame::set_aspect(aspect);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = aspect;
+    }
 }
 
 #[tauri::command]
@@ -1375,6 +1438,13 @@ pub fn run() {
                     });
                 }
             }
+            // 皮套窗口按「原生客户端窗口」处理：拖动/缩放交给系统，这里挂上窗口子类
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("avatar") {
+                if let Ok(hwnd) = window.hwnd() {
+                    avatar_frame::attach(hwnd.0 as isize);
+                }
+            }
             // 上次选过 Live2D 皮肤时，启动即显示皮套窗口
             let avatar_autoshow = live2d_saved
                 .as_ref()
@@ -1413,6 +1483,8 @@ pub fn run() {
             request_song,
             skip_song,
             song_snapshot,
+            song_lyrics,
+            song_cover,
             check_sing_engine,
             prepare_sing_audio,
             start_story,
@@ -1422,7 +1494,8 @@ pub fn run() {
             game_snapshot,
             get_live2d_state,
             save_live2d_state,
-            set_live2d_root
+            set_live2d_root,
+            set_avatar_aspect
         ])
         .run(tauri::generate_context!())
         .expect("error while running LiveAgentLink");

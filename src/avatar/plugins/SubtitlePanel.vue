@@ -32,11 +32,45 @@ function onAppearanceUpdate(appearance: PluginAppearance): void {
         @update:model-value="emit('update', { ...props.config, maxLines: $event })"
       />
     </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">时长</span>
+      <el-slider
+        :model-value="Number(props.config.holdSec ?? 15)"
+        size="small"
+        :min="2"
+        :max="60"
+        @update:model-value="emit('update', { ...props.config, holdSec: $event })"
+      />
+      <el-input-number
+        :model-value="Number(props.config.holdSec ?? 15)"
+        size="small"
+        :min="2"
+        :max="60"
+        :controls="false"
+        @update:model-value="emit('update', { ...props.config, holdSec: $event })"
+      />
+    </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">打字机</span>
+      <el-switch
+        :model-value="props.config.typewriter !== false"
+        size="small"
+        @update:model-value="emit('update', { ...props.config, typewriter: $event })"
+      />
+      <span class="pg-hint">回复时逐字出现，超时自动淡出</span>
+    </div>
     <AppearancePanel :appearance="appearanceOf(props.config)" @update="onAppearanceUpdate" />
   </div>
 </template>
 
 <style scoped>
+.pg-hint {
+  flex: 1;
+  min-width: 0;
+  color: #8790a5;
+  font-size: 10px;
+}
+
 .plugin-panel {
   display: flex;
   flex-direction: column;

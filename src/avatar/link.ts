@@ -25,8 +25,10 @@ export interface Live2dLinkage {
   decorations: AvatarDecoration[];
   /** 角色手动视图：null = 自动适配窗口；x=水平位置%(50 居中)，y=相对自动位置的垂直偏移%（正向下），scale=相对自动缩放%(100=自动大小) */
   modelView: ModelView | null;
-  /** 皮套窗口逻辑尺寸（宽×高 px），null = 默认 420×560；预览区按此比例显示 */
+  /** 皮套窗口逻辑尺寸（宽×高 px），null = 默认 432×768（9:16）；预览区按此比例显示 */
   windowSize: WindowSize | null;
+  /** 皮套窗口尺寸模式：free = 自定义（可自由改宽高）；其余为锁定的比例，拖拽只能等比缩放 */
+  windowRatio: WindowRatioId;
 }
 
 /** Live2D 角色在皮套窗口内的手动视图参数 */
@@ -48,6 +50,54 @@ export interface DecorationScene {
 export interface WindowSize {
   width: number;
   height: number;
+}
+
+/** 皮套窗口尺寸模式：free = 自定义（拖拽可自由改宽高）；其余为锁定比例（拖拽只能等比缩放） */
+export type WindowRatioId = "free" | "4:3" | "16:9" | "1:1" | "9:16";
+
+/** 锁比例预设（宽 : 高）；「自定义」不在列表中 */
+export const WINDOW_RATIOS: { id: Exclude<WindowRatioId, "free">; w: number; h: number }[] = [
+  { id: "4:3", w: 4, h: 3 },
+  { id: "16:9", w: 16, h: 9 },
+  { id: "1:1", w: 1, h: 1 },
+  { id: "9:16", w: 9, h: 16 },
+];
+
+/** 兼容旧配置：缺省或非法值一律按 9:16 处理 */
+export function normalizeWindowRatio(raw: unknown): WindowRatioId {
+  if (raw === "free") return "free";
+  return WINDOW_RATIOS.some((item) => item.id === raw) ? (raw as WindowRatioId) : "9:16";
+}
+
+/** 锁比例时的宽/高；自定义返回 null */
+export function ratioAspect(id: WindowRatioId): number | null {
+  const preset = WINDOW_RATIOS.find((item) => item.id === id);
+  return preset ? preset.w / preset.h : null;
+}
+
+/**
+ * 把尺寸按比例吸附到合法范围：先按宽推高；横屏比例（16:9/4:3）在窄宽下
+ * 高度会低于 360 的下限，此时改按高度反推宽度，保证高宽比不变。
+ */
+export function snapToRatio(size: WindowSize, id: WindowRatioId): WindowSize {
+  const aspect = ratioAspect(id);
+  if (!aspect) return size;
+  let width = Math.min(3840, Math.max(280, Math.round(size.width)));
+  let height = Math.round(width / aspect);
+  if (height < 360) {
+    height = 360;
+    width = Math.round(height * aspect);
+  } else if (height > 3840) {
+    height = 3840;
+    width = Math.round(height * aspect);
+  }
+  width = Math.min(3840, Math.max(280, width));
+  height = Math.round(width / aspect);
+  if (height < 360 || height > 3840) {
+    height = Math.min(3840, Math.max(360, Math.round(height)));
+    width = Math.round(height * aspect);
+  }
+  return { width, height };
 }
 
 /** 推送给皮套窗口的舞台配置（图层 + 角色视图） */
@@ -243,6 +293,7 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
     decorations: scenes[0]?.decorations ?? [],
     modelView: normalizeModelView(value.modelView),
     windowSize: normalizeWindowSize(value.windowSize),
+    windowRatio: normalizeWindowRatio(value.windowRatio),
   };
 }
 
@@ -293,6 +344,14 @@ export async function loadAvatarModel(id: string): Promise<void> {
 export async function pushStageConfig(config: AvatarStageConfig): Promise<void> {
   void config; // 保留签名兼容既有调用点；实际同步由皮套窗口主动拉取
   await emit("avatar-stage-dirty");
+}
+
+/**
+ * 通知皮套窗口当前尺寸模式：锁比例时它只能等比缩放，只有 free（自定义）
+ * 才允许自由拉伸。只发一个短字符串，不受大事件体积限制。
+ */
+export async function pushWindowRatio(id: WindowRatioId): Promise<void> {
+  await emit("avatar-window-ratio", id);
 }
 
 let expressionGate = 0;

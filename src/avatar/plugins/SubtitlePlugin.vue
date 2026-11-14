@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { pluginFeedKey } from "./feed";
 import PluginShell from "./PluginShell.vue";
@@ -7,8 +7,10 @@ import type { PluginStageProps } from "./registry";
 import { appearanceOf } from "./registry";
 
 /**
- * AI 回复字幕：区域内滚动显示 AI 回复内容（直播伴侣同款字幕条）。
+ * AI 回复字幕：平时整块隐藏，AI 回复时才淡入出现（打字机逐字显示），
+ * 一段字幕停留超过设定时长后自动淡出。
  * 数据源：宿主窗口 inject 的插件 feed 的 subtitles 通道（LiveAssistant 的 AI 回复）。
+ * 装扮台编辑态始终显示内容，方便选中与调外观。
  */
 const props = defineProps<PluginStageProps>();
 
@@ -22,16 +24,78 @@ const maxLines = computed(() => {
 
 /** 最近 N 条字幕，最新在底部 */
 const lines = computed(() => (feed?.subtitles ?? []).slice(-maxLines.value));
+const newest = computed(() => lines.value[lines.value.length - 1] ?? null);
+
+/** 一段字幕在画面上停留多久（秒），超时淡出 */
+const holdMs = computed(() => {
+  const value = Number(props.config.holdSec);
+  if (!Number.isFinite(value) || value <= 0) return 15_000;
+  return Math.min(60, Math.max(2, value)) * 1000;
+});
+
+/** 0.5s 心跳：驱动「停留超时」判断，不需要每帧重算 */
+const now = ref(Date.now());
+let tickTimer = 0;
+
+/** 有字幕且没超过停留时长才显示，AI 不回复时整块不存在（透明） */
+const active = computed(() => {
+  const line = newest.value;
+  if (!line) return false;
+  return now.value - Number(line.ts ?? 0) < holdMs.value;
+});
+
+/** 打字机：新回复逐字显现 */
+const typewriter = computed(() => props.config.typewriter !== false);
+const typed = ref(0);
+let typeTimer = 0;
+
+watch(
+  () => newest.value?.id ?? "",
+  () => {
+    typed.value = typewriter.value ? 0 : (newest.value?.text ?? "").length;
+  },
+  { immediate: true },
+);
+
+const typing = computed(() => {
+  const text = newest.value?.text ?? "";
+  return typewriter.value && active.value && typed.value < text.length;
+});
+
+/** 字号随窗口缩放走 CSS，逐字显示只对最新一条生效，历史行直接出全 */
+function shownText(line: { id: string; text: string }): string {
+  if (!newest.value || line.id !== newest.value.id || !typewriter.value) return line.text;
+  return line.text.slice(0, typed.value);
+}
+
+onMounted(() => {
+  tickTimer = window.setInterval(() => {
+    now.value = Date.now();
+  }, 500);
+  typeTimer = window.setInterval(() => {
+    const text = newest.value?.text ?? "";
+    if (!typewriter.value) {
+      typed.value = text.length;
+      return;
+    }
+    if (typed.value < text.length) typed.value = Math.min(text.length, typed.value + 1);
+  }, 50);
+});
+
+onBeforeUnmount(() => {
+  window.clearInterval(tickTimer);
+  window.clearInterval(typeTimer);
+});
 </script>
 
 <template>
   <PluginShell :appearance="appearance" :font-scale="2.4">
-    <div class="plugin-subtitle">
-      <div v-for="line in lines" :key="line.id" class="ps-line">
-        <span v-if="line.kind === 'ai'" class="ps-tag">AI</span>
-        <span class="ps-text">{{ line.text }}</span>
+    <div class="plugin-subtitle" :class="{ 'is-active': active }">
+      <div v-for="line in lines" v-show="active" :key="line.id" class="ps-line">
+        <span class="ps-text">
+          {{ shownText(line) }}<span v-if="typing && line.id === newest?.id" class="ps-caret" />
+        </span>
       </div>
-      <div v-if="!lines.length" class="ps-empty">等待 AI 回复…</div>
     </div>
   </PluginShell>
 </template>
@@ -40,41 +104,70 @@ const lines = computed(() => (feed?.subtitles ?? []).slice(-maxLines.value));
 .plugin-subtitle {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
   gap: 0.3em;
   width: 100%;
   height: 100%;
   overflow: hidden;
   pointer-events: none;
+  opacity: 0;
+  transform: translateY(0.6em);
+  transition:
+    opacity 400ms ease,
+    transform 400ms cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+
+.plugin-subtitle.is-active {
+  opacity: 1;
+  transform: none;
 }
 
 .ps-line {
   display: flex;
+  width: 100%;
   align-items: baseline;
+  justify-content: center;
   gap: 0.5em;
   line-height: 1.5;
+  animation: ps-rise 320ms cubic-bezier(0.2, 0.8, 0.3, 1) both;
 }
 
-.ps-tag {
-  flex: none;
-  padding: 0 0.45em;
-  border-radius: 999px;
-  background: rgba(91, 110, 232, 0.85);
-  color: #ffffff;
-  font-size: 0.7em;
-  font-weight: 700;
+@keyframes ps-rise {
+  from {
+    opacity: 0;
+    transform: translateY(0.45em);
+    filter: blur(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
 }
 
 .ps-text {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
+  text-align: center;
   word-break: break-word;
 }
 
-.ps-empty {
-  text-align: center;
-  font-size: 0.85em;
-  opacity: 0.55;
+.ps-caret {
+  display: inline-block;
+  width: 0.09em;
+  height: 0.95em;
+  margin-left: 0.1em;
+  background: currentcolor;
+  vertical-align: -0.12em;
+  animation: ps-blink 900ms steps(1, end) infinite;
 }
+
+@keyframes ps-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
 </style>

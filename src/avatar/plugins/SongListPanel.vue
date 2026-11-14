@@ -15,21 +15,20 @@ function onAppearanceUpdate(appearance: PluginAppearance): void {
 <template>
   <div class="plugin-panel">
     <div class="decor-prop-row">
-      <span class="decor-label">行数</span>
-      <el-slider
-        :model-value="Number(props.config.maxRows ?? 5)"
+      <span class="decor-label">浅色卡</span>
+      <el-switch
+        :model-value="props.config.light !== false"
         size="small"
-        :min="1"
-        :max="10"
-        @update:model-value="emit('update', { ...props.config, maxRows: $event })"
+        @update:model-value="emit('update', { ...props.config, light: $event })"
       />
-      <el-input-number
-        :model-value="Number(props.config.maxRows ?? 5)"
+      <span class="pg-hint">关闭后跟随边框深浅配色</span>
+    </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">下一首</span>
+      <el-switch
+        :model-value="props.config.showNext !== false"
         size="small"
-        :min="1"
-        :max="10"
-        :controls="false"
-        @update:model-value="emit('update', { ...props.config, maxRows: $event })"
+        @update:model-value="emit('update', { ...props.config, showNext: $event })"
       />
     </div>
     <AppearancePanel :appearance="appearanceOf(props.config)" @update="onAppearanceUpdate" />
@@ -37,6 +36,13 @@ function onAppearanceUpdate(appearance: PluginAppearance): void {
 </template>
 
 <style scoped>
+.pg-hint {
+  flex: 1;
+  min-width: 0;
+  color: #8790a5;
+  font-size: 10px;
+}
+
 .plugin-panel {
   display: flex;
   flex-direction: column;

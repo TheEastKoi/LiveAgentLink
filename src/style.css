@@ -1379,7 +1379,7 @@ button {
 /* 三栏：左添加/比例 · 中画布 · 右元素/属性 */
 .decor-studio {
   display: grid;
-  grid-template-columns: 230px minmax(300px, 1fr) 300px;
+  grid-template-columns: 230px minmax(300px, 1fr) 344px;
   gap: 14px;
   margin-top: 12px;
   align-items: start;
@@ -1809,8 +1809,8 @@ button {
 .decor-props {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 14px;
+  padding: 16px 16px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--panel);
@@ -1820,11 +1820,12 @@ button {
 .decor-prop-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  min-height: 26px;
 }
 
 .decor-prop-row > .decor-label {
-  width: 36px;
+  width: 48px;
   flex-shrink: 0;
   font-size: 10px;
   color: #8790a5;
@@ -1836,13 +1837,33 @@ button {
 }
 
 .decor-prop-row .el-input-number {
-  width: 60px;
+  width: 64px;
   flex-shrink: 0;
 }
 
 .decor-label {
   color: #4d5871;
+  font-size: 10px;
+}
+
+/* 属性面板里的控件文字整体收小，和皮套窗口（432×768 逻辑像素）的观感更贴近 */
+.decor-props .el-input__inner,
+.decor-props .el-select__placeholder,
+.decor-props .el-radio-button__inner,
+.decor-props .el-range-input {
   font-size: 11px;
+}
+
+.decor-props .el-radio-button__inner {
+  padding: 4px 9px;
+}
+
+.decor-props .el-input-number {
+  width: 58px;
+}
+
+.decor-props .el-slider__runway {
+  margin: 10px 0;
 }
 
 /* 艺术字：添加表单与缩略图 */
@@ -1870,22 +1891,6 @@ button {
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 元素列表里艺术字的固定图标：「字」字形，用元素自身颜色做淡色底，不用内容当图标 */
-.decor-thumb-glyph {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  min-width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid;
-  border-radius: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1;
 }
 
 .decor-label-inline {

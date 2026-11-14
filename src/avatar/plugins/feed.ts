@@ -106,6 +106,10 @@ export interface GiftMapping {
   gift: string;
   actionType: "motion" | "expression";
   action: string;
+  /** 礼物图标：内置 emoji 预设，或上传图片压成的 data:image/png;base64 */
+  icon?: string;
+  /** 皮套窗口里图标后显示的文字（描述）；留空时按「显示礼物名称」开关回落到 gift */
+  desc?: string;
 }
 
 /**

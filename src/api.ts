@@ -19,6 +19,12 @@ import type {
   SongSnapshot,
 } from "./live-assistant/types";
 
+/** 一行歌词（毫秒时间轴） */
+export interface LyricLine {
+  timeMs: number;
+  text: string;
+}
+
 export const api = {
   listRules: () => invoke<TriggerRule[]>("list_rules"),
   saveRule: (rule: TriggerRule) => invoke<TriggerRule>("save_rule", { rule }),
@@ -54,6 +60,8 @@ export const api = {
     invoke<SongSnapshot>("request_song", { query, userId, nickname }),
   skipSong: () => invoke<SongSnapshot>("skip_song"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
+  songLyrics: (songmid: string) => invoke<LyricLine[]>("song_lyrics", { songmid }),
+  songCover: (url: string) => invoke<string>("song_cover", { url }),
   checkSingEngine: () => invoke<{ speakers: string[] }>("check_sing_engine"),
   prepareSingAudio: (songmid: string, raw?: boolean) =>
     invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid, raw }),
@@ -67,4 +75,6 @@ export const api = {
     invoke<void>("save_live2d_state", { currentModelId, linkage }),
   setLive2dRoot: (path: string) =>
     invoke<Live2dUiState>("set_live2d_root", { path }),
+  /** 皮套窗口缩放比例约束：null 表示自定义（自由缩放），否则缩放时保持该宽高比 */
+  setAvatarAspect: (aspect: number | null) => invoke<void>("set_avatar_aspect", { aspect }),
 };

@@ -15,6 +15,18 @@ const props = defineProps<PluginStageProps>();
 
 const appearance = computed(() => appearanceOf(props.config));
 const mappings = computed(() => (props.config.mappings ?? []) as GiftMapping[]);
+
+function iconOf(mapping: GiftMapping): string {
+  return typeof mapping.icon === "string" ? mapping.icon : "";
+}
+
+/** 图标后显示的文字：优先用编排里填的描述，留空时按开关回落到礼物名 */
+function textOf(mapping: GiftMapping): string {
+  const desc = String(mapping.desc ?? "").trim();
+  if (desc) return desc;
+  if (props.config.showName === false) return "";
+  return String(mapping.gift ?? "").trim();
+}
 </script>
 
 <template>
@@ -22,15 +34,17 @@ const mappings = computed(() => (props.config.mappings ?? []) as GiftMapping[]);
     <div class="plugin-gift">
       <div class="pg-head">
         <span class="pg-title">礼物互动</span>
-        <span class="pg-count">{{ mappings.length }} 条编排</span>
       </div>
       <div class="pg-body">
         <div v-for="mapping in mappings" :key="`${mapping.gift}-${mapping.action}`" class="pg-row">
-          <span class="pg-gift">{{ mapping.gift || "（未命名礼物）" }}</span>
-          <span class="pg-arrow">→</span>
-          <span class="pg-action">
-            {{ mapping.actionType === "motion" ? "动作" : "表情" }} · {{ mapping.action || "未设置" }}
-          </span>
+          <img
+            v-if="iconOf(mapping).startsWith('data:')"
+            class="pg-gift-icon"
+            :src="iconOf(mapping)"
+            alt=""
+          />
+          <span v-else-if="iconOf(mapping)" class="pg-gift-icon">{{ iconOf(mapping) }}</span>
+          <span v-if="textOf(mapping)" class="pg-gift-name">{{ textOf(mapping) }}</span>
         </div>
         <div v-if="!mappings.length" class="pg-empty">
           还没有编排：在右侧「礼物互动」里添加 礼物 → 动作/表情
@@ -63,11 +77,6 @@ const mappings = computed(() => (props.config.mappings ?? []) as GiftMapping[]);
   font-weight: 700;
 }
 
-.pg-count {
-  font-size: 0.8em;
-  opacity: 0.6;
-}
-
 .pg-body {
   display: flex;
   flex-direction: column;
@@ -77,32 +86,27 @@ const mappings = computed(() => (props.config.mappings ?? []) as GiftMapping[]);
 
 .pg-row {
   display: flex;
-  align-items: baseline;
-  gap: 0.45em;
+  align-items: center;
+  gap: 0.35em;
   line-height: 1.5;
-}
-
-.pg-gift {
-  flex: none;
-  max-width: 9em;
-  overflow: hidden;
   color: #ffd75e;
   font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
-.pg-arrow {
+.pg-gift-icon {
   flex: none;
-  opacity: 0.55;
+  width: 1.05em;
+  height: 1.05em;
+  object-fit: contain;
+  line-height: 1;
 }
 
-.pg-action {
+.pg-gift-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  white-space: nowrap;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pg-empty {

@@ -9,6 +9,7 @@ import {
   frameClipStyle,
   frameImageStyle,
   frameStyle,
+  innerRadius,
 } from "./registry";
 
 /**
@@ -36,7 +37,7 @@ const frame = computed(() => frameStyle(props.appearance));
 /** 背景图置顶层（内容之上、边框之下）；null = 不渲染该层 */
 const bgImgTop = computed(() => bgImageTop(props.appearance));
 const bgImgTopStyle = computed<Record<string, string>>(() => ({
-  borderRadius: `${props.appearance.borderRadius}px`,
+  borderRadius: `${innerRadius(props.appearance)}px`,
   ...(bgImgTop.value ? { backgroundImage: `url("${bgImgTop.value}")` } : {}),
 }));
 </script>

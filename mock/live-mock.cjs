@@ -178,6 +178,52 @@ async function sendEvent(kind, viewer, extra = {}) {
   return { status: res.status, entry };
 }
 
+/**
+ * 冒充浏览器扩展上报页面状态（/v1/page）：
+ * 软件只把「页面已连接 + tabId」当作可发送目标，缺这步时出站队列写入会被拒（bridge.rs enqueue）。
+ */
+async function postPage() {
+  if (!state.token) return;
+  await fetch(`${BRIDGE}/v1/page`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-live-agent-token": state.token },
+    body: JSON.stringify({
+      pageUrl: `https://live.douyin.com/${state.roomId}`,
+      title: "Mock 直播间",
+      hasInput: true,
+      tabId: 1,
+    }),
+  }).catch(() => {});
+}
+
+/**
+ * 把 mock 房间绑定到软件桥接（等价于浏览器扩展点「链接直播间」）。
+ * 软件只接收「已绑定房间」的帧，不绑定的话事件会被静默丢弃（bridge.rs accepts_event）。
+ */
+async function bindRoom() {
+  if (!state.token) return { ok: false, reason: "缺少令牌" };
+  try {
+    const res = await fetch(`${BRIDGE}/v1/bind`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-live-agent-token": state.token,
+      },
+      body: JSON.stringify({
+        roomUrl: `https://live.douyin.com/${state.roomId}`,
+        pageUrl: `https://live.douyin.com/${state.roomId}`,
+      }),
+    });
+    const text = await res.text();
+    console.log(`[bind] ${res.status} ${text}`);
+    void postPage();
+    return { ok: res.ok, status: res.status, body: text };
+  } catch (error) {
+    console.log(`[bind] 失败：${error.message}`);
+    return { ok: false, reason: String(error.message) };
+  }
+}
+
 // ---------- 假观众池 ----------
 const VIEWERS = [
   { id: 100001, nick: "辣条小王子", level: 12, fan: true },
@@ -369,9 +415,14 @@ const server = http.createServer((req, res) => {
         if (req.method === "POST") {
           if (typeof data.token === "string") state.token = data.token.trim();
           if (typeof data.roomId === "string" && /^\d{5,25}$/.test(data.roomId)) state.roomId = data.roomId.trim();
+          if (state.token) await bindRoom();
         }
         json({ token: state.token, roomId: state.roomId });
         break;
+      case "/api/bind": {
+        json(await bindRoom());
+        break;
+      }
       case "/api/probe": {
         try {
           const r = await fetch(`${BRIDGE}/v1/health`);
@@ -424,4 +475,7 @@ state.token = findToken();
 server.listen(MOCK_PORT, "127.0.0.1", () => {
   console.log(`直播弹幕 Mock 已启动： http://127.0.0.1:${MOCK_PORT}`);
   console.log(`目标桥接： ${BRIDGE}${state.token ? "（令牌已自动读取）" : "（令牌未找到，请在页面手动填写）"}`);
+  if (state.token) bindRoom().catch(() => {});
+  // 每 5 秒冒充扩展上报页面状态，让软件认为「直播间页面已连接」（tabId=1）
+  setInterval(() => { void postPage(); }, 5000);
 });

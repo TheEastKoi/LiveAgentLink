@@ -1,19 +1,19 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, provide, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
-import { modelFileUrl, normalizeLinkage, stemOf } from "./link";
+import { modelFileUrl, normalizeLinkage, normalizeWindowRatio, ratioAspect, stemOf } from "./link";
 import { pluginStageComponent } from "./plugins/registry";
 import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
 import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource, preserveHiDpiBacking } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
-import type { AvatarDecoration, AvatarStageConfig, ModelView } from "./link";
+import type { AvatarDecoration, AvatarStageConfig, ModelView, WindowRatioId } from "./link";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 
@@ -21,7 +21,6 @@ const isTauri = "__TAURI_INTERNALS__" in window;
 const currentWindow = isTauri ? getCurrentWindow() : null;
 const locked = ref(false);
 const menuOpen = ref(false);
-const resizing = ref(false);
 const speaking = ref(false);
 const loadStatus = ref<LoadStatus>("idle");
 const errorMessage = ref("");
@@ -31,6 +30,11 @@ const stageHost = ref<HTMLElement>();
 const decorations = ref<AvatarDecoration[]>([]);
 /** 角色手动视图：null = 自动适配窗口 */
 const modelView = ref<ModelView | null>(null);
+/**
+ * 尺寸模式：主窗口选定 4:3/16:9/1:1/9:16 时拖拽只能等比缩放，
+ * 只有「自定义」才允许自由改宽高（模式由主窗口经 avatar-window-ratio 事件下发）
+ */
+const ratioMode = ref<WindowRatioId>("9:16");
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
 const effectRuns = new Map<string, () => void>();
 /** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
@@ -305,38 +309,46 @@ async function hideWindow(): Promise<void> {
   await currentWindow.hide();
 }
 
+const menuButton = ref<HTMLButtonElement>();
+const menuPanel = ref<HTMLElement>();
+
+/**
+ * 拖动和缩放都走 Windows 的系统移动循环：
+ * startDragging / startResizeDragging 由系统接管光标，之后窗口跟着鼠标走，
+ * 不是由 JS 逐帧调 setPosition（一次 IPC 要几十毫秒，必然不跟手）。
+ * 锁比例由 Rust 侧 WM_SIZING 在缩放过程中直接修正矩形（见 src-tauri/src/avatar_frame.rs）。
+ */
+let aspectSyncTimer = 0;
+
+/** 把当前比例同步给 Rust：原生缩放过程中由 WM_SIZING 保持该比例 */
+function syncAspect(): void {
+  if (!isTauri) return;
+  window.clearTimeout(aspectSyncTimer);
+  aspectSyncTimer = window.setTimeout(() => {
+    void api.setAvatarAspect(ratioAspect(ratioMode.value)).catch(() => undefined);
+  }, 50);
+}
+
 async function startDragging(event: PointerEvent): Promise<void> {
   if (locked.value || event.button !== 0 || !currentWindow) return;
+  // 隐式指针捕获挂在真正被按到的元素（canvas/插件）上，不释放的话系统拿不到鼠标
+  try {
+    (event.target as Element | null)?.releasePointerCapture?.(event.pointerId);
+  } catch {
+    /* 指针可能本来就没被捕获 */
+  }
   await currentWindow.startDragging();
 }
 
-let startX = 0;
-let startY = 0;
-let startWidth = 420;
-let startHeight = 560;
-
-async function startResize(event: PointerEvent): Promise<void> {
+/** 右下角缩放：系统原生缩放循环，比例由 Rust 的 WM_SIZING 保持 */
+async function startNativeResize(event: PointerEvent): Promise<void> {
   if (locked.value || event.button !== 0 || !currentWindow) return;
-  const target = event.currentTarget as HTMLElement;
-  const size = await currentWindow.innerSize();
-  const scale = await currentWindow.scaleFactor();
-  startX = event.screenX;
-  startY = event.screenY;
-  startWidth = size.width / scale;
-  startHeight = size.height / scale;
-  resizing.value = true;
-  target.setPointerCapture(event.pointerId);
-}
-
-async function resizeWindow(event: PointerEvent): Promise<void> {
-  if (!resizing.value || locked.value || !currentWindow) return;
-  const width = Math.max(280, startWidth + event.screenX - startX);
-  const height = Math.max(360, startHeight + event.screenY - startY);
-  await currentWindow.setSize(new LogicalSize(width, height));
-}
-
-function stopResize(): void {
-  resizing.value = false;
+  try {
+    (event.target as Element | null)?.releasePointerCapture?.(event.pointerId);
+  } catch {
+    /* 同上 */
+  }
+  await currentWindow.startResizeDragging("SouthEast");
 }
 
 /**
@@ -376,6 +388,7 @@ onMounted(async () => {
   await loadInitial();
   // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准
   const initial = normalizeLinkage(cachedState?.linkage);
+  ratioMode.value = initial.windowRatio;
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
   window.addEventListener("resize", onWindowResize);
   if (!currentWindow) return;
@@ -404,6 +417,9 @@ onMounted(async () => {
     await listen<{ channel: FeedChannel; item: unknown }>("avatar-plugin-data", (event) => {
       applyRemoteItem(feed, event.payload.channel, event.payload.item);
     }),
+    await listen<WindowRatioId>("avatar-window-ratio", (event) => {
+      ratioMode.value = normalizeWindowRatio(event.payload);
+    }),
     await listen("avatar-reset", resetPose),
     await currentWindow.onCloseRequested(async (event) => {
       event.preventDefault();
@@ -413,6 +429,7 @@ onMounted(async () => {
   // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
   // 隐藏期间错过的 avatar-stage 更新一次性对齐（含场景切换、元素拖动结果）
   await emit("avatar-stage-request");
+  syncAspect();
   unlistenFns.push(
     await currentWindow.onFocusChanged(({ payload: focused }) => {
       if (focused) void emit("avatar-stage-request");
@@ -424,6 +441,7 @@ onMounted(async () => {
   unlistenFns.push(
     await currentWindow.onResized(() => {
       fitModel();
+      syncAspect();
       window.clearTimeout(sizeReportTimer);
       sizeReportTimer = window.setTimeout(() => {
         void (async () => {
@@ -439,7 +457,13 @@ onMounted(async () => {
   );
 });
 
+// 比例 / 锁定 / 菜单开合都会影响原生手势的判定，变化后重新上报
+watch(ratioMode, () => {
+  void nextTick(syncAspect);
+});
+
 onBeforeUnmount(() => {
+  window.clearTimeout(aspectSyncTimer);
   window.removeEventListener("resize", onWindowResize);
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
@@ -451,9 +475,8 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="avatar-window"
-    :class="{ locked, resizing }"
-    @contextmenu.prevent="menuOpen = true"
-    @click="menuOpen = false"
+    :class="{ locked }"
+    @contextmenu.prevent
   >
     <div
       ref="stageHost"
@@ -534,15 +557,23 @@ onBeforeUnmount(() => {
 
     <div
       class="avatar-resize-handle"
-      title="拖拽缩放"
-      @pointerdown="startResize"
-      @pointermove="resizeWindow"
-      @pointerup="stopResize"
-      @pointercancel="stopResize"
+      title="拖拽右下角缩放"
+      @pointerdown="startNativeResize"
     />
+
+    <button
+      ref="menuButton"
+      class="avatar-menu-btn"
+      type="button"
+      title="皮套窗口菜单"
+      @click.stop="menuOpen = !menuOpen"
+    >
+      ⋮
+    </button>
 
     <div
       v-if="menuOpen"
+      ref="menuPanel"
       class="avatar-context-menu"
       @click.stop
       @contextmenu.prevent

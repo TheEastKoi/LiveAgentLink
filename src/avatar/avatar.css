@@ -262,7 +262,33 @@ video.stage-preview-decor {
   bottom: 0;
   width: 24px;
   height: 24px;
+  /* 右下角热区由 Rust 窗口子类返回 HTBOTTOMRIGHT，这里只留视觉角标 */
   cursor: nwse-resize;
+  pointer-events: none;
+}
+
+.avatar-menu-btn {
+  position: absolute;
+  z-index: 21;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(143, 156, 197, 0.25);
+  border-radius: 8px;
+  background: rgba(27, 35, 58, 0.55);
+  color: rgba(214, 222, 245, 0.85);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  /* 窗口大部分区域被映射成标题栏，webview 收不到 hover，按钮必须常显 */
+  opacity: 0.55;
+  transition: opacity 0.15s ease;
+}
+
+.avatar-menu-btn:hover {
+  opacity: 1;
 }
 
 .avatar-resize-handle::after {

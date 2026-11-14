@@ -8,3 +8,5 @@ Thumbs.db
 .reference/
 live2D/*/psd/
 *.log
+.dev/
+.l2d-edge-profile/
