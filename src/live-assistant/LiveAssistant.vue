@@ -8,6 +8,7 @@ import { SpeechQueue } from "../speech";
 import {
   fireAiReplyReaction,
   fireEventExpression,
+  isAiDispatch,
   loadLive2dState,
   avatarSpeechStarted,
   avatarSpeechEnded,
@@ -319,14 +320,15 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
     let aiReplied = false;
     for (const record of result.records) {
       addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (["rehearsal", "queued"].includes(record.status)) {
-        replied.value += 1;
-        if (record.ruleName.includes("AI")) aiReplied = true;
-      }
-      // 回复正文进字幕插件：AI 与机械回复都要显示，AI 回复额外带标签
-      if (record.text && ["rehearsal", "queued", "info"].includes(record.status)) {
-        void pushSubtitle(record.text, record.ruleName.includes("AI") ? "ai" : "tts");
-      }
+      if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
+      const isAi = record.ruleName.includes("AI");
+      // 只要生成了正文就算「说过话」：即使公屏发送失败（直连模式没加载扩展时必然失败），
+      // 皮套窗口的表情/动作也要跟着动，否则表现就是「AI 全接管毫无反应」
+      // AI 全接管模式下机械回复（观众记忆/关键词等）占多数，这些正文同样要让皮套动起来，
+      // 否则 fallback 模式（机械优先）下永远走不到自主表情/动作
+      if (record.text && (isAi || isAiDispatch())) aiReplied = true;
+      // 正文一律进字幕插件：发送失败时同样是给观众看的内容，AI 回复带标签
+      if (record.text) void pushSubtitle(record.text, isAi ? "ai" : "tts");
     }
     // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
     if (event.type === "chat" && event.content) {
@@ -603,7 +605,7 @@ async function runAssistantTick(): Promise<void> {
       if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
     }
     // 暖场也走 Live2D 联动：AI 暖场触发专属表情
-    if (result.records.some((record) => record.ruleName.includes("AI"))) {
+    if (result.records.some((record) => record.text && record.ruleName.includes("AI"))) {
       void fireAiReplyReaction();
     }
   } catch (error) {

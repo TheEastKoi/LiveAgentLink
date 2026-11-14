@@ -467,6 +467,11 @@ export async function fireAiAutonomousReaction(): Promise<void> {
   }
 }
 
+/** 当前是否 AI 全接管调度（此时机械回复也该让皮套动起来） */
+export function isAiDispatch(): boolean {
+  return currentLinkage().dispatchMode === "ai";
+}
+
 /** 直播互动里的「AI 回复」联动入口：按调度模式分流 */
 export async function fireAiReplyReaction(): Promise<void> {
   if (currentLinkage().dispatchMode === "ai") {
