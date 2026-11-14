@@ -6,7 +6,7 @@ import { emit as emitTauri, listen, type UnlistenFn } from "@tauri-apps/api/even
 import { api } from "../api";
 import { SpeechQueue } from "../speech";
 import {
-  fireAiReplyExpression,
+  fireAiReplyReaction,
   fireEventExpression,
   loadLive2dState,
   avatarSpeechStarted,
@@ -336,7 +336,7 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
       void dispatchGiftChoreography(event.gift.name);
     }
     // Live2D 联动：直播事件按映射触发表情，AI 回复优先使用专属表情
-    if (aiReplied) void fireAiReplyExpression();
+    if (aiReplied) void fireAiReplyReaction();
     else void fireEventExpression(event.type);
     void refreshAudienceThrottled();
   } catch (error) {
@@ -604,7 +604,7 @@ async function runAssistantTick(): Promise<void> {
     }
     // 暖场也走 Live2D 联动：AI 暖场触发专属表情
     if (result.records.some((record) => record.ruleName.includes("AI"))) {
-      void fireAiReplyExpression();
+      void fireAiReplyReaction();
     }
   } catch (error) {
     addRecord("error", "暖场调度失败", String(error));

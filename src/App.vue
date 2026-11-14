@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watchEffect } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
@@ -22,6 +22,7 @@ import {
   pushWindowRatio,
   snapToRatio,
   resetExpression,
+  setModelCatalog,
   avatarSpeechStarted,
   avatarSpeechEnded,
   stemOf,
@@ -150,6 +151,10 @@ const expressionOptions = computed(() =>
 const motionOptions = computed(() =>
   (currentModel.value?.motions ?? []).map((rel) => stemOf(rel)),
 );
+// AI 全接管时的随机动作/表情在主窗挑选，这里把当前模型的清单同步过去
+watchEffect(() => {
+  setModelCatalog(motionOptions.value, expressionOptions.value);
+});
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
 const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
@@ -1830,7 +1835,7 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>表情调度模式</strong>
-                  <p class="field-help">机械式 = 事件映射表情自动触发；AI 全接管 = AI 自主表情动作调度（上线后生效）。两者互斥，动作播完自动恢复、表情自动回默认</p>
+                  <p class="field-help">机械调度 = 按下面的映射触发表情；AI 全接管 = 每条 AI 回复随机换表情并配动作（自动跳过体型/换装表情与狗尾巴草动作）。两者互斥，动作播完自动恢复、表情自动回默认</p>
                 </div>
                 <el-radio-group
                   v-model="linkageDraft.dispatchMode"
@@ -1843,7 +1848,7 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>AI 回复反应</strong>
-                  <p class="field-help">AI 生成回复时触发一次映射的表情</p>
+                  <p class="field-help">机械调度下 AI 回复时触发一次映射的表情</p>
                 </div>
                 <el-select
                   v-model="linkageDraft.aiReplyExpression"

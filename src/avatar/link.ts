@@ -417,3 +417,61 @@ export async function fireAiReplyExpression(): Promise<void> {
   if (linkage.dispatchMode !== "mechanical") return;
   if (linkage.aiReplyExpression) await triggerExpression(linkage.aiReplyExpression, true, true);
 }
+
+/** 当前模型可用的动作 / 表情名（主窗扫描结果注入；AI 全接管时从这里随机挑） */
+let modelCatalog: { motions: string[]; expressions: string[] } = { motions: [], expressions: [] };
+let lastAiExpression = "";
+let lastAiMotion = "";
+let aiReplyCount = 0;
+
+export function setModelCatalog(motions: string[], expressions: string[]): void {
+  modelCatalog = { motions: [...motions], expressions: [...expressions] };
+}
+
+/** 会改体型 / 换装的表情不适合直播画面，AI 自主调度一律跳过 */
+const AI_BLOCKED_EXPRESSIONS = ["体型1", "体型2", "裙子切换", "胸部切换", "钢盆"];
+/** 狗尾巴草系列与脱捕动作绑定有问题，跳过 */
+const AI_BLOCKED_MOTIONS = ["狗尾巴草", "脱捕"];
+
+function pickFrom(pool: string[], avoid: string): string {
+  const options = pool.length > 1 ? pool.filter((item) => item !== avoid) : pool;
+  return options[Math.floor(Math.random() * options.length)] ?? "";
+}
+
+/**
+ * AI 全接管：每条 AI 回复随机换一个表情，并且大多数时候再配一个动作。
+ * 排除体型/换装表情与狗尾巴草动作；机械调度模式不受影响。
+ */
+export async function fireAiAutonomousReaction(): Promise<void> {
+  const expressions = modelCatalog.expressions.filter(
+    (name) => !AI_BLOCKED_EXPRESSIONS.some((blocked) => name.includes(blocked)),
+  );
+  if (expressions.length) {
+    const pick = pickFrom(expressions, lastAiExpression);
+    if (pick) {
+      lastAiExpression = pick;
+      await triggerExpression(pick, true, true);
+    }
+  }
+  aiReplyCount += 1;
+  const motions = modelCatalog.motions.filter(
+    (name) => !AI_BLOCKED_MOTIONS.some((blocked) => name.includes(blocked)),
+  );
+  // 每两条回复挑一次动作，或三成概率补一个，避免动作过密
+  if (motions.length && (aiReplyCount % 2 === 0 || Math.random() < 0.3)) {
+    const pick = pickFrom(motions, lastAiMotion);
+    if (pick) {
+      lastAiMotion = pick;
+      await triggerMotion(pick);
+    }
+  }
+}
+
+/** 直播互动里的「AI 回复」联动入口：按调度模式分流 */
+export async function fireAiReplyReaction(): Promise<void> {
+  if (currentLinkage().dispatchMode === "ai") {
+    await fireAiAutonomousReaction();
+    return;
+  }
+  await fireAiReplyExpression();
+}

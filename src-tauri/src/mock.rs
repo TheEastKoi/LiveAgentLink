@@ -119,6 +119,7 @@ impl MockService {
             spawn_reader(app.clone(), "err", stderr, false);
         }
 
+        write_pid(child.id());
         inner.child = Some(child);
         inner.port = port;
         inner.script = Some(script.display().to_string());
@@ -128,13 +129,14 @@ impl MockService {
 
     /// 停止模拟服务（没有在运行也算成功）
     pub fn stop(&self) -> MockState {
-        let taken = {
+        let (taken, port) = {
             let mut inner = self.inner.lock().expect("mock lock poisoned");
             let child = inner.child.take();
             if child.is_some() {
                 inner.error = None;
             }
-            child
+            let port = if inner.port == 0 { DEFAULT_PORT } else { inner.port };
+            (child, port)
         };
         if let Some(mut child) = taken {
             // Windows 上 node 可能是个包装器（node.exe → node.cmd → 真正的 node），
@@ -151,7 +153,69 @@ impl MockService {
             let _ = child.kill();
             let _ = child.wait();
         }
+        clear_pid();
+        // taskkill 是异步的：刚关掉就再开，端口可能还没放出来
+        wait_port_free(port);
         self.state()
+    }
+}
+
+/// 记录 mock 进程号，供软件异常退出后下次启动兜底清理
+fn pid_file() -> PathBuf {
+    std::env::temp_dir().join("live-agent-link-mock.pid")
+}
+
+fn write_pid(pid: u32) {
+    let _ = std::fs::write(pid_file(), pid.to_string());
+}
+
+fn clear_pid() {
+    let _ = std::fs::remove_file(pid_file());
+}
+
+/// 端口在超时时间内是否已经放开（最多等 3 秒）
+fn wait_port_free(port: u16) {
+    for _ in 0..30 {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 上次运行残留的 mock：软件被强杀 / 崩溃时 RunEvent::Exit 不会触发，
+/// 启动时按上次记下的 pid 兜底收掉（先确认是 node.exe，避免 pid 复用误杀）
+pub fn cleanup_orphan() {
+    let Ok(text) = std::fs::read_to_string(pid_file()) else {
+        return;
+    };
+    clear_pid();
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let listing = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        if !listing.contains("node.exe") {
+            return;
+        }
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
     }
 }
 

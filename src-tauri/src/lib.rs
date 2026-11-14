@@ -1447,6 +1447,8 @@ pub fn run() {
                 danmaku_device_id,
             });
             app.manage(bridge);
+            // 上次被强杀时留下的 mock 进程会占着端口，启动先兜底清掉
+            mock::cleanup_orphan();
             app.manage(mock::MockService::default());
             // 直连模式：启动时就拉起弹幕直连客户端（未绑定房间则保持停止）
             if startup_danmaku_source == "direct" && !startup_room_url.trim().is_empty() {

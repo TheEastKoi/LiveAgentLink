@@ -1,3 +1,5 @@
+import { bindRoom, resolveRoom } from './binding.js';
+
 const address = document.querySelector('#address');
 const token = document.querySelector('#token');
 const status = document.querySelector('#status');
@@ -47,6 +49,41 @@ document.querySelector('#test').addEventListener('click', async () => {
 const roomQuery = document.querySelector('#roomQuery');
 const roomResult = document.querySelector('#roomResult');
 
+/** 扩展被重载后，旧弹窗与后台的消息通道会断掉，这些是典型报错。 */
+function orphanHint(error) {
+  const text = String(error?.message || error || '');
+  if (/Receiving end does not exist|Could not establish connection|message port closed|Extension context invalidated/i.test(text)) {
+    return '扩展刚刚被重新加载，请到 chrome://extensions 里点一次「刷新」，再重新打开这个弹窗';
+  }
+  return text;
+}
+
+/** 解析直播间：直接在本页执行（只用到 fetch），失败再退回后台消息。 */
+async function resolveRoomHere(query) {
+  try {
+    return await resolveRoom(query);
+  } catch (error) {
+    try {
+      return await chrome.runtime.sendMessage({ type: 'lal-resolve-room', query });
+    } catch {
+      return { ok: false, error: orphanHint(error) };
+    }
+  }
+}
+
+/** 一键绑定：同样直接在本页执行（fetch + chrome.tabs），不再依赖后台在线。 */
+async function bindRoomHere(query) {
+  try {
+    return await bindRoom(query, { openTab: false });
+  } catch (error) {
+    try {
+      return await chrome.runtime.sendMessage({ type: 'lal-bind-room', query });
+    } catch {
+      return { ok: false, error: orphanHint(error) };
+    }
+  }
+}
+
 // 打开弹窗时自动带出浏览器里正在看的直播间标签页地址
 chrome.tabs.query({ url: 'https://live.douyin.com/*' }).then((tabs) => {
   if (!tabs.length || roomQuery.value.trim()) return;
@@ -59,7 +96,7 @@ document.querySelector('#bind').addEventListener('click', async () => {
   roomResult.style.display = 'block';
   roomResult.textContent = query ? '正在解析直播间并发送给软件…' : '正在取当前直播间标签页…';
   try {
-    const result = await chrome.runtime.sendMessage({ type: 'lal-bind-room', query });
+    const result = await bindRoomHere(query);
     if (!result?.ok) {
       roomResult.textContent = `链接失败：${result?.error || '未知错误'}`;
       return;
@@ -70,8 +107,12 @@ document.querySelector('#bind').addEventListener('click', async () => {
       `<span style="color:#1a9e63">链接成功：软件绑定已更新为</span><br>` +
       `<span class="rid">${result.webRid || result.roomId}</span><br>` +
       `<span style="color:#8993a8;font-size:11px">${realNote}${result.tabState || ''}，弹幕即将流入软件</span>`;
+    // 先把「链接成功」留在弹窗里看一眼，再打开标签页（标签页一激活弹窗就会关闭）
+    window.setTimeout(() => {
+      void chrome.tabs.create({ url: result.roomUrl, active: true });
+    }, 1600);
   } catch (error) {
-    roomResult.textContent = `链接失败：${error.message}`;
+    roomResult.textContent = `链接失败：${orphanHint(error)}`;
   }
 });
 
@@ -85,7 +126,7 @@ document.querySelector('#resolve').addEventListener('click', async () => {
   roomResult.style.display = 'block';
   roomResult.textContent = '正在查询…';
   try {
-    const result = await chrome.runtime.sendMessage({ type: 'lal-resolve-room', query });
+    const result = await resolveRoomHere(query);
     if (!result?.ok) {
       roomResult.textContent = `获取失败：${result?.error || '未知错误'}`;
       return;

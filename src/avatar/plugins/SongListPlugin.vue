@@ -167,8 +167,14 @@ onBeforeUnmount(() => {
   flex: none;
   padding: 0.46em 0.52em 0.36em;
   border-radius: 0.7em;
-  background: linear-gradient(140deg, var(--psl-bg-a) 0%, var(--psl-bg-b) 100%);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0.15em 0.45em rgba(20, 60, 60, 0.16);
+  /* 半透明磨砂：保留封面取色的色相，但让下面的角色/背景透出来 */
+  background: linear-gradient(
+    140deg,
+    color-mix(in srgb, var(--psl-bg-a) 62%, transparent) 0%,
+    color-mix(in srgb, var(--psl-bg-b) 52%, transparent) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34), 0 0.15em 0.42em rgba(20, 60, 60, 0.1);
+  backdrop-filter: blur(0.5em) saturate(1.05);
 }
 
 .psl-now-main {
@@ -185,8 +191,9 @@ onBeforeUnmount(() => {
   aspect-ratio: 1;
   padding: 0.3em;
   border-radius: 0.65em;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 0.14em 0.4em rgba(24, 74, 70, 0.2);
+  background: rgba(255, 255, 255, 0.68);
+  box-shadow: 0 0.14em 0.4em rgba(24, 74, 70, 0.16);
+  backdrop-filter: blur(0.35em);
   place-items: center;
 }
 
@@ -342,7 +349,13 @@ onBeforeUnmount(() => {
   gap: 0.4em;
   padding: 0.5em 0.55em;
   border-radius: 0.7em;
-  background: linear-gradient(140deg, var(--psl-bg-a) 0%, var(--psl-bg-b) 100%);
+  background: linear-gradient(
+    140deg,
+    color-mix(in srgb, var(--psl-bg-a) 58%, transparent) 0%,
+    color-mix(in srgb, var(--psl-bg-b) 48%, transparent) 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3);
+  backdrop-filter: blur(0.5em) saturate(1.05);
   color: var(--psl-soft);
   font-size: 0.85em;
 }
