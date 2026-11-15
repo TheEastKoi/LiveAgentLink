@@ -9,7 +9,7 @@ import { api } from "../api";
 import { modelFileUrl, normalizeLinkage, normalizeWindowRatio, ratioAspect, stemOf } from "./link";
 import { pluginStageComponent } from "./plugins/registry";
 import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
-import { AvatarLive2DModel, enableHighPrecisionMask, modelAspect, prepareModelSource, preserveHiDpiBacking } from "./live2d";
+import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
@@ -253,6 +253,8 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
       driveMouth(next);
       baseUpdate();
     };
+    // 240Hz 屏上不加锁就是 240fps 满核算力；30fps 对 Live2D 动作足够
+    limitFrameRate(next, 30);
     l2d = next;
     modelName.value = info.name;
     loadStatus.value = "ready";
@@ -384,6 +386,11 @@ function onWindowResize(): void {
   fitModel();
 }
 
+/** 窗口被隐藏/最小化时停掉渲染循环（WebView2 关掉了后台节流，不主动停就会一直跑） */
+function onVisibilityChange(): void {
+  if (l2d && loadStatus.value === "ready") setAnimating(l2d, !document.hidden);
+}
+
 onMounted(async () => {
   await loadInitial();
   // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准
@@ -391,6 +398,7 @@ onMounted(async () => {
   ratioMode.value = initial.windowRatio;
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
   window.addEventListener("resize", onWindowResize);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   if (!currentWindow) return;
   unlistenFns = [
     await listen("avatar-stage-dirty", () => {
@@ -465,6 +473,7 @@ watch(ratioMode, () => {
 onBeforeUnmount(() => {
   window.clearTimeout(aspectSyncTimer);
   window.removeEventListener("resize", onWindowResize);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
   stopAllEffects();

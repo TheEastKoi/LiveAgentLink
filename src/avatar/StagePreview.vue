@@ -36,6 +36,10 @@ const emit = defineEmits<{
 const host = ref<HTMLElement>();
 /** 预览内运行的动效：图层 id → 停止函数 */
 const effectRuns = new Map<string, () => void>();
+/** 预览是否可见（切到其它 tab 时 v-show 隐藏）：不可见就停掉 Live2D 渲染循环 */
+let stageVisible = true;
+let visibilityObserver: IntersectionObserver | null = null;
+let live2dApi: typeof import("./live2d") | null = null;
 
 /** 拖动时的居中对齐参考线：show=是否显示，v/h=对应参考线是否吸附高亮 */
 const guides = ref({ show: false, v: false, h: false });
@@ -176,6 +180,7 @@ async function loadModel(): Promise<void> {
   const token = ++loadToken;
   modelError.value = "";
   const live2d = await import("./live2d");
+  live2dApi = live2d;
   if (token !== loadToken) return;
   const source = await live2d.prepareModelSource(state, info);
   if (token !== loadToken) return;
@@ -210,7 +215,9 @@ async function loadModel(): Promise<void> {
     }
     live2d.enableHighPrecisionMask(next);
     live2d.preserveHiDpiBacking(next);
+    live2d.limitFrameRate(next, 30);
     l2d = next;
+    if (!stageVisible) live2d.setAnimating(next, false);
     modelAspectValue.value = live2d.modelAspect(next);
     fitModel();
     // 待机动作（与皮套窗口一致，存在才播）
@@ -425,6 +432,11 @@ onMounted(() => {
   updateAspect();
   resizeObserver = new ResizeObserver(updateAspect);
   resizeObserver.observe(el);
+  visibilityObserver = new IntersectionObserver((entries) => {
+    stageVisible = entries.some((entry) => entry.isIntersecting);
+    if (l2d && live2dApi) live2dApi.setAnimating(l2d, stageVisible);
+  });
+  if (host.value) visibilityObserver.observe(host.value);
   void loadModel();
   void bindPreviewEvents();
 });
@@ -432,6 +444,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   resizeObserver = null;
+  visibilityObserver?.disconnect();
+  visibilityObserver = null;
   loadToken += 1; // 使进行中的加载结果失效
   destroyModel();
   unlistenExpression?.();

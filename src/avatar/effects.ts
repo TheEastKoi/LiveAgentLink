@@ -455,7 +455,15 @@ export function startAvatarEffect(
   let particles: Particle[] = [];
   let raf = 0;
   let last = performance.now();
+  // 粒子只是氛围效果：240Hz 屏上按 240fps 重绘纯属浪费，限到 30fps
+  const frameInterval = 1000 / 30;
+  let lastDraw = 0;
   const tick = (now: number) => {
+    if (now - lastDraw < frameInterval) {
+      raf = requestAnimationFrame(tick);
+      return;
+    }
+    lastDraw = now;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;

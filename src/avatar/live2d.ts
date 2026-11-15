@@ -200,6 +200,40 @@ export function enableHighPrecisionMask(model: AvatarLive2DModel): void {
   renderer?.useHighPrecisionMask?.(true);
 }
 
+/**
+ * 把模型渲染循环限制到指定帧率。
+ * 上游 animationLoop 用 requestAnimationFrame 递归，240Hz 屏幕上等于 240fps；
+ * 一个 Live2D 窗口就能吃满一个 CPU 核（实测 96%+）。Live2D 的呼吸/眨眼在 30fps 下观感几乎无差别。
+ */
+export function limitFrameRate(model: AvatarLive2DModel, fps: number): void {
+  const frameMs = 1000 / fps;
+  let lastFrame = 0;
+  const base = model.update.bind(model);
+  model.update = () => {
+    const now = performance.now();
+    if (now - lastFrame < frameMs) return;
+    lastFrame = now;
+    base();
+  };
+}
+
+const pausedModels = new WeakSet<AvatarLive2DModel>();
+
+/** 暂停/恢复渲染循环（窗口隐藏、预览不可见时用，避免后台空烧 CPU） */
+export function setAnimating(model: AvatarLive2DModel, animating: boolean): void {
+  const internal = model as unknown as { autoAnimate: boolean; animationLoop?: () => void };
+  if (animating) {
+    if (!pausedModels.has(model)) return;
+    pausedModels.delete(model);
+    internal.autoAnimate = true;
+    internal.animationLoop?.();
+    return;
+  }
+  if (pausedModels.has(model)) return;
+  pausedModels.add(model);
+  internal.autoAnimate = false;
+}
+
 /** 模型画布逻辑宽高比（canvasinfo），用于按窗口尺寸适配缩放 */
 export function modelAspect(model: AvatarLive2DModel): number {
   const canvasinfo = (model.model as unknown as { getModel?: () => { canvasinfo: { CanvasWidth: number; CanvasHeight: number } } })
