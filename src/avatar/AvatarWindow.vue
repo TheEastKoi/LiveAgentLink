@@ -34,7 +34,7 @@ const modelView = ref<ModelView | null>(null);
  * 尺寸模式：主窗口选定 4:3/16:9/1:1/9:16 时拖拽只能等比缩放，
  * 只有「自定义」才允许自由改宽高（模式由主窗口经 avatar-window-ratio 事件下发）
  */
-const ratioMode = ref<WindowRatioId>("9:16");
+const ratioMode = ref<WindowRatioId>("16:9");
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
 const effectRuns = new Map<string, () => void>();
 /** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
@@ -304,11 +304,12 @@ async function loadInitial(): Promise<void> {
   }
 }
 
+/** 「隐藏」即关闭窗口：销毁 webview 释放资源，下次打开由主窗口按需重建 */
 async function hideWindow(): Promise<void> {
   menuOpen.value = false;
   if (!currentWindow) return;
   await emit("avatar-window-visibility", { visible: false });
-  await currentWindow.hide();
+  await api.closeAvatarWindow();
 }
 
 const menuButton = ref<HTMLButtonElement>();
@@ -429,9 +430,9 @@ onMounted(async () => {
       ratioMode.value = normalizeWindowRatio(event.payload);
     }),
     await listen("avatar-reset", resetPose),
-    await currentWindow.onCloseRequested(async (event) => {
-      event.preventDefault();
-      await hideWindow();
+    await currentWindow.onCloseRequested(async () => {
+      // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
+      await emit("avatar-window-visibility", { visible: false });
     }),
   ];
   // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
@@ -598,7 +599,7 @@ onBeforeUnmount(() => {
       </button>
       <button type="button" @click="resetPose">重置表情与口型</button>
       <div class="context-divider" />
-      <button type="button" @click="hideWindow">隐藏窗口</button>
+      <button type="button" @click="hideWindow">关闭窗口</button>
     </div>
   </div>
 </template>

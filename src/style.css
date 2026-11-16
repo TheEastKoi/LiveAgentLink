@@ -1890,7 +1890,7 @@ button {
   font-size: 10px;
 }
 
-/* 属性面板里的控件文字整体收小，和皮套窗口（432×768 逻辑像素）的观感更贴近 */
+/* 属性面板里的控件文字整体收小，和皮套窗口（默认 768×432 逻辑像素）的观感更贴近 */
 .decor-props .el-input__inner,
 .decor-props .el-select__placeholder,
 .decor-props .el-radio-button__inner,

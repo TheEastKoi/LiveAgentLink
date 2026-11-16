@@ -1301,6 +1301,54 @@ fn set_avatar_aspect(aspect: Option<f64>) {
     }
 }
 
+/// 打开皮套窗口：窗口不再随软件启动预创建，首次调用时才按需创建
+/// （透明无边框、置顶、跳过任务栏，与旧 tauri.conf.json 配置一致），
+/// 创建时挂上缩放约束子类；重复调用只是显示并聚焦已有窗口。
+/// 必须是 async：同步 command 跑在主线程上，而 build() 会等主线程的事件循环
+/// 处理建窗消息——同步写法就是主线程等自己，整个应用卡死（webview 白屏无响应）
+#[tauri::command]
+async fn open_avatar_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("avatar") {
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "avatar",
+        tauri::WebviewUrl::App("/?view=avatar".into()),
+    )
+    .title("LiveAgentLink 皮套窗口")
+    .inner_size(768.0, 432.0)
+    .min_inner_size(280.0, 360.0)
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .maximizable(false)
+    // WebView2 144+ 运行时创建的透明窗口默认背景会合成出不透明白底：
+    // 显式指定 alpha=0 的透明背景（Windows 上 alpha 必须为 0 才生效）
+    .background_color(tauri::webview::Color(0, 0, 0, 0))
+    .build()
+    .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        avatar_frame::attach(hwnd.0 as isize);
+    }
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// 关闭皮套窗口：直接销毁，不经过 CloseRequested（也不依赖 JS 的窗口关闭权限）
+#[tauri::command]
+async fn close_avatar_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("avatar") {
+        let _ = window.destroy();
+    }
+}
+
 #[tauri::command]
 fn set_live2d_root(
     path: String,
@@ -1482,24 +1530,21 @@ pub fn run() {
                     });
                 }
             }
-            // 皮套窗口按「原生客户端窗口」处理：拖动/缩放交给系统，这里挂上窗口子类
-            #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("avatar") {
-                if let Ok(hwnd) = window.hwnd() {
-                    avatar_frame::attach(hwnd.0 as isize);
+            // 主窗口关闭时同时销毁皮套窗口：只剩皮套窗口时 Tauri 不会退出应用，
+            // 进程挂着不退，端口与子进程（mock）也一直被占用
+            {
+                let app_handle = app.handle().clone();
+                if let Some(main_window) = app.get_webview_window("main") {
+                    main_window.on_window_event(move |event| {
+                        if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                            if let Some(avatar) = app_handle.get_webview_window("avatar") {
+                                let _ = avatar.destroy();
+                            }
+                        }
+                    });
                 }
             }
-            // 上次选过 Live2D 皮肤时，启动即显示皮套窗口
-            let avatar_autoshow = live2d_saved
-                .as_ref()
-                .and_then(|value| value.get("currentModelId"))
-                .and_then(|value| value.as_str())
-                .is_some_and(|id| !id.is_empty());
-            if avatar_autoshow {
-                if let Some(window) = app.get_webview_window("avatar") {
-                    let _ = window.show();
-                }
-            }
+            // 皮套窗口不再随启动预创建/自动显示：由「显示皮套窗口」按钮按需拉起（open_avatar_window）
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1540,6 +1585,8 @@ pub fn run() {
             save_live2d_state,
             set_live2d_root,
             set_avatar_aspect,
+            open_avatar_window,
+            close_avatar_window,
             mock_state,
             mock_start,
             mock_stop

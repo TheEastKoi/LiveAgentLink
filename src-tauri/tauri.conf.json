@@ -19,22 +19,6 @@
         "minWidth": 1100,
         "minHeight": 720,
         "center": true
-      },
-      {
-        "title": "LiveAgentLink 皮套窗口",
-        "label": "avatar",
-        "url": "/?view=avatar",
-        "width": 432,
-        "height": 768,
-        "minWidth": 280,
-        "minHeight": 360,
-        "visible": false,
-        "transparent": true,
-        "decorations": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "resizable": true,
-        "maximizable": false
       }
     ],
     "security": {

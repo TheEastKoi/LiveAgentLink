@@ -130,7 +130,7 @@ const linkageDraft = reactive<Live2dLinkage>({
   decorations: [],
   modelView: null,
   windowSize: null,
-  windowRatio: "9:16",
+  windowRatio: "16:9",
 });
 const eventExpressionRows: { key: string; label: string }[] = [
   { key: "member", label: "观众进场" },
@@ -369,12 +369,11 @@ function stopSpeech(): void {
 
 async function openAvatarWindow(): Promise<void> {
   try {
-    const window = await Window.getByLabel("avatar");
-    if (!window) throw new Error("皮套窗口尚未创建");
-    await window.show();
-    await window.setFocus();
+    await api.openAvatarWindow();
     avatarWindowVisible.value = true;
-    // 窗口隐藏期间可能错过了配置更新事件，显示后按持久化配置补推一次并恢复窗口尺寸
+    const window = await Window.getByLabel("avatar");
+    if (!window) return;
+    // 窗口关闭期间可能错过了配置更新事件，显示后按持久化配置补推一次并恢复窗口尺寸
     if (linkageDraft.windowSize) {
       await window.setSize(
         new LogicalSize(linkageDraft.windowSize.width, linkageDraft.windowSize.height),
@@ -387,8 +386,7 @@ async function openAvatarWindow(): Promise<void> {
 }
 
 async function hideAvatarWindow(): Promise<void> {
-  const window = await Window.getByLabel("avatar");
-  await window?.hide();
+  await api.closeAvatarWindow();
   avatarWindowVisible.value = false;
 }
 
@@ -496,15 +494,15 @@ function currentStageConfig(): AvatarStageConfig {
   };
 }
 
-/** 皮套窗口默认尺寸：9:16 竖屏直播画布（432×768 恰好是整数比例） */
-const AVATAR_DEFAULT_SIZE = { width: 432, height: 768 };
+/** 皮套窗口默认尺寸：16:9 横屏直播画布（768×432 恰好是整数比例） */
+const AVATAR_DEFAULT_SIZE = { width: 768, height: 432 };
 
 /** 皮套窗口自定义尺寸（宽×高，逻辑像素） */
 const customSize = reactive({ ...AVATAR_DEFAULT_SIZE });
 
-/** 预览区显示的窗口比例：未设置时用默认 9:16 */
+/** 预览区显示的窗口比例：未设置时按当前尺寸模式吸附默认尺寸（默认 16:9） */
 const stageSize = computed(
-  () => linkageDraft.windowSize ?? { ...AVATAR_DEFAULT_SIZE },
+  () => linkageDraft.windowSize ?? snapToRatio({ ...AVATAR_DEFAULT_SIZE }, currentRatio.value),
 );
 
 /** 应用窗口尺寸：立即保存并同步预览，皮套窗口 setSize 防抖避免滑杆拖动时频繁调用 */
@@ -902,8 +900,8 @@ const allFiltersOn = computed(
 
 /** 展示比例配置：比例预设 + 高度滑杆推导宽度，也可自定义宽高 */
 const RATIO_PRESETS: { id: Exclude<WindowRatioId, "free">; w: number; h: number }[] = [
-  { id: "4:3", w: 4, h: 3 },
   { id: "16:9", w: 16, h: 9 },
+  { id: "4:3", w: 4, h: 3 },
   { id: "1:1", w: 1, h: 1 },
   { id: "9:16", w: 9, h: 16 },
 ];
@@ -1742,7 +1740,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="panel-heading-actions">
                 <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
-                  {{ avatarWindowVisible ? "隐藏皮套窗口" : "显示皮套窗口" }}
+                  {{ avatarWindowVisible ? "关闭皮套窗口" : "打开皮套窗口" }}
                 </el-button>
                 <span class="soft-badge">{{
                   live2dStore.state

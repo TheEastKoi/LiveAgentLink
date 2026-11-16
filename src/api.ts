@@ -77,6 +77,10 @@ export const api = {
     invoke<Live2dUiState>("set_live2d_root", { path }),
   /** 皮套窗口缩放比例约束：null 表示自定义（自由缩放），否则缩放时保持该宽高比 */
   setAvatarAspect: (aspect: number | null) => invoke<void>("set_avatar_aspect", { aspect }),
+  /** 打开皮套窗口：不存在则按需创建（透明无边框、置顶），重复调用只是显示并聚焦 */
+  openAvatarWindow: () => invoke<void>("open_avatar_window"),
+  /** 关闭皮套窗口：Rust 侧直接销毁，不经过 CloseRequested */
+  closeAvatarWindow: () => invoke<void>("close_avatar_window"),
   /** 本地弹幕模拟服务（mock）运行状态 */
   mockState: () => invoke<MockState>("mock_state"),
   mockStart: (port?: number) => invoke<MockState>("mock_start", { port: port ?? null }),

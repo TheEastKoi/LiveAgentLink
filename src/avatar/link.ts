@@ -25,7 +25,7 @@ export interface Live2dLinkage {
   decorations: AvatarDecoration[];
   /** 角色手动视图：null = 自动适配窗口；x=水平位置%(50 居中)，y=相对自动位置的垂直偏移%（正向下），scale=相对自动缩放%(100=自动大小) */
   modelView: ModelView | null;
-  /** 皮套窗口逻辑尺寸（宽×高 px），null = 默认 432×768（9:16）；预览区按此比例显示 */
+  /** 皮套窗口逻辑尺寸（宽×高 px），null = 默认 768×432（16:9）；预览区按此比例显示 */
   windowSize: WindowSize | null;
   /** 皮套窗口尺寸模式：free = 自定义（可自由改宽高）；其余为锁定的比例，拖拽只能等比缩放 */
   windowRatio: WindowRatioId;
@@ -55,18 +55,18 @@ export interface WindowSize {
 /** 皮套窗口尺寸模式：free = 自定义（拖拽可自由改宽高）；其余为锁定比例（拖拽只能等比缩放） */
 export type WindowRatioId = "free" | "4:3" | "16:9" | "1:1" | "9:16";
 
-/** 锁比例预设（宽 : 高）；「自定义」不在列表中 */
+/** 锁比例预设（宽 : 高）；「自定义」不在列表中，首位为默认比例 */
 export const WINDOW_RATIOS: { id: Exclude<WindowRatioId, "free">; w: number; h: number }[] = [
-  { id: "4:3", w: 4, h: 3 },
   { id: "16:9", w: 16, h: 9 },
+  { id: "4:3", w: 4, h: 3 },
   { id: "1:1", w: 1, h: 1 },
   { id: "9:16", w: 9, h: 16 },
 ];
 
-/** 兼容旧配置：缺省或非法值一律按 9:16 处理 */
+/** 兼容旧配置：缺省或非法值一律按 16:9（默认展示比例）处理 */
 export function normalizeWindowRatio(raw: unknown): WindowRatioId {
   if (raw === "free") return "free";
-  return WINDOW_RATIOS.some((item) => item.id === raw) ? (raw as WindowRatioId) : "9:16";
+  return WINDOW_RATIOS.some((item) => item.id === raw) ? (raw as WindowRatioId) : "16:9";
 }
 
 /** 锁比例时的宽/高；自定义返回 null */
