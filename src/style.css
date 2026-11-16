@@ -735,6 +735,11 @@ button {
   margin-top: 18px;
 }
 
+/* 面板网格被 v-show 包裹层隔开时，用这个类补上行距 */
+.live2d-row-gap {
+  margin-top: 18px;
+}
+
 /* 第二行只剩一个面板时占满整行（动作与表情预览需要横向空间） */
 .live2d-grid > .panel:only-child {
   grid-column: 1 / -1;

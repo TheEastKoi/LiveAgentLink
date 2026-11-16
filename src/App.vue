@@ -1739,9 +1739,6 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <div class="panel-heading-actions">
-                <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
-                  {{ avatarWindowVisible ? "关闭皮套窗口" : "打开皮套窗口" }}
-                </el-button>
                 <span class="soft-badge">{{
                   live2dStore.state
                     ? `${live2dStore.state.models.length} 个皮肤`
@@ -1898,7 +1895,7 @@ onBeforeUnmount(() => {
           <div class="live2d-games-slot"><GamesPanel /></div>
         </div>
         </div>
-        <div v-show="live2dSection === 'skin'">
+        <div v-show="live2dSection === 'skin'" class="live2d-row-gap">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -1965,6 +1962,9 @@ onBeforeUnmount(() => {
                 <h2 class="panel-title">直播间装扮</h2>
                 <p class="panel-subtitle">按场景管理皮套窗口的装扮元素，修改自动保存</p>
               </div>
+              <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
+                {{ avatarWindowVisible ? "关闭直播窗口" : "打开直播窗口" }}
+              </el-button>
             </div>
             <div class="panel-body">
               <input
@@ -2010,7 +2010,6 @@ onBeforeUnmount(() => {
                     ＋ 新增场景
                   </button>
                 </div>
-                <p class="field-help">每个场景独立保存整套装扮，点击切换；当前场景的改动自动保存进该场景，重新打开软件时恢复第一个场景</p>
               </div>
               <div class="decor-studio">
                   <!-- 左栏：添加元素 + 展示比例配置 -->
