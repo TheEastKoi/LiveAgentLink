@@ -1327,6 +1327,9 @@ async fn open_avatar_window(app: AppHandle) -> Result<(), String> {
     .skip_taskbar(true)
     .resizable(true)
     .maximizable(false)
+    // 透明窗口不要 DWM 阴影：阴影内缩环带不由 webview 覆盖，会以窗口默认背景
+    // 色（白）露出，就是用户看到的「白边」；关掉阴影后客户区铺满整个窗口
+    .shadow(false)
     // WebView2 144+ 运行时创建的透明窗口默认背景会合成出不透明白底：
     // 显式指定 alpha=0 的透明背景（Windows 上 alpha 必须为 0 才生效）
     .background_color(tauri::webview::Color(0, 0, 0, 0))
