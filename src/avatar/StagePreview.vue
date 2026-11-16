@@ -128,6 +128,7 @@ async function bindPreviewEvents(): Promise<void> {
 
 function destroyModel(): void {
   playback.clear();
+  centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
   if (l2d) {
     try {
       l2d.destroy();
@@ -141,6 +142,26 @@ function destroyModel(): void {
 }
 
 /** 与皮套窗口 fitModel 同一套换算（含世界 X 轴镜像修正） */
+/**
+ * 垂直居中零位缓存。centerModel 靠逐像素扫描当前画面定零位，而扫描前的 update 被
+ * 30fps 限流：画布刚 resize 清空、或扫描落在节流窗口内时会扫到空白/旧画面，算出的
+ * y 大起大落——拖动角色时表现为一松手/一移动角色就疯狂瞬移。画布尺寸和缩放不变时
+ * 扫描结果不变，缓存后只在变化时强制渲染一帧重扫。
+ */
+let centerCache: { key: string; y: number } = { key: "", y: 0 };
+
+function centerModelCached(model: AvatarLive2DModel, width: number, height: number): void {
+  const key = `${width}x${height}@${model.scale}`;
+  if (centerCache.key === key) {
+    model.y = centerCache.y;
+    return;
+  }
+  // 先绕过限帧强制出一帧，保证扫到的是有内容的画面
+  (model as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
+  model.centerModel();
+  centerCache = { key, y: model.y };
+}
+
 function fitModel(): void {
   const el = host.value;
   if (!l2d || !modelCanvas || !el) return;
@@ -161,14 +182,14 @@ function fitModel(): void {
     l2d.scale = baseScale * (view.scale / 100);
     l2d.x = width / 2;
     l2d.y = 0;
-    l2d.centerModel();
+    centerModelCached(l2d, width, height);
     l2d.x = width - (view.x / 100) * width;
     l2d.y += (view.y / 100) * height;
   } else {
     l2d.scale = baseScale;
     l2d.x = width / 2;
     l2d.y = 0;
-    l2d.centerModel();
+    centerModelCached(l2d, width, height);
   }
 }
 

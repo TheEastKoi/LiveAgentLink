@@ -130,6 +130,23 @@ function driveMouth(model: AvatarLive2DModel): void {
 }
 
 /** 让模型按窗口尺寸适配：scale=1 时角色高度正好铺满画布，据此按宽高比收放 */
+/**
+ * 垂直居中零位缓存，原理同 StagePreview：centerModel 逐像素扫描当前画面定零位，
+ * 扫描前的 update 被 30fps 限流，扫到空白/旧画面会让角色瞬移；尺寸和缩放不变则复用。
+ */
+let centerCache: { key: string; y: number } = { key: "", y: 0 };
+
+function centerModelCached(model: AvatarLive2DModel, width: number, height: number): void {
+  const key = `${width}x${height}@${model.scale}`;
+  if (centerCache.key === key) {
+    model.y = centerCache.y;
+    return;
+  }
+  (model as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
+  model.centerModel();
+  centerCache = { key, y: model.y };
+}
+
 function fitModel(): void {
   const host = stageHost.value;
   if (!l2d || !canvasEl || !host) return;
@@ -153,14 +170,14 @@ function fitModel(): void {
     l2d.scale = baseScale * (view.scale / 100);
     l2d.x = width / 2;
     l2d.y = 0;
-    l2d.centerModel();
+    centerModelCached(l2d, width, height);
     l2d.x = width - (view.x / 100) * width;
     l2d.y += (view.y / 100) * height;
   } else {
     l2d.scale = baseScale;
     l2d.x = width / 2;
     l2d.y = 0;
-    l2d.centerModel();
+    centerModelCached(l2d, width, height);
   }
 }
 
@@ -194,6 +211,7 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
 
 function destroyModel(): void {
   playback.clear();
+  centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
   if (l2d) {
     try {
       l2d.destroy();

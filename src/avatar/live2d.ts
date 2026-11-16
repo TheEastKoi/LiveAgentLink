@@ -209,12 +209,20 @@ export function limitFrameRate(model: AvatarLive2DModel, fps: number): void {
   const frameMs = 1000 / fps;
   let lastFrame = 0;
   const base = model.update.bind(model);
+  // 暴露未节流的原始 update：centerModel 的像素扫描等场景必须先拿到最新一帧，
+  // 否则限帧窗口内 update 空转，扫到空白/旧画布会让角色定位瞬移
+  (model as unknown as { unthrottledUpdate: () => void }).unthrottledUpdate = base;
   model.update = () => {
     const now = performance.now();
     if (now - lastFrame < frameMs) return;
     lastFrame = now;
     base();
   };
+}
+
+/** 立即渲染一帧（绕过限帧节流），供定位/扫描等需要最新画面的场景使用 */
+export function renderNow(model: AvatarLive2DModel): void {
+  (model as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
 }
 
 const pausedModels = new WeakSet<AvatarLive2DModel>();
