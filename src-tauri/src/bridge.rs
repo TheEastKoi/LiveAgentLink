@@ -91,6 +91,10 @@ pub struct BridgeService {
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
     live2d_root: SharedLive2dRoot,
     sing_root: std::path::PathBuf,
+    /// 公屏 ticket 结果回调（ticket id, ok, detail），由 interaction 协调器注册，
+    /// 用于把发送结果按 ticketId→taskId 映射回统一回复队列。
+    result_hook:
+        std::sync::Arc<Mutex<Option<std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>>>>,
 }
 
 impl BridgeService {
@@ -111,6 +115,34 @@ impl BridgeService {
             room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
             live2d_root,
             sing_root,
+            result_hook: std::sync::Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 注册公屏发送结果回调；队列分发器据此回写 OutputRecord，不能只靠前端转发。
+    pub fn set_result_hook(
+        &self,
+        hook: std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>,
+    ) {
+        *self
+            .result_hook
+            .lock()
+            .expect("bridge result hook lock poisoned") = Some(hook);
+    }
+
+    fn notify_result(&self, result: &CommandResult) {
+        let hook = self
+            .result_hook
+            .lock()
+            .expect("bridge result hook lock poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            let detail = result
+                .warning
+                .clone()
+                .or_else(|| result.error.clone())
+                .unwrap_or_default();
+            hook(result.id.clone(), result.ok, detail);
         }
     }
 
@@ -496,6 +528,7 @@ async fn receive_result(
     Json(result): Json<CommandResult>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&service, &headers)?;
+    service.notify_result(&result);
     service
         .app
         .emit("assistant-reply-result", result)

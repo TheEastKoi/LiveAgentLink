@@ -7,19 +7,10 @@ use crate::{
     protocol::{AssistantEvent, AssistantEventType},
 };
 
-const WARMUP_LINES: &[&str] = &[
-    "欢迎刚进来的朋友，点点关注不迷路～",
-    "直播间现在有点安静，大家想聊点什么，评论区告诉我呀",
-    "新进来的朋友扣个 1，让我看到你～",
-    "人少也有人少的快乐，来陪主播聊两句吧",
-    "有问题直接打在公屏上，我看到就回你～",
-    "今天想听我聊点什么？评论区点单～",
-];
-
+/// 暖场触发结果：只带触发原因，正文一律由统一生成器产出（不再返回固定话术）。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WarmupTrigger {
-    pub text: String,
     pub reason: String,
 }
 
@@ -29,8 +20,6 @@ struct WarmupState {
     last_warmup_at: i64,
     times: VecDeque<i64>,
     recent_chats: VecDeque<String>,
-    /// 循环播报：当前播到暖场语池的第几条（启用机械暖场后按顺序循环，关闭即停）
-    loop_index: usize,
 }
 
 impl Default for WarmupState {
@@ -40,7 +29,6 @@ impl Default for WarmupState {
             last_warmup_at: 0,
             times: VecDeque::new(),
             recent_chats: VecDeque::new(),
-            loop_index: 0,
         }
     }
 }
@@ -69,7 +57,7 @@ impl WarmupEngine {
         }
     }
 
-    /// 最近 30 条弹幕内容，作为 AI 暖场的直播内容上下文
+    /// 最近 30 条弹幕内容，作为生成暖场话术的直播内容上下文
     pub fn recent_chats(&self) -> Vec<String> {
         self.state
             .lock()
@@ -80,9 +68,11 @@ impl WarmupEngine {
             .collect()
     }
 
+    /// 只负责调度：安静时长、在线人数、最小间隔与每小时上限。
+    /// 触发即记账最小间隔，后续生成失败也保留该间隔，避免故障时每个 tick
+    /// 重复请求 AI 服务。
     pub fn tick(&self, config: &AssistantConfig, online: u64, now: i64) -> Option<WarmupTrigger> {
-        // 机械暖场与 AI 暖场互斥，至少一路启用才会调度
-        if !config.warmup_mechanical_enabled && !config.warmup_ai_enabled {
+        if !config.warmup_enabled {
             return None;
         }
         let mut state = self.state.lock().expect("warmup lock poisoned");
@@ -113,26 +103,9 @@ impl WarmupEngine {
         if state.times.len() >= config.warmup_max_per_hour.max(1) as usize {
             return None;
         }
-        // 机械暖场固定为循环播报：有自定义暖场语时按顺序循环自定义列表
-        // （配合 AI 生成的多条暖场词），播完一轮从头再来；没有自定义时才循环内置话术。
-        // 功能关闭后调度器自然停止，循环随之停止
-        let custom: Vec<String> = config
-            .warmup_presets
-            .iter()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let mut pool = custom.clone();
-        pool.extend(WARMUP_LINES.iter().map(|line| line.to_string()));
-        let cycle_pool = if custom.is_empty() { &pool } else { &custom };
-        let index = state.loop_index % cycle_pool.len();
-        state.loop_index += 1;
-        let text = cycle_pool[index].clone();
         state.last_warmup_at = now;
         state.times.push_back(now);
         Some(WarmupTrigger {
-            text,
             reason: if low { "人少" } else { "无人说话" }.to_owned(),
         })
     }
@@ -329,6 +302,7 @@ impl AudienceEngine {
         })
     }
 
+    /// 观众记忆回复（原文入队，不经 AI）：观众问“还记得我吗/上次”时按记忆回一句。
     pub fn memory_reply(&self, event: &AssistantEvent) -> Option<String> {
         let content = event.content.as_deref().unwrap_or_default();
         if !content.contains("还记得我") && !content.contains("上次") {
@@ -341,10 +315,10 @@ impl AudienceEngine {
             .or_else(|| records.get(&user.nickname))?;
         let memories: Vec<_> = record.memories.iter().cloned().collect();
         if memories.is_empty() {
-            return Some(format!("@{} 记得你呀，欢迎回来～", record.nickname));
+            return Some(format!("{} 记得你呀，欢迎回来～", record.nickname));
         }
         Some(format!(
-            "@{} 记得你，{}。欢迎回来～",
+            "{} 记得你，{}。欢迎回来～",
             record.nickname,
             memories.join("；")
         ))
@@ -460,7 +434,7 @@ mod tests {
     fn warmup_requires_idle_time_and_has_hourly_limit() {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
-            warmup_mechanical_enabled: true,
+            warmup_enabled: true,
             warmup_idle_sec: 90,
             ..AssistantConfig::default()
         };
@@ -474,7 +448,7 @@ mod tests {
     fn low_viewer_mode_uses_shorter_delay() {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
-            warmup_mechanical_enabled: true,
+            warmup_enabled: true,
             warmup_low_viewer_sec: 45,
             ..AssistantConfig::default()
         };
@@ -482,37 +456,24 @@ mod tests {
     }
 
     #[test]
-    fn mechanical_warmup_cycles_in_order_by_default() {
+    fn warmup_trigger_carries_reason_but_no_text() {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
-            warmup_mechanical_enabled: true,
-            warmup_presets: vec![
-                "第一句".to_owned(),
-                "第二句".to_owned(),
-                "第三句".to_owned(),
-            ],
+            warmup_enabled: true,
             warmup_idle_sec: 10,
-            warmup_min_interval_sec: 10,
             ..AssistantConfig::default()
         };
-        let base = now_ms();
-        // 机械暖场默认按自定义暖场语顺序循环，播完一轮从头再来
-        assert_eq!(
-            engine.tick(&config, 20, base + 11_000).unwrap().text,
-            "第一句"
-        );
-        assert_eq!(
-            engine.tick(&config, 20, base + 22_000).unwrap().text,
-            "第二句"
-        );
-        assert_eq!(
-            engine.tick(&config, 20, base + 33_000).unwrap().text,
-            "第三句"
-        );
-        assert_eq!(
-            engine.tick(&config, 20, base + 44_000).unwrap().text,
-            "第一句"
-        );
+        let trigger = engine
+            .tick(&config, 20, now_ms() + 11_000)
+            .expect("trigger");
+        assert_eq!(trigger.reason, "无人说话");
+    }
+
+    #[test]
+    fn warmup_disabled_never_triggers() {
+        let engine = WarmupEngine::default();
+        let config = AssistantConfig::default();
+        assert!(engine.tick(&config, 20, now_ms() + 600_000).is_none());
     }
 
     #[test]

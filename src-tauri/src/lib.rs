@@ -16,15 +16,23 @@ mod songs;
 mod storage;
 mod tts;
 
-use std::sync::RwLock;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 
-use assistant::{AssistantConfig, AssistantEngine, ReplyPlan};
+use assistant::{AssistantConfig, AssistantEngine, SceneHit};
 use bridge::{BridgeInfo, BridgeService};
 use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
 use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
 use games::{GameEngine, GameSnapshot};
+use interaction::{Interaction, InteractionIO, TextGenerator};
 use protocol::AssistantEvent;
+use reply_queue::{
+    AudienceTarget, DispatchContextSnapshot, GenerationContextSnapshot, HostInsertMode, NewTask,
+    OutputKind, OutputPolicy, OutputStatus, QueueTask, ReplyQueue, ReplyQueueSettings,
+    ReplyQueueSnapshot, TaskPriority, TaskSource,
+};
 use serde::Serialize;
 use songs::{SongManager, SongSnapshot};
 use storage::Repository;
@@ -46,18 +54,16 @@ struct AppState {
     danmaku: danmaku::DanmakuHandle,
     /// 直连模式匿名设备 ID（持久化，抖音接口用它区分设备）
     danmaku_device_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SendTicket {
-    id: String,
-    status: String,
+    /// 统一回复队列（唯一任务所有者）
+    reply_queue: Arc<ReplyQueue>,
+    /// 互动协调器（生成/分发双 worker）
+    interaction: Arc<Interaction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AssistantDispatch {
+    task_id: Option<String>,
     rule_name: String,
     text: String,
     status: String,
@@ -69,6 +75,15 @@ struct AssistantDispatch {
 struct AssistantProcessResult {
     records: Vec<AssistantDispatch>,
     token_used: u64,
+}
+
+impl AssistantProcessResult {
+    fn empty(state: &AppState) -> Self {
+        Self {
+            records: Vec::new(),
+            token_used: state.assistant.tokens(),
+        }
+    }
 }
 
 #[tauri::command]
@@ -173,6 +188,10 @@ async fn save_assistant_config(
     bridge.set_room_url(&config.room_url)?;
     // 产品决策：AI 回复「API 配置好后默认允许」，界面不再提供总开关，保存时强制开启
     config.ai_enabled = true;
+    // 陪伴风格只接受预设取值，非法值回落综合陪伴
+    if !assistant::COMPANION_STYLES.contains(&config.companion_style.as_str()) {
+        config.companion_style = "balanced".to_owned();
+    }
     state
         .repository
         .save_json_setting(
@@ -215,79 +234,230 @@ fn get_assistant_api_key(state: State<'_, AppState>) -> String {
     state.assistant.api_key()
 }
 
-/// 按直播场景用 AI 批量生成暖场词（每行一条），供循环播报/发送
-#[tauri::command]
-async fn generate_warmup_lines(
-    scenario: String,
-    count: u32,
-    state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
-    let count = count.clamp(3, 30) as usize;
-    let scenario = scenario.trim();
-    if scenario.is_empty() {
-        return Err("请先填写直播场景，例如：深夜电台唱歌聊天、游戏实况、带货美妆".to_owned());
-    }
-    let system = "你是直播间暖场话术写手。根据用户给出的直播场景，生成适合该场景循环播报的暖场弹幕。要求：口语化、亲切自然、能带动互动；每条不超过 20 字；内容互不重复；只输出暖场话本身，每行一条，不要序号、不要引号、不要任何解释。".to_owned();
-    let user = format!("直播场景：{scenario}\n\n请生成 {count} 条暖场话，每行一条。");
-    // 估算输出长度：每条 20 字 + 换行，再留一部分余量
-    let budget = count * 30 + 120;
-    let text = state
-        .assistant
-        .generate_content(system, user, budget)
-        .await?;
-    let mut seen = std::collections::HashSet::new();
-    let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let line = raw
-            .trim()
-            .trim_start_matches(|c: char| {
-                c.is_ascii_digit() || c == '.' || c == '、' || c == ')' || c == '）'
-            })
-            .trim()
-            .trim_start_matches(['-', '*', '•', '·'])
-            .trim();
-        if line.is_empty() || line.chars().count() > 40 || !seen.insert(line.to_owned()) {
-            continue;
-        }
-        lines.push(line.to_owned());
-        if lines.len() >= count {
-            break;
-        }
-    }
-    if lines.is_empty() {
-        return Err("AI 没有返回可用的暖场词，请重试".to_owned());
-    }
-    Ok(lines)
-}
-
 #[tauri::command]
 fn get_bridge_info(bridge: State<'_, BridgeService>) -> BridgeInfo {
     bridge.info()
 }
 
+// ── 统一回复队列命令（技术方案第 7 节契约） ─────────────────────────────
+
 #[tauri::command]
-fn queue_assistant_reply(
-    text: String,
-    tab_id: i32,
-    app: State<'_, AppState>,
-    bridge: State<'_, BridgeService>,
-) -> Result<SendTicket, String> {
-    let settings = app.settings.read().expect("settings lock poisoned").clone();
-    if !settings.enabled {
-        return Err("全局总开关已关闭，回复未进入队列".to_owned());
-    }
-    if settings.rehearsal {
-        return Ok(SendTicket {
-            id: uuid::Uuid::new_v4().to_string(),
-            status: "rehearsal".to_owned(),
-        });
-    }
-    let command = bridge.enqueue(tab_id, text)?;
-    Ok(SendTicket {
-        id: command.id,
-        status: "queued".to_owned(),
-    })
+fn get_reply_queue_snapshot(state: State<'_, AppState>) -> ReplyQueueSnapshot {
+    state.reply_queue.snapshot(now_ms())
 }
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostEnqueueResult {
+    task_id: String,
+    position: usize,
+}
+
+/// 主播原文入队：正文不可变，默认下一条（P0 插就绪队首，当前条播完）。
+#[tauri::command]
+fn enqueue_host_message(
+    text: String,
+    insert_mode: Option<String>,
+    output_policy: Option<OutputPolicy>,
+    performance_choice: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<HostEnqueueResult, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("发言内容不能为空".to_owned());
+    }
+    // 阶段一仅支持 next；manual/none 立即可 ready，ai_match 阶段二生成表演（正文仍原文）。
+    let _ = insert_mode;
+    let _ = performance_choice;
+    let policy = output_policy.unwrap_or(OutputPolicy {
+        public_screen: false,
+        subtitle: true,
+        tts: true,
+        avatar: true,
+    });
+    let outcome = state.reply_queue.enqueue(
+        NewTask {
+            room_id: String::new(),
+            event_id: None,
+            dedupe_key: None,
+            scene_id: None,
+            source: TaskSource::Host,
+            priority: TaskPriority::P0,
+            targets: Vec::new(),
+            trigger_text: text.to_owned(),
+            dispatch_context: DispatchContextSnapshot {
+                tab_id: 0,
+                simulated: false,
+            },
+            generation_context: GenerationContextSnapshot::default(),
+            text: Some(text.to_owned()),
+            output_policy: policy,
+            host_insert_mode: Some(HostInsertMode::Next),
+        },
+        now_ms(),
+    );
+    if !outcome.accepted {
+        let detail = outcome
+            .task
+            .disposition
+            .map(|d| d.detail)
+            .unwrap_or_else(|| "任务被拒绝".to_owned());
+        return Err(detail);
+    }
+    state.interaction.kick_dispatch();
+    let task_id = outcome.task.task_id.clone();
+    // 实际插入位置：以快照中 Ready 排序后的下标为准（P0 主播任务位于非 P0 之前）
+    let position = state
+        .reply_queue
+        .snapshot(now_ms())
+        .waiting
+        .iter()
+        .position(|task| task.task_id == task_id)
+        .unwrap_or(0);
+    Ok(HostEnqueueResult { task_id, position })
+}
+
+#[tauri::command]
+fn cancel_reply_task(task_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .reply_queue
+        .cancel_task(&task_id, "主播取消等待任务".to_owned(), now_ms())
+        .ok_or_else(|| "任务不存在或已在输出中（正在输出请用停止当前播放）".to_owned())?;
+    state.interaction.emit_queue_changed_public();
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_pending_reply_tasks(state: State<'_, AppState>) -> Result<usize, String> {
+    let cleared = state
+        .reply_queue
+        .clear_waiting("主播清空等待队列".to_owned(), now_ms());
+    let count = cleared.len();
+    state.interaction.emit_queue_changed_public();
+    state.interaction.kick_dispatch();
+    Ok(count)
+}
+
+#[tauri::command]
+fn stop_current_reply_output(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let stopped = state
+        .reply_queue
+        .stop_current("主播停止当前播放".to_owned(), now_ms());
+    match stopped {
+        Some(task) => {
+            let task_id = task.task_id.clone();
+            let _ = app.emit(
+                "assistant-output-stop",
+                serde_json::json!({ "taskId": task_id }),
+            );
+            state.interaction.emit_queue_changed_public();
+            state.interaction.kick_dispatch();
+            Ok(Some(task_id))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn set_reply_queue_paused(paused: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.reply_queue.set_paused(paused);
+    state.interaction.emit_queue_changed_public();
+    state.interaction.kick_dispatch();
+    Ok(())
+}
+
+#[tauri::command]
+fn update_reply_queue_settings(
+    settings: ReplyQueueSettings,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.reply_queue.update_settings(settings.clone());
+    state
+        .repository
+        .save_json_setting(
+            "reply_queue_settings",
+            &serde_json::to_value(&settings).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    state.interaction.kick_dispatch();
+    Ok(())
+}
+
+/// 前端输出回执：started/ok/failed/skipped，按 taskId 归属。
+#[tauri::command]
+fn ack_reply_output(
+    task_id: String,
+    output: OutputKind,
+    ack_state: OutputStatus,
+    detail: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .interaction
+        .handle_ack(&task_id, output, ack_state, detail.unwrap_or_default());
+    Ok(())
+}
+
+/// 前端同步输出阻塞状态（如演唱中）：阻塞期间新任务保持 Ready，不进入 Speaking。
+#[tauri::command]
+fn set_interaction_output_blocked(
+    blocked: bool,
+    reason: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if let Some(reason) = reason {
+        if blocked {
+            eprintln!("interaction output blocked: {reason}");
+        }
+    }
+    state.interaction.set_output_blocked(blocked);
+    Ok(())
+}
+
+/// 系统/旧规则引擎的观众输出入队（App.vue 的旧规则 TTS 等）。
+#[tauri::command]
+fn enqueue_system_message(
+    text: String,
+    with_public: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<AssistantDispatch, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("内容不能为空".to_owned());
+    }
+    let dispatch = submit_task(
+        state.inner(),
+        NewTask {
+            room_id: String::new(),
+            event_id: None,
+            dedupe_key: None,
+            scene_id: Some("system".to_owned()),
+            source: TaskSource::System,
+            priority: TaskSource::System.default_priority(),
+            targets: Vec::new(),
+            trigger_text: text.to_owned(),
+            dispatch_context: DispatchContextSnapshot {
+                tab_id: 0,
+                simulated: false,
+            },
+            generation_context: GenerationContextSnapshot::default(),
+            text: Some(text.to_owned()),
+            output_policy: OutputPolicy {
+                public_screen: with_public.unwrap_or(false),
+                subtitle: false,
+                tts: true,
+                avatar: false,
+            },
+            host_insert_mode: None,
+        },
+    );
+    Ok(dispatch)
+}
+
+// ── 统一回复队列命令结束 ────────────────────────────────────────────────
 
 async fn generate_story_node(
     state: &AppState,
@@ -302,16 +472,48 @@ async fn generate_story_node(
         current.story.max_steps,
         if choice.is_empty() { "开场" } else { choice }
     );
-    let text = state
+    let (text, _) = state
         .assistant
-        .generate_content(
-            "你是直播互动剧场编剧。内容必须健康、安全、无政治宗教色情暴力，不剧透其他作品。每项简短，不要解释。".to_owned(),
-            prompt,
+        .generate_text(
             500,
+            vec![
+                serde_json::json!({
+                    "role": "system",
+                    "content": "你是直播互动剧场编剧。内容必须健康、安全、无政治宗教色情暴力，不剧透其他作品。每项简短，不要解释。"
+                }),
+                serde_json::json!({ "role": "user", "content": prompt }),
+            ],
         )
         .await?;
     let story = state.games.apply_story_text(&text, now_ms())?;
-    let _ = app.emit("assistant-tts", story.narration.clone());
+    // 旁白经统一队列输出（字幕 + TTS），不再直接 emit
+    submit_task(
+        state,
+        NewTask {
+            room_id: String::new(),
+            event_id: None,
+            dedupe_key: Some(format!("story:{}", uuid::Uuid::new_v4())),
+            scene_id: Some("story".to_owned()),
+            source: TaskSource::Game,
+            priority: TaskSource::Game.default_priority(),
+            targets: Vec::new(),
+            trigger_text: "互动剧场旁白".to_owned(),
+            dispatch_context: DispatchContextSnapshot {
+                tab_id: 0,
+                simulated: false,
+            },
+            generation_context: GenerationContextSnapshot::default(),
+            text: Some(story.narration.clone()),
+            output_policy: OutputPolicy {
+                public_screen: false,
+                subtitle: true,
+                tts: true,
+                avatar: false,
+            },
+            host_insert_mode: None,
+        },
+    );
+    let _ = app;
     Ok(state.games.snapshot())
 }
 
@@ -581,12 +783,142 @@ fn clear_audience(state: State<'_, AppState>) -> Result<(), String> {
     persist_audience(&state)
 }
 
+/// 来源 → 前端可读标签
+fn source_label(source: TaskSource) -> &'static str {
+    match source {
+        TaskSource::Host => "主播发言",
+        TaskSource::Chat => "弹幕回复",
+        TaskSource::Gift => "礼物答谢",
+        TaskSource::Member => "进场欢迎",
+        TaskSource::Follow => "关注答谢",
+        TaskSource::Like => "点赞感谢",
+        TaskSource::LevelUp => "亲密度升级",
+        TaskSource::Warmup => "主动暖场",
+        TaskSource::Song => "弹幕点歌",
+        TaskSource::Game => "互动玩法",
+        TaskSource::System => "系统提示",
+        TaskSource::ChatReadback => "弹幕朗读",
+    }
+}
+
+/// 业务模块只负责创建任务；入队结果与丢弃原因全部转为可见记录。
+fn submit_task(state: &AppState, new: NewTask) -> AssistantDispatch {
+    let outcome = state.reply_queue.enqueue(new, now_ms());
+    let label = source_label(outcome.task.source);
+    let displaced_note = if outcome.displaced.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "；为本次入队挤占 {} 条任务（{}）",
+            outcome.displaced.len(),
+            outcome
+                .displaced
+                .iter()
+                .map(|task| task.task_id.chars().take(8).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    };
+    if outcome.accepted {
+        let task_id = outcome.task.task_id.clone();
+        AssistantDispatch {
+            task_id: Some(task_id.clone()),
+            rule_name: label.to_owned(),
+            text: outcome.task.text.clone().unwrap_or_default(),
+            status: "queued".to_owned(),
+            detail: format!("已进入回复队列：{task_id}{displaced_note}"),
+        }
+    } else {
+        let detail = outcome
+            .task
+            .disposition
+            .map(|d| format!("{:?}：{}", d.reason, d.detail))
+            .unwrap_or_else(|| "任务被拒绝".to_owned());
+        AssistantDispatch {
+            task_id: Some(outcome.task.task_id.clone()),
+            rule_name: label.to_owned(),
+            text: String::new(),
+            status: "dropped".to_owned(),
+            detail: format!("{detail}{displaced_note}"),
+        }
+    }
+}
+
+fn voice_policy(tts_on: bool) -> OutputPolicy {
+    OutputPolicy {
+        public_screen: true,
+        subtitle: true,
+        tts: tts_on,
+        avatar: true,
+    }
+}
+
+/// 场景命中 → 对应来源的生成任务（正文由统一生成器产出）。
+fn scene_hit_task(
+    hit: &SceneHit,
+    room_id: &str,
+    tab_id: i32,
+    simulated: bool,
+    config: &AssistantConfig,
+) -> NewTask {
+    let source = hit.source;
+    // 场景可覆盖普通来源默认优先级；主播 P0 与系统安全控制不可被覆盖。
+    let priority = hit
+        .rule
+        .priority
+        .filter(|priority| *priority != TaskPriority::P0)
+        .unwrap_or_else(|| source.default_priority());
+    let generation_context = GenerationContextSnapshot {
+        event_type: format!("{source:?}").to_lowercase(),
+        trigger_kind: format!("{source:?}").to_lowercase(),
+        gift_name: hit.gift_name.clone(),
+        gift_count: hit.gift_count,
+        like_count: hit.like_count,
+        level: None,
+        member_targets: Vec::new(),
+        scene_name: Some(hit.rule.name.clone()),
+        scene_ai_prompt: if hit.rule.ai_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(hit.rule.ai_prompt.clone())
+        },
+        warmup_reason: None,
+    };
+    let nickname = hit.nickname.clone();
+    let user_id = if hit.user_id.is_empty() {
+        nickname.clone()
+    } else {
+        hit.user_id.clone()
+    };
+    NewTask {
+        room_id: room_id.to_owned(),
+        event_id: Some(hit.event_id.clone()),
+        dedupe_key: Some(format!("{source:?}:{}", hit.event_id)),
+        scene_id: Some(hit.rule.id.clone()),
+        source,
+        priority,
+        targets: if user_id.is_empty() && nickname.is_empty() {
+            Vec::new()
+        } else {
+            vec![AudienceTarget {
+                user_id,
+                nickname_snapshot: nickname,
+            }]
+        },
+        trigger_text: hit.trigger_text.clone(),
+        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+        generation_context,
+        text: None,
+        output_policy: voice_policy(config.ai_tts_enabled),
+        host_insert_mode: None,
+    }
+}
+
 #[tauri::command]
 async fn tick_assistant(
     online: u64,
     tab_id: i32,
     state: State<'_, AppState>,
-    bridge: State<'_, BridgeService>,
     app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     if state.songs.tick(now_ms()) {
@@ -598,148 +930,70 @@ async fn tick_assistant(
         .read()
         .expect("settings lock poisoned")
         .clone();
-    // 进场批量欢迎：攒批窗口到期后合并成一条触发（独立于暖场，助理启用时始终执行）
-    let mut flush_records: Vec<AssistantDispatch> = Vec::new();
+    let mut records: Vec<AssistantDispatch> = Vec::new();
     if settings.enabled {
-        let mechanical_voice_only = !config.mechanical_enabled && config.mechanical_tts_enabled;
-        let ai_voice_only = !config.ai_enabled && config.ai_tts_enabled;
-        for plan in state.assistant.flush_member_batch(now_ms()).plans {
-            flush_records.push(dispatch_assistant_reply(
-                plan,
-                DispatchContext {
-                    tab_id,
-                    simulated: false,
-                    config: &config,
-                    settings: &settings,
-                    state: &state,
-                    bridge: &bridge,
-                    app: &app,
-                    mechanical_voice_only,
-                    ai_voice_only,
-                },
+        // 进场批量欢迎：攒批窗口到期后合并成一条触发（独立于暖场，助理启用时始终执行）
+        for hit in state.assistant.flush_member_batch(now_ms()).hits {
+            records.push(submit_task(
+                state.inner(),
+                scene_hit_task(&hit, &hit.room_id, tab_id, false, &config),
             ));
         }
     }
     if !settings.enabled {
         return Ok(AssistantProcessResult {
-            records: flush_records,
-            token_used: state.assistant.tokens(),
-        });
-    }
-    // 机械暖场与 AI 暖场互斥，两者都未启用则无事可做
-    if !config.warmup_mechanical_enabled && !config.warmup_ai_enabled {
-        return Ok(AssistantProcessResult {
-            records: flush_records,
-            token_used: state.assistant.tokens(),
-        });
-    }
-    let Some(trigger) = state.warmup.tick(&config, online, now_ms()) else {
-        return Ok(AssistantProcessResult {
-            records: flush_records,
-            token_used: state.assistant.tokens(),
-        });
-    };
-    if let Err(reason) = state.assistant.reserve_external("warmup") {
-        let mut records = flush_records;
-        records.push(AssistantDispatch {
-            rule_name: "自动暖场".to_owned(),
-            text: String::new(),
-            status: "skipped".to_owned(),
-            detail: reason,
-        });
-        return Ok(AssistantProcessResult {
             records,
             token_used: state.assistant.tokens(),
         });
     }
-    // 生成暖场内容：AI 暖场优先（结合最近弹幕内容生成），失败回退机械话术
-    let default_prompt = "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。".to_owned();
-    let (text, source, voice_on, mut detail) = if config.warmup_ai_enabled {
-        let context = state.warmup.recent_chats().join("\n");
-        let system = if config.warmup_ai_prompt.trim().is_empty() {
-            default_prompt
-        } else {
-            config.warmup_ai_prompt.clone()
-        };
-        let generated = state
-            .assistant
-            .generate_content(
-                system,
-                format!("最近的直播弹幕内容：\n{context}\n\n请生成一句暖场话。"),
-                config.max_reply_chars,
-            )
-            .await;
-        match generated {
-            Ok(text) if !text.trim().is_empty() => (
-                text.trim().to_owned(),
-                "AI 暖场",
-                config.warmup_ai_tts_enabled,
-                String::new(),
-            ),
-            Ok(_) => (
-                trigger.text.clone(),
-                "机械暖场",
-                config.warmup_mechanical_tts_enabled,
-                "AI 返回为空，已回退机械暖场语".to_owned(),
-            ),
-            Err(error) => (
-                trigger.text.clone(),
-                "机械暖场",
-                config.warmup_mechanical_tts_enabled,
-                format!("AI 生成失败，已回退机械暖场语：{error}"),
-            ),
-        }
-    } else {
-        (
-            trigger.text.clone(),
-            "机械暖场",
-            config.warmup_mechanical_tts_enabled,
-            String::new(),
-        )
-    };
-    // 「启用」即表示发送到公屏弹幕；语音开关可选叠加播报
-    let rule_name = format!("{source} · {}", trigger.reason);
-    if voice_on {
-        let _ = app.emit("assistant-tts", text.clone());
-        if !detail.is_empty() {
-            detail.push('；');
-        }
-        detail.push_str("已语音播报");
-    }
-    let record = if settings.rehearsal {
-        if !detail.is_empty() {
-            detail.push('；');
-        }
-        AssistantDispatch {
-            rule_name,
-            text,
-            status: "rehearsal".to_owned(),
-            detail: format!("{detail}演练完成，未发送公屏"),
-        }
-    } else {
-        match bridge.enqueue(tab_id, text.clone()) {
-            Ok(command) => {
-                state.assistant.note_sent(&text, now_ms());
-                if !detail.is_empty() {
-                    detail.push('；');
+    // 暖场只负责调度：触发即入队，正文由统一生成器产出；失败不回退固定话术
+    if config.warmup_enabled {
+        if let Some(trigger) = state.warmup.tick(&config, online, now_ms()) {
+            match state.assistant.reserve_external("warmup") {
+                Ok(()) => {
+                    let mut generation_context = GenerationContextSnapshot {
+                        event_type: "warmup".to_owned(),
+                        trigger_kind: "warmup".to_owned(),
+                        warmup_reason: Some(trigger.reason.clone()),
+                        ..GenerationContextSnapshot::default()
+                    };
+                    generation_context.scene_ai_prompt = Some(config.warmup_ai_prompt.clone());
+                    records.push(submit_task(
+                        state.inner(),
+                        NewTask {
+                            room_id: String::new(),
+                            event_id: None,
+                            dedupe_key: Some(format!("warmup:{}", uuid::Uuid::new_v4())),
+                            scene_id: Some("warmup".to_owned()),
+                            source: TaskSource::Warmup,
+                            priority: TaskSource::Warmup.default_priority(),
+                            targets: Vec::new(),
+                            trigger_text: format!("主动暖场（{}）", trigger.reason),
+                            dispatch_context: DispatchContextSnapshot {
+                                tab_id,
+                                simulated: false,
+                            },
+                            generation_context,
+                            text: None,
+                            output_policy: voice_policy(config.warmup_tts_enabled),
+                            host_insert_mode: None,
+                        },
+                    ));
                 }
-                AssistantDispatch {
-                    rule_name,
-                    text,
-                    status: "queued".to_owned(),
-                    detail: format!("{detail}已进入发送队列：{}", command.id),
+                Err(reason) => {
+                    records.push(AssistantDispatch {
+                        task_id: None,
+                        rule_name: "主动暖场".to_owned(),
+                        text: String::new(),
+                        status: "skipped".to_owned(),
+                        detail: reason,
+                    });
                 }
             }
-            Err(error) => AssistantDispatch {
-                rule_name,
-                text,
-                status: "error".to_owned(),
-                detail: error,
-            },
         }
-    };
-    let mut records = flush_records;
-    records.push(record);
+    }
+    state.interaction.kick_generation();
+    state.interaction.kick_dispatch();
     Ok(AssistantProcessResult {
         records,
         token_used: state.assistant.tokens(),
@@ -748,35 +1002,33 @@ async fn tick_assistant(
 
 #[tauri::command]
 async fn test_assistant_ai(state: State<'_, AppState>) -> Result<AssistantProcessResult, String> {
-    let event = AssistantEvent {
-        id: uuid::Uuid::new_v4().to_string(),
-        event_type: protocol::AssistantEventType::Chat,
-        method: "LocalTest".to_owned(),
-        ts: now_ms(),
-        room_id: "local".to_owned(),
-        user: Some(protocol::AssistantUser {
-            id: "local-user".to_owned(),
-            nickname: "测试观众".to_owned(),
-            avatar: String::new(),
-            level: 0,
-            follow_status: 0,
-            fans_club: None,
-        }),
-        content: Some("你好，请用一句话介绍你自己。".to_owned()),
-        can_reply: true,
-        gift: None,
-        member: None,
-        like: None,
-        stats: None,
-        control_status: None,
-    };
-    let (plan, _) = state.assistant.reply_with_ai(&event).await?;
+    let config = state.assistant.config();
+    let (text, _) = state
+        .assistant
+        .generate_text(
+            80,
+            vec![
+                serde_json::json!({
+                    "role": "system",
+                    "content": format!(
+                        "{}\n回复必须是一句话，中文不超过 80 字；不要引号、解释或 @ 用户。",
+                        config.ai_system_prompt
+                    ),
+                }),
+                serde_json::json!({
+                    "role": "user",
+                    "content": "你好，请用一句话介绍你自己。",
+                }),
+            ],
+        )
+        .await?;
     Ok(AssistantProcessResult {
         records: vec![AssistantDispatch {
+            task_id: None,
             rule_name: "AI 测试".to_owned(),
-            text: plan.text,
+            text,
             status: "test".to_owned(),
-            detail: "真实接口调用成功，未发送公屏".to_owned(),
+            detail: "真实接口调用成功，未创建回复任务".to_owned(),
         }],
         token_used: state.assistant.tokens(),
     })
@@ -788,25 +1040,27 @@ async fn process_assistant_event(
     tab_id: i32,
     simulated: bool,
     state: State<'_, AppState>,
-    bridge: State<'_, BridgeService>,
     app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     if !state.assistant.accept_event(&event) || (!simulated && now_ms() - event.ts > 20_000) {
-        return Ok(AssistantProcessResult {
-            records: Vec::new(),
-            token_used: state.assistant.tokens(),
-        });
+        return Ok(AssistantProcessResult::empty(state.inner()));
     }
     state.warmup.on_event(&event, now_ms());
+    state.assistant.record_public_user_event(&event);
+    // 直播结束：等待中的任务全部失效；新一场直播开始恢复调度
+    if event.control_status == Some(0) {
+        state.reply_queue.mark_live_ended(now_ms());
+        state.interaction.emit_queue_changed_public();
+    } else if event.control_status.is_some() {
+        state.reply_queue.clear_live_ended();
+    }
     let settings = state
         .settings
         .read()
         .expect("settings lock poisoned")
         .clone();
     let config = state.assistant.config();
-    let mechanical_voice_only = !config.mechanical_enabled && config.mechanical_tts_enabled;
-    let ai_voice_only = !config.ai_enabled && config.ai_tts_enabled;
-    let mut early_records: Vec<AssistantDispatch> = Vec::new();
+    let mut records: Vec<AssistantDispatch> = Vec::new();
     if let Some(update) = state.audience.record_event(&event, now_ms()) {
         let audience: std::collections::HashMap<_, _> = state
             .audience
@@ -821,40 +1075,30 @@ async fn process_assistant_event(
                 &serde_json::to_value(audience).map_err(|error| error.to_string())?,
             )
             .map_err(|error| error.to_string())?;
-        if update.level_up && settings.enabled && config.mechanical_enabled {
-            let nickname = protocol::tts_nickname(&update.record.nickname);
-            let nickname: String = nickname.chars().take(12).collect();
-            let planned = state.assistant.plan_level_up(
-                &update.record.user_id,
-                &nickname,
-                update.record.level,
-                &event.id,
-                now_ms(),
-            );
-            for plan in planned.plans {
-                early_records.push(dispatch_assistant_reply(
-                    plan,
-                    DispatchContext {
-                        tab_id,
-                        simulated,
-                        config: &config,
-                        settings: &settings,
-                        state: &state,
-                        bridge: &bridge,
-                        app: &app,
-                        mechanical_voice_only,
-                        ai_voice_only,
-                    },
-                ));
+        if update.level_up && settings.enabled {
+            for hit in state
+                .assistant
+                .plan_level_up(
+                    &update.record.user_id,
+                    &update.record.nickname,
+                    &event.id,
+                    now_ms(),
+                )
+                .hits
+            {
+                let mut task = scene_hit_task(&hit, &event.room_id, tab_id, simulated, &config);
+                task.generation_context.level = Some(update.record.level);
+                records.push(submit_task(state.inner(), task));
             }
         }
     }
     if !settings.enabled {
         return Ok(AssistantProcessResult {
-            records: early_records,
+            records,
             token_used: state.assistant.tokens(),
         });
     }
+    // 弹幕朗读：面向观众的系统发言，入队（仅 TTS）
     if state.assistant.should_read_chat(&event, now_ms()) {
         if let Some(content) = &event.content {
             let content = protocol::tts_content(content);
@@ -865,235 +1109,264 @@ async fn process_assistant_event(
                     .map(|user| protocol::tts_nickname(&user.nickname))
                     .filter(|nickname| !nickname.is_empty())
                     .unwrap_or_else(|| "这位观众".to_owned());
-                let _ = app.emit("assistant-tts", format!("{nickname} 说，{content}"));
+                records.push(submit_task(
+                    state.inner(),
+                    NewTask {
+                        room_id: event.room_id.clone(),
+                        event_id: Some(event.id.clone()),
+                        dedupe_key: Some(format!("readback:{}", event.id)),
+                        scene_id: Some("chat-readback".to_owned()),
+                        source: TaskSource::ChatReadback,
+                        priority: TaskSource::ChatReadback.default_priority(),
+                        targets: Vec::new(),
+                        trigger_text: content.clone(),
+                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                        generation_context: GenerationContextSnapshot::default(),
+                        text: Some(format!("{nickname} 说，{content}")),
+                        output_policy: OutputPolicy {
+                            public_screen: false,
+                            subtitle: false,
+                            tts: true,
+                            avatar: false,
+                        },
+                        host_insert_mode: None,
+                    },
+                ));
             }
         }
     }
+    // 互动游戏：状态更新归 GameEngine，观众可见输出经统一队列
     if let Some(outcome) = state.games.handle_chat(&event, now_ms()) {
         if !outcome.text.is_empty() {
-            let _ = app.emit("assistant-tts", outcome.text.clone());
+            records.push(submit_task(
+                state.inner(),
+                NewTask {
+                    room_id: event.room_id.clone(),
+                    event_id: Some(event.id.clone()),
+                    dedupe_key: Some(format!("game:{}", event.id)),
+                    scene_id: Some("game".to_owned()),
+                    source: TaskSource::Game,
+                    priority: TaskSource::Game.default_priority(),
+                    targets: Vec::new(),
+                    trigger_text: outcome.kind.clone(),
+                    dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                    generation_context: GenerationContextSnapshot::default(),
+                    text: Some(outcome.text.clone()),
+                    output_policy: OutputPolicy {
+                        public_screen: false,
+                        subtitle: true,
+                        tts: true,
+                        avatar: false,
+                    },
+                    host_insert_mode: None,
+                },
+            ));
         }
         if outcome.kind == "story-start" {
-            if let Err(error) = generate_story_node(&state, &app, "").await {
-                return Ok(AssistantProcessResult {
-                    records: vec![AssistantDispatch {
-                        rule_name: "互动剧场".to_owned(),
-                        text: String::new(),
-                        status: "error".to_owned(),
-                        detail: error,
-                    }],
-                    token_used: state.assistant.tokens(),
-                });
-            }
+            generate_story_node(state.inner(), &app, "").await?;
         }
+        state.interaction.kick_generation();
+        state.interaction.kick_dispatch();
         return Ok(AssistantProcessResult {
-            records: vec![AssistantDispatch {
-                rule_name: "互动玩法".to_owned(),
-                text: outcome.text,
-                status: outcome.kind,
-                detail: "游戏状态已由 Rust 更新".to_owned(),
-            }],
+            records,
             token_used: state.assistant.tokens(),
         });
     }
-    if !config.ai_enabled
-        && !config.mechanical_enabled
-        && !mechanical_voice_only
-        && !ai_voice_only
-        && !config.song_enabled
-        && !simulated
-    {
+    if !config.ai_enabled && !config.song_enabled && !simulated {
         return Ok(AssistantProcessResult {
-            records: Vec::new(),
+            records,
             token_used: state.assistant.tokens(),
         });
     }
 
-    let mut plans = Vec::new();
-    let mut records = Vec::new();
-    if config.mechanical_enabled {
+    // 观众记忆：问“还记得我吗/上次”时按记忆原文回一句（原文入队，不经 AI）
+    let mut has_reply = !records.is_empty();
+    if !has_reply {
         if let Some(memory) = state.audience.memory_reply(&event) {
-            state
+            if let Err(error) = state
                 .assistant
-                .reserve_external(&event_user_id_for_memory(&event))?;
-            plans.push(ReplyPlan {
-                rule_id: "viewer-memory".to_owned(),
-                rule_name: "观众记忆".to_owned(),
-                text: memory,
-                user_id: event_user_id_for_memory(&event),
-                event_id: event.id.clone(),
-            });
+                .reserve_external(&event_user_id_for_memory(&event))
+            {
+                records.push(AssistantDispatch {
+                    task_id: None,
+                    rule_name: "观众记忆".to_owned(),
+                    text: String::new(),
+                    status: "skipped".to_owned(),
+                    detail: error,
+                });
+            } else {
+                has_reply = true;
+                records.push(submit_task(
+                    state.inner(),
+                    NewTask {
+                        room_id: event.room_id.clone(),
+                        event_id: Some(event.id.clone()),
+                        dedupe_key: Some(format!("memory:{}", event.id)),
+                        scene_id: Some("viewer-memory".to_owned()),
+                        source: TaskSource::Chat,
+                        priority: TaskSource::Chat.default_priority(),
+                        targets: event
+                            .user
+                            .as_ref()
+                            .map(|user| {
+                                vec![AudienceTarget {
+                                    user_id: if user.id.is_empty() {
+                                        user.nickname.clone()
+                                    } else {
+                                        user.id.clone()
+                                    },
+                                    nickname_snapshot: user.nickname.clone(),
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        trigger_text: event.content.clone().unwrap_or_default(),
+                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                        generation_context: GenerationContextSnapshot {
+                            scene_name: Some("观众记忆".to_owned()),
+                            ..GenerationContextSnapshot::default()
+                        },
+                        text: Some(memory),
+                        output_policy: voice_policy(config.ai_tts_enabled),
+                        host_insert_mode: None,
+                    },
+                ));
+            }
         }
     }
-    // 点歌只受自己的「弹幕点歌」开关控制，不依赖机械回复总开关：
-    // 只开 AI 回复时观众点歌也应生效（song_plan_from_event 内部判断 song_enabled）
-    if plans.is_empty() {
-        match song_plan_from_event(&event, &config, &state, &app).await {
-            Ok(Some(plan)) => plans.push(plan),
+    // 点歌只受自己的「弹幕点歌」开关控制（song_request_text 内部判断 song_enabled）
+    if !has_reply {
+        match song_request_text(&event, &config, &state, &app).await {
+            Ok(Some(text)) => {
+                has_reply = true;
+                records.push(submit_task(
+                    state.inner(),
+                    NewTask {
+                        room_id: event.room_id.clone(),
+                        event_id: Some(event.id.clone()),
+                        dedupe_key: Some(format!("song:{}", event.id)),
+                        scene_id: Some("song-request".to_owned()),
+                        source: TaskSource::Song,
+                        priority: TaskSource::Song.default_priority(),
+                        targets: event
+                            .user
+                            .as_ref()
+                            .map(|user| {
+                                vec![AudienceTarget {
+                                    user_id: user.id.clone(),
+                                    nickname_snapshot: user.nickname.clone(),
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        trigger_text: event.content.clone().unwrap_or_default(),
+                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                        generation_context: GenerationContextSnapshot::default(),
+                        text: Some(text),
+                        output_policy: OutputPolicy {
+                            public_screen: true,
+                            subtitle: true,
+                            tts: config.ai_tts_enabled,
+                            avatar: false,
+                        },
+                        host_insert_mode: None,
+                    },
+                ));
+            }
             Ok(None) => {}
             Err(error) => {
-                records.push(AssistantDispatch {
-                    rule_name: "弹幕点歌".to_owned(),
-                    text: String::new(),
-                    status: "error".to_owned(),
-                    detail: error.clone(),
-                });
-                // 观众看不到运行日志：点歌失败也要在公屏回一句，
-                // 走和正常回复完全相同的发送通道（演练模式、队列、限流一致）
+                // 观众看不到运行日志：点歌失败也要在公屏回一句，走统一队列
                 if let Some(user) = event.user.as_ref() {
                     let _ = state.assistant.reserve_external(&user.id);
-                    plans.push(ReplyPlan {
-                        rule_id: "song-request".to_owned(),
-                        rule_name: "弹幕点歌".to_owned(),
-                        text: song_fallback_text(&event, &error),
-                        user_id: user.id.clone(),
-                        event_id: event.id.clone(),
-                    });
+                    records.push(submit_task(
+                        state.inner(),
+                        NewTask {
+                            room_id: event.room_id.clone(),
+                            event_id: Some(event.id.clone()),
+                            dedupe_key: Some(format!("song-fallback:{}", event.id)),
+                            scene_id: Some("song-request".to_owned()),
+                            source: TaskSource::Song,
+                            priority: TaskSource::Song.default_priority(),
+                            targets: vec![AudienceTarget {
+                                user_id: user.id.clone(),
+                                nickname_snapshot: user.nickname.clone(),
+                            }],
+                            trigger_text: event.content.clone().unwrap_or_default(),
+                            dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                            generation_context: GenerationContextSnapshot::default(),
+                            text: Some(song_fallback_text(&event, &error)),
+                            output_policy: OutputPolicy {
+                                public_screen: true,
+                                subtitle: true,
+                                tts: config.ai_tts_enabled,
+                                avatar: false,
+                            },
+                            host_insert_mode: None,
+                        },
+                    ));
                 }
             }
         }
     }
-    if (config.mechanical_enabled || mechanical_voice_only) && plans.is_empty() {
+    // 场景匹配：命中场景由 AI 现场生成；未命中场景的弹幕走内置 general-chat
+    let scene_hits: Vec<SceneHit>;
+    if !has_reply {
         let planned = state.assistant.plan_event(&event, now_ms());
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
+            task_id: None,
             rule_name: "规则限流".to_owned(),
             text: String::new(),
             status: "skipped".to_owned(),
             detail: reason,
         }));
-        plans = planned.plans;
-    }
-    records.extend(early_records);
-    let ai_configured = !config.ai_base_url.trim().is_empty() && !config.ai_model.trim().is_empty();
-    // 礼物答谢：机械规则先出模板文案，AI 可用时改由 AI 现场写一句感谢再发，
-    // 避免观众连续送礼时反复看到同一句「老板大气」；AI 失败/正忙时静默保留模板。
-    if event.event_type == protocol::AssistantEventType::Gift {
-        if let Some(index) = plans.iter().position(|plan| plan.rule_id == "preset-gift") {
-            if (config.ai_enabled || ai_voice_only) && ai_configured {
-                if let Ok((plan, _)) = state.assistant.reply_gift_with_ai(&event).await {
-                    plans[index] = plan;
-                }
+        scene_hits = planned.hits;
+        for hit in &scene_hits {
+            records.push(submit_task(
+                state.inner(),
+                scene_hit_task(hit, &event.room_id, tab_id, simulated, &config),
+            ));
+        }
+        if scene_hits.is_empty() && event.event_type == protocol::AssistantEventType::Chat {
+            if let Some(user) = event.user.as_ref() {
+                let (nickname, user_id) = (user.nickname.clone(), user.id.clone());
+                records.push(submit_task(
+                    state.inner(),
+                    NewTask {
+                        room_id: event.room_id.clone(),
+                        event_id: Some(event.id.clone()),
+                        dedupe_key: Some(format!("Chat:{}", event.id)),
+                        scene_id: Some("general-chat".to_owned()),
+                        source: TaskSource::Chat,
+                        priority: TaskSource::Chat.default_priority(),
+                        targets: vec![AudienceTarget {
+                            user_id: if user_id.is_empty() {
+                                nickname.clone()
+                            } else {
+                                user_id.clone()
+                            },
+                            nickname_snapshot: nickname.clone(),
+                        }],
+                        trigger_text: event.content.clone().unwrap_or_default(),
+                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                        generation_context: GenerationContextSnapshot {
+                            event_type: "chat".to_owned(),
+                            trigger_kind: "chat".to_owned(),
+                            scene_name: Some("通用弹幕回复".to_owned()),
+                            ..GenerationContextSnapshot::default()
+                        },
+                        text: None,
+                        output_policy: voice_policy(config.ai_tts_enabled),
+                        host_insert_mode: None,
+                    },
+                ));
             }
         }
     }
-    if (config.ai_enabled || ai_voice_only)
-        && ai_configured
-        && plans.is_empty()
-        && event.event_type == protocol::AssistantEventType::Chat
-    {
-        match state.assistant.reply_with_ai(&event).await {
-            Ok((plan, _)) => plans.push(plan),
-            Err(error) => records.push(AssistantDispatch {
-                rule_name: "AI 回复".to_owned(),
-                text: String::new(),
-                status: "error".to_owned(),
-                detail: error,
-            }),
-        }
-    }
-
-    for plan in plans {
-        records.push(dispatch_assistant_reply(
-            plan,
-            DispatchContext {
-                tab_id,
-                simulated,
-                config: &config,
-                settings: &settings,
-                state: &state,
-                bridge: &bridge,
-                app: &app,
-                mechanical_voice_only,
-                ai_voice_only,
-            },
-        ));
-    }
+    let _ = has_reply;
+    state.interaction.kick_generation();
+    state.interaction.kick_dispatch();
     Ok(AssistantProcessResult {
         records,
         token_used: state.assistant.tokens(),
     })
-}
-
-struct DispatchContext<'a> {
-    tab_id: i32,
-    simulated: bool,
-    mechanical_voice_only: bool,
-    ai_voice_only: bool,
-    config: &'a AssistantConfig,
-    settings: &'a AppSettings,
-    state: &'a AppState,
-    bridge: &'a BridgeService,
-    app: &'a AppHandle,
-}
-
-fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> AssistantDispatch {
-    let DispatchContext {
-        tab_id,
-        simulated,
-        mechanical_voice_only,
-        ai_voice_only,
-        config,
-        settings,
-        state,
-        bridge,
-        app,
-    } = context;
-    let is_ai = plan.rule_id == "ai";
-    let voice_enabled = if is_ai {
-        config.ai_tts_enabled
-    } else {
-        config.mechanical_tts_enabled
-    };
-    if voice_enabled {
-        let _ = app.emit("assistant-tts", plan.text.clone());
-    }
-    let voice_only = if is_ai {
-        ai_voice_only
-    } else {
-        mechanical_voice_only
-    };
-    if voice_only {
-        let source = if is_ai { "AI 回复" } else { "机械回复" };
-        return AssistantDispatch {
-            rule_name: plan.rule_name,
-            text: plan.text,
-            status: "info".to_owned(),
-            detail: format!("{source}开关已关闭，仅语音播报，未发送公屏"),
-        };
-    }
-    if simulated && !settings.rehearsal {
-        return AssistantDispatch {
-            rule_name: plan.rule_name,
-            text: plan.text,
-            status: "skipped".to_owned(),
-            detail: "模拟事件禁止真实公屏发送".to_owned(),
-        };
-    }
-    if settings.rehearsal {
-        return AssistantDispatch {
-            rule_name: plan.rule_name,
-            text: plan.text,
-            status: "rehearsal".to_owned(),
-            detail: "演练完成，未发送公屏".to_owned(),
-        };
-    }
-    match bridge.enqueue(tab_id, plan.text.clone()) {
-        Ok(command) => {
-            state.assistant.note_sent(&plan.text, now_ms());
-            AssistantDispatch {
-                rule_name: plan.rule_name,
-                text: plan.text,
-                status: "queued".to_owned(),
-                detail: format!("已进入发送队列：{}", command.id),
-            }
-        }
-        Err(error) => AssistantDispatch {
-            rule_name: plan.rule_name,
-            text: plan.text,
-            status: "error".to_owned(),
-            detail: error,
-        },
-    }
 }
 
 fn validate_event(event: &LiveEvent) -> Result<(), String> {
@@ -1135,12 +1408,12 @@ fn song_fallback_text(event: &AssistantEvent, error: &str) -> String {
     }
 }
 
-async fn song_plan_from_event(
+async fn song_request_text(
     event: &AssistantEvent,
     config: &AssistantConfig,
     state: &AppState,
     app: &AppHandle,
-) -> Result<Option<ReplyPlan>, String> {
+) -> Result<Option<String>, String> {
     if !config.song_enabled || event.event_type != protocol::AssistantEventType::Chat {
         return Ok(None);
     }
@@ -1173,22 +1446,16 @@ async fn song_plan_from_event(
     } else {
         snapshot.queue.len()
     };
-    Ok(Some(ReplyPlan {
-        rule_id: "song-request".to_owned(),
-        rule_name: "弹幕点歌".to_owned(),
-        text: if position == 0 {
-            format!(
-                "已为 {} 点歌：{} - {}，正在播放",
-                user.nickname, song.title, song.artist
-            )
-        } else {
-            format!(
-                "已为 {} 点歌：{} - {}，队列第 {} 位",
-                user.nickname, song.title, song.artist, position
-            )
-        },
-        user_id: user.id.clone(),
-        event_id: event.id.clone(),
+    Ok(Some(if position == 0 {
+        format!(
+            "已为 {} 点歌：{} - {}，正在播放",
+            user.nickname, song.title, song.artist
+        )
+    } else {
+        format!(
+            "已为 {} 点歌：{} - {}，队列第 {} 位",
+            user.nickname, song.title, song.artist, position
+        )
     }))
 }
 
@@ -1378,6 +1645,197 @@ fn set_live2d_root(
     Ok(build_live2d_ui_state(&state, &bridge))
 }
 
+// ── interaction 的生产实现：经 AppHandle 取受管状态 ────────────────────
+
+struct LiveInteractionIO {
+    app: AppHandle,
+}
+
+impl InteractionIO for LiveInteractionIO {
+    fn build_prompt(&self, task: &QueueTask) -> (String, String) {
+        let state = self.app.state::<AppState>();
+        let config = state.assistant.config();
+        let context = &task.generation_context;
+        let mut system = format!(
+            "{}\n你是正在直播的主播。只输出一句自然、口语化的中文回复，不要客服腔；不超过 {} 字；不要加引号或解释；不要 @ 任何人；只能称呼当前指定观众的昵称，或不点名。",
+            config.ai_system_prompt, config.max_reply_chars
+        );
+        if let Some(scene_prompt) = context.scene_ai_prompt.as_deref() {
+            if !scene_prompt.trim().is_empty() {
+                system.push_str("\n本场景要求：");
+                system.push_str(scene_prompt.trim());
+            }
+        }
+        if !config.companion_custom_prompt.trim().is_empty() {
+            system.push_str("\n补充风格：");
+            system.push_str(config.companion_custom_prompt.trim());
+        }
+        // 暖场：结合最近直播弹幕生成一句暖场话
+        if task.source == TaskSource::Warmup {
+            let recent = state.warmup.recent_chats().join("\n");
+            let reason = context.warmup_reason.clone().unwrap_or_default();
+            let user = format!(
+                "直播间最近弹幕：\n{recent}\n\n触发原因：{reason}\n请生成一句暖场话，带动气氛、引导互动，不要重复弹幕原文。"
+            );
+            return (system, user);
+        }
+        let target = task.targets.first();
+        let target_nickname = target
+            .map(|t| t.nickname_snapshot.as_str())
+            .unwrap_or("观众");
+        let mut user = String::new();
+        if let Some(target) = target {
+            user.push_str(&format!(
+                "【当前回复对象】{}（只能称呼他/她，或不点名）\n",
+                target.nickname_snapshot
+            ));
+            let history = state
+                .assistant
+                .private_history(&task.room_id, &target.user_id);
+            if !history.is_empty() {
+                user.push_str("【他与主播的近期对话】\n");
+                for message in history.iter().take(12) {
+                    let role = message["role"].as_str().unwrap_or("user");
+                    let content = message["content"].as_str().unwrap_or_default();
+                    user.push_str(&format!("{role}: {content}\n"));
+                }
+            }
+        }
+        let feed = state.assistant.public_feed_items(&task.room_id);
+        if !feed.is_empty() {
+            user.push_str("【房间公共弹幕流水（其他观众，不是你的回复对象，禁止点名）】\n");
+            for item in feed.iter().rev().take(15).rev() {
+                user.push_str(&format!("[{}] {}\n", item.nickname, item.content));
+            }
+        }
+        user.push_str("【本次事件】");
+        let event_line = match task.source {
+            TaskSource::Gift => format!(
+                "观众「{target_nickname}」送出礼物 {} × {}",
+                context
+                    .gift_name
+                    .clone()
+                    .unwrap_or_else(|| "礼物".to_owned()),
+                context.gift_count.unwrap_or(1)
+            ),
+            TaskSource::Like => format!(
+                "观众「{target_nickname}」累计点赞 {} 次",
+                context.like_count.unwrap_or(1)
+            ),
+            TaskSource::Member => format!("新观众「{target_nickname}」进入直播间"),
+            TaskSource::Follow => format!("观众「{target_nickname}」关注了主播"),
+            TaskSource::LevelUp => format!(
+                "观众「{target_nickname}」与主播亲密度升到 {} 级",
+                context.level.unwrap_or(1)
+            ),
+            _ => format!("观众「{target_nickname}」说：{}", task.trigger_text),
+        };
+        user.push_str(&event_line);
+        user.push_str("\n请直接给出你的回复，一句话。");
+        (system, user)
+    }
+
+    fn on_generation_adopted(&self, task: &QueueTask, text: &str) {
+        let state = self.app.state::<AppState>();
+        let Some(target) = task.targets.first() else {
+            return;
+        };
+        if task.targets.len() != 1 {
+            return; // 多人聚合任务不写入单个观众私历史
+        }
+        if task.source == TaskSource::Chat {
+            state.assistant.append_private_turn(
+                &task.room_id,
+                &target.user_id,
+                &task.trigger_text,
+                text,
+            );
+        }
+        state.assistant.record_public_assistant(
+            &task.room_id,
+            &target.user_id,
+            &target.nickname_snapshot,
+            text,
+        );
+    }
+
+    fn other_audience_names(&self, task: &QueueTask) -> Vec<String> {
+        let state = self.app.state::<AppState>();
+        let exclude = task
+            .targets
+            .first()
+            .map(|target| target.user_id.as_str())
+            .unwrap_or_default();
+        state.assistant.other_audience_names(&task.room_id, exclude)
+    }
+
+    fn assistant_enabled(&self) -> bool {
+        self.app
+            .state::<AppState>()
+            .settings
+            .read()
+            .map(|settings| settings.enabled)
+            .unwrap_or(false)
+    }
+
+    fn rehearsal(&self) -> bool {
+        self.app
+            .state::<AppState>()
+            .settings
+            .read()
+            .map(|settings| settings.rehearsal)
+            .unwrap_or(false)
+    }
+
+    fn output_blocked(&self) -> bool {
+        false
+    }
+
+    fn enqueue_public(&self, task: &QueueTask, text: &str) -> Result<String, String> {
+        let state = self.app.state::<AppState>();
+        let bridge = self.app.state::<BridgeService>();
+        // 任务使用入队时保存的 tab_id，不读当前最新标签页
+        let ticket = bridge
+            .enqueue(task.dispatch_context.tab_id, text.to_owned())
+            .map(|command| command.id)?;
+        // 防自回显：自己刚发出去的公屏内容不再触发回复
+        state.assistant.note_sent(text, now_ms());
+        Ok(ticket)
+    }
+
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.app.emit(event, payload);
+    }
+
+    fn on_task_finished(&self, _task: &QueueTask) {}
+}
+
+struct OpenAiTextGenerator {
+    app: AppHandle,
+}
+
+impl TextGenerator for OpenAiTextGenerator {
+    fn generate<'a>(
+        &'a self,
+        task: &'a QueueTask,
+        system: String,
+        user: String,
+    ) -> Pin<Box<dyn Future<Output = Result<reply_queue::GenerationOutput, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            let max_chars = state.assistant.config().max_reply_chars;
+            let messages = vec![
+                serde_json::json!({ "role": "system", "content": system }),
+                serde_json::json!({ "role": "user", "content": user }),
+            ];
+            let _ = task;
+            let (text, tokens) = state.assistant.generate_text(max_chars, messages).await?;
+            Ok(reply_queue::GenerationOutput { text, tokens })
+        })
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 关闭 WebView2 的遮挡/后台节流：
@@ -1399,59 +1857,51 @@ pub fn run() {
             let assistant_config_raw = repository
                 .load_json_setting("assistant_config")
                 .map_err(std::io::Error::other)?;
-            // 旧版「暖场总开关」迁移：开启过的用户等价于打开机械暖场（回复 + 语音）
-            let legacy_warmup_on = assistant_config_raw
-                .as_ref()
-                .and_then(|value| value.get("warmupEnabled"))
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
+            // 迁移前整体备份旧配置（幂等：只备份一次）；备份失败不覆盖新配置
+            if assistant_config_raw.is_some()
+                && repository
+                    .load_json_setting("assistant_config_backup_v1")
+                    .map_err(std::io::Error::other)?
+                    .is_none()
+            {
+                repository
+                    .save_json_setting(
+                        "assistant_config_backup_v1",
+                        assistant_config_raw.as_ref().expect("checked"),
+                    )
+                    .map_err(std::io::Error::other)?;
+            }
             let assistant_config = assistant_config_raw
-                .and_then(|value| serde_json::from_value::<AssistantConfig>(value).ok())
+                .as_ref()
+                .and_then(|value| serde_json::from_value::<AssistantConfig>(value.clone()).ok())
                 .unwrap_or_default();
-            let mut assistant_rules = assistant_config.rules;
+            let assistant_config =
+                assistant::migrate_legacy_config(assistant_config_raw.as_ref(), assistant_config);
+            // 补齐内置场景（按 id 去重）；点赞/升级默认开启，用户关闭后随配置持久化
+            let mut assistant_rules = assistant_config.rules.clone();
             if assistant_rules.is_empty() {
                 assistant_rules = assistant::default_rules();
             } else {
-                // 旧配置补齐新增的内置规则（按 id 去重），保证升级/点赞规则可见可编辑；
-                // 点赞/升级是新引入的内置规则，统一默认打开（用户手动关闭后会在配置里持久化，
-                // 此处只兜底修复引入初期被默认关闭的旧存档）
                 for preset in assistant::default_rules() {
-                    if let Some(existing) =
-                        assistant_rules.iter_mut().find(|rule| rule.id == preset.id)
-                    {
-                        if matches!(
-                            preset.scope,
-                            assistant::RuleScope::Like | assistant::RuleScope::LevelUp
-                        ) {
-                            existing.enabled = true;
-                        }
-                        // 礼物答谢旧版只有一句「老板大气」的固定模板，升级为带数量的多模板；
-                        // 用户自己改过文案的不覆盖
-                        if preset.id == "preset-gift"
-                            && existing.replies
-                                == vec!["感谢 {nickname} 送出的{gift}，老板大气！".to_owned()]
-                        {
-                            existing.replies = preset.replies.clone();
-                        }
-                    } else {
+                    if !assistant_rules.iter().any(|rule| rule.id == preset.id) {
                         assistant_rules.push(preset);
                     }
                 }
             }
             let assistant_config = AssistantConfig {
                 rules: assistant_rules,
-                warmup_mechanical_enabled: if legacy_warmup_on {
-                    true
-                } else {
-                    assistant_config.warmup_mechanical_enabled
-                },
-                warmup_mechanical_tts_enabled: if legacy_warmup_on {
-                    true
-                } else {
-                    assistant_config.warmup_mechanical_tts_enabled
-                },
                 ..assistant_config
             };
+            // 迁移后的配置立即持久化（含版本标记，重复启动幂等）
+            let _ = repository.save_json_setting(
+                "assistant_config",
+                &serde_json::to_value(&assistant_config).map_err(std::io::Error::other)?,
+            );
+            let queue_settings = repository
+                .load_json_setting("reply_queue_settings")
+                .map_err(std::io::Error::other)?
+                .and_then(|value| serde_json::from_value::<ReplyQueueSettings>(value).ok())
+                .unwrap_or_default();
             let tts = TtsService::new().map_err(std::io::Error::other)?;
             // 本机长期记忆：启动时恢复上次配置的 API Key（用户系统上线前按机器维度保存）
             let assistant_api_key = repository
@@ -1515,6 +1965,21 @@ pub fn run() {
             };
             let assistant_engine = AssistantEngine::new(assistant_config);
             assistant_engine.set_api_key(assistant_api_key);
+            let reply_queue = Arc::new(ReplyQueue::new(queue_settings));
+            let interaction = Interaction::new(
+                Arc::clone(&reply_queue),
+                Arc::new(LiveInteractionIO {
+                    app: app.handle().clone(),
+                }),
+                Arc::new(OpenAiTextGenerator {
+                    app: app.handle().clone(),
+                }),
+            );
+            // 公屏 ticket 结果在 Rust 内映射回任务（不能只依赖前端转发）
+            let ticket_interaction = Arc::clone(&interaction);
+            bridge.set_result_hook(Arc::new(move |ticket, ok, detail| {
+                ticket_interaction.on_ticket_result(&ticket, ok, detail);
+            }));
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
@@ -1528,8 +1993,12 @@ pub fn run() {
                 live2d_root,
                 danmaku: danmaku::DanmakuHandle::default(),
                 danmaku_device_id,
+                reply_queue,
+                interaction: Arc::clone(&interaction),
             });
             app.manage(bridge);
+            // 启动双 worker：生成与分发各自独立循环
+            interaction.start();
             // 上次被强杀时留下的 mock 进程会占着端口，启动先兜底清掉
             mock::cleanup_orphan();
             app.manage(mock::MockService::default());
@@ -1576,9 +2045,17 @@ pub fn run() {
             save_assistant_config,
             set_assistant_api_key,
             get_assistant_api_key,
-            generate_warmup_lines,
             get_bridge_info,
-            queue_assistant_reply,
+            get_reply_queue_snapshot,
+            enqueue_host_message,
+            cancel_reply_task,
+            clear_pending_reply_tasks,
+            stop_current_reply_output,
+            set_reply_queue_paused,
+            update_reply_queue_settings,
+            ack_reply_output,
+            set_interaction_output_blocked,
+            enqueue_system_message,
             process_assistant_event,
             test_assistant_ai,
             tick_assistant,

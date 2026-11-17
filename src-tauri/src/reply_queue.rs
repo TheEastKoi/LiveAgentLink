@@ -1163,14 +1163,6 @@ impl ReplyQueue {
         self.lock().paused = paused;
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.lock().paused
-    }
-
-    pub fn is_live_ended(&self) -> bool {
-        self.lock().live_ended
-    }
-
     /// 直播结束：等待/生成中/就绪全部 Dropped/live_ended；当前任务 Cancelled/live_ended。
     pub fn mark_live_ended(&self, now: i64) -> Vec<QueueTask> {
         let settings = self.settings();
@@ -1207,11 +1199,6 @@ impl ReplyQueue {
 
     pub fn account_tokens(&self, tokens: u64) {
         self.lock().tokens_used += tokens;
-    }
-
-    pub fn session_usage(&self) -> (u64, u64) {
-        let inner = self.lock();
-        (inner.calls_used, inner.tokens_used)
     }
 
     pub fn snapshot(&self, now: i64) -> ReplyQueueSnapshot {

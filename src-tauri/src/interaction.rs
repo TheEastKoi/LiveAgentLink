@@ -119,6 +119,11 @@ impl Interaction {
         self.output_blocked.load(Ordering::SeqCst) || self.io.output_blocked()
     }
 
+    /// 队列状态变更通知（命令侧操作后调用，驱动前端拉取快照）。
+    pub fn emit_queue_changed_public(&self) {
+        self.io.emit("reply-queue-changed", json!({}));
+    }
+
     /// bridge ticket 回执入口：把公屏发送结果映射回任务。
     pub fn on_ticket_result(&self, ticket_id: &str, ok: bool, detail: String) {
         let task_id = self
@@ -134,14 +139,27 @@ impl Interaction {
         } else {
             OutputStatus::Failed
         };
-        let finished =
-            self.queue
-                .ack_output(&task_id, OutputKind::Public, status, detail, now_ms());
-        if let Some(task) = finished {
-            self.io.on_task_finished(&task);
+        self.handle_ack(&task_id, OutputKind::Public, status, detail);
+    }
+
+    /// 输出回执统一入口：ack 收敛后收尾任务并发变更通知。
+    pub fn handle_ack(
+        &self,
+        task_id: &str,
+        output: OutputKind,
+        status: OutputStatus,
+        detail: String,
+    ) -> Option<QueueTask> {
+        let finished = self
+            .queue
+            .ack_output(task_id, output, status, detail, now_ms());
+        if let Some(task) = &finished {
+            self.io.on_task_finished(task);
         }
-        self.io.emit("reply-queue-changed", json!({}));
+        self.io
+            .emit("reply-queue-changed", json!({ "taskId": task_id }));
         self.kick_dispatch();
+        finished
     }
 
     /// 归属校验：默认禁止显式 @；公共流水里其他观众的名字不得出现在正文。
