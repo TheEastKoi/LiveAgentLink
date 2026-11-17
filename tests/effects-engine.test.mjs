@@ -54,9 +54,10 @@ for (const preset of AVATAR_EFFECTS) {
   test(`动效预设 ${preset.id} 持续渲染`, () => {
     const { canvas, calls } = makeCanvasStub();
     const stop = startAvatarEffect(canvas, preset.id);
-    pumpFrames(30);
+    // 特效引擎限帧 30fps（相邻 rAF 跳帧）：泵 62 帧约 30 次有效绘制（浮点节拍允许 ±1）
+    pumpFrames(62);
     assert.ok(calls.draw > 0, "应有粒子绘制调用");
-    assert.equal(calls.clear, 30, "每帧应清屏");
+    assert.ok(calls.clear >= 29 && calls.clear <= 31, `限帧后约 30 次清屏，实际 ${calls.clear}`);
     assert.ok(canvas.width > 0 && canvas.height > 0, "画布缓冲应已建立");
     stop();
     rafQueue = [];

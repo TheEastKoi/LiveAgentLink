@@ -177,15 +177,18 @@ const currentVoiceLabel = computed(
 );
 let speechActive = false;
 const speechQueue = new SpeechQueue({
-  onStart: (text) => {
+  onItemStart: (_taskId, text) => {
     currentSpeech.value = text;
     pendingSpeech.value = speechQueue.pendingCount;
-    // drain 每播一条 onStart 一次、整轮结束才 onIdle 一次：这里 latch 成轮次信号，
+    // drain 每播一条 onItemStart 一次、整轮结束才 onIdle 一次：这里 latch 成轮次信号，
     // 否则两条队列交叉播音时口型会互相误关
     if (!speechActive) {
       speechActive = true;
       void avatarSpeechStarted();
     }
+  },
+  onItemEnd: (_taskId, ok, error) => {
+    if (!ok && error) addLog("error", "播报失败", error);
   },
   onIdle: () => {
     currentSpeech.value = "";
@@ -195,7 +198,6 @@ const speechQueue = new SpeechQueue({
       void avatarSpeechEnded();
     }
   },
-  onError: (message) => addLog("error", "播报失败", message),
   onMouth: (value) => {
     void emit("avatar-tts-mouth", value);
   },
@@ -314,9 +316,11 @@ async function sendSimulatedEvent(): Promise<void> {
     }
     for (const action of result.actions) {
       if (action.kind === "tts_speak") {
-        pendingSpeech.value += 1;
-        speechQueue.enqueue(action.text);
-        addLog("action", "加入播报队列", action.text);
+        // 旧规则引擎的观众播报改为创建 System 任务，经统一回复队列输出
+        const enqueueResult = await api.enqueueSystemMessage(action.text);
+        for (const record of enqueueResult.records) {
+          addLog("action", record.ruleName, record.detail || record.text);
+        }
       }
     }
   } catch (error) {
@@ -359,7 +363,8 @@ async function testSpeech(): Promise<void> {
   }
   await persistSettings();
   pendingSpeech.value += 1;
-  speechQueue.enqueue(testText.value.trim());
+  // 语音试听走预览链路，不入回复队列（预览播放不需要 taskId 回执）
+  speechQueue.enqueue({ taskId: `preview-${Date.now()}`, text: testText.value.trim() });
 }
 
 function stopSpeech(): void {

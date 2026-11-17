@@ -44,6 +44,7 @@ export interface PageEnvelope {
 export type RuleScope = "chat" | "gift" | "member" | "follow" | "like" | "level_up" | "any";
 export type MatchMode = "contains" | "exact" | "prefix" | "regex" | "any";
 
+/** 互动场景：保留全部确定性控制，命中后由 AI 现场生成正文 */
 export interface AssistantRule {
   id: string;
   name: string;
@@ -52,8 +53,10 @@ export interface AssistantRule {
   matchMode: MatchMode;
   ignoreCase: boolean;
   patterns: string[];
-  replies: string[];
-  replyMode: "random" | "sequence";
+  /** 该场景的 AI 生成目标说明 */
+  aiPrompt: string;
+  /** 覆盖默认来源优先级（主播 P0 不可被覆盖） */
+  priority: TaskPriority | null;
   cooldownSec: number;
   perUserOnce: boolean;
   maxPerMin: number;
@@ -61,6 +64,194 @@ export interface AssistantRule {
   minGiftCount: number;
   minLikeCount: number;
   note: string;
+}
+
+export type TaskSource =
+  | "host"
+  | "chat"
+  | "gift"
+  | "member"
+  | "follow"
+  | "like"
+  | "level_up"
+  | "warmup"
+  | "song"
+  | "game"
+  | "system"
+  | "chat_readback";
+
+export type TaskPriority = "P0" | "P1" | "P2" | "P3" | "P4";
+
+export type TaskStatus =
+  | "queued"
+  | "generating"
+  | "ready"
+  | "dispatching"
+  | "speaking"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "dropped";
+
+export type DropReason =
+  | "duplicate_event"
+  | "expired"
+  | "same_user_superseded"
+  | "warmup_obsolete"
+  | "capacity_preempted"
+  | "queue_full_rejected"
+  | "budget_exceeded"
+  | "live_ended";
+
+export type CancelReason = "cancelled_by_host" | "stopped_by_host" | "live_ended";
+
+export type OutputKind = "public" | "subtitle" | "tts" | "avatar";
+
+export type OutputStatus = "started" | "pending" | "ok" | "failed" | "skipped";
+
+export interface AudienceTarget {
+  userId: string;
+  nicknameSnapshot: string;
+}
+
+export interface DispatchContextSnapshot {
+  tabId: number;
+  simulated: boolean;
+}
+
+/** 各来源输出策略：提交任务时显式构造，无全局默认值 */
+export interface OutputPolicy {
+  publicScreen: boolean;
+  subtitle: boolean;
+  tts: boolean;
+  avatar: boolean;
+}
+
+export interface Performance {
+  emotion: string;
+  expression?: string | null;
+  motion?: string | null;
+  intensity: number;
+}
+
+export interface DropDisposition {
+  reason: DropReason;
+  detail: string;
+  replacedByTaskId?: string | null;
+  droppedAt: number;
+}
+
+export interface OutputRecord {
+  output: OutputKind;
+  status: OutputStatus;
+  detail: string;
+  updatedAt: number;
+}
+
+export interface GenerationContextSnapshot {
+  eventType: string;
+  triggerKind: string;
+  giftName?: string | null;
+  giftCount?: number | null;
+  likeCount?: number | null;
+  level?: number | null;
+  memberTargets: AudienceTarget[];
+  sceneName?: string | null;
+  sceneAiPrompt?: string | null;
+  warmupReason?: string | null;
+}
+
+export interface QueueTask {
+  taskId: string;
+  roomId: string;
+  eventId?: string | null;
+  sceneId?: string | null;
+  source: TaskSource;
+  priority: TaskPriority;
+  enqueueSeq: number;
+  createdAt: number;
+  readyAt?: number | null;
+  notAfter?: number | null;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  /** 入队快照，不可变 */
+  targets: AudienceTarget[];
+  triggerText: string;
+  dispatchContext: DispatchContextSnapshot;
+  generationContext: GenerationContextSnapshot;
+  /** AI 生成后回填；主播/系统任务入队即 ready */
+  text?: string | null;
+  performance?: Performance | null;
+  status: TaskStatus;
+  outputPolicy: OutputPolicy;
+  hostInsertMode?: "next" | null;
+  attempt: number;
+  lastError?: string | null;
+  disposition?: DropDisposition | null;
+  cancelReason?: CancelReason | null;
+  cancelDetail?: string | null;
+  cancelledAt?: number | null;
+  outputs: OutputRecord[];
+  tokens: number;
+}
+
+export interface ReplyQueueSnapshot {
+  paused: boolean;
+  current?: QueueTask | null;
+  /** 已排序：ready → generating → queued，前端不做二次排序 */
+  waiting: QueueTask[];
+  /** 终态历史，最新在前，有界 */
+  history: QueueTask[];
+  capacity: number;
+  totalCount: number;
+  countsByPriority: [TaskPriority, number][];
+  todayCompleted: number;
+  todayDropped: number;
+}
+
+export interface SourceTtls {
+  chat: number;
+  gift: number;
+  member: number;
+  follow: number;
+  like: number;
+  levelUp: number;
+  warmup: number;
+  song: number;
+  game: number;
+  system: number;
+  chatReadback: number;
+}
+
+export interface OutputTimeouts {
+  publicMs: number;
+  ttsMs: number;
+  subtitleMs: number;
+  avatarMs: number;
+}
+
+export interface ReplyQueueSettings {
+  capacity: number;
+  historyLen: number;
+  perUserWaitingLimit: number;
+  mergeSameUserChat: boolean;
+  perUserOverflow: "supersede_oldest" | "reject_new";
+  ttls: SourceTtls;
+  outputTimeouts: OutputTimeouts;
+  sessionCallBudget: number;
+  sessionTokenBudget: number;
+}
+
+export interface HostEnqueueResult {
+  taskId: string;
+  position: number;
+}
+
+export interface TopicSettings {
+  enabled: string[];
+  weights: Record<string, number>;
+  custom: string[];
+  weatherCity: string;
 }
 
 export interface AssistantConfig {
@@ -78,35 +269,35 @@ export interface AssistantConfig {
   blockSelfEcho: boolean;
   rules: AssistantRule[];
   /** AI 回复始终允许（API 配置好后即生效），仅语音是否播报由 aiTtsEnabled 控制 */
-  aiMode: "always" | "fallback";
   aiBaseUrl: string;
   aiModel: string;
   aiSystemPrompt: string;
   ttsEnabled: boolean;
-  mechanicalEnabled: boolean;
   aiTtsEnabled: boolean;
-  mechanicalTtsEnabled: boolean;
   readAllChat: boolean;
   /** 弹幕播报最大频率（条/分钟），0 表示不限制 */
   readRatePerMin: number;
-  /** 机械暖场启用（与 AI 暖场互斥，启用后发公屏弹幕） */
-  warmupMechanicalEnabled: boolean;
-  /** 机械暖场语音播报 */
-  warmupMechanicalTtsEnabled: boolean;
-  /** AI 暖场启用（与机械暖场互斥，启用后发公屏弹幕） */
-  warmupAiEnabled: boolean;
-  /** AI 暖场语音播报 */
-  warmupAiTtsEnabled: boolean;
-  /** AI 暖场提示词：指导模型结合直播内容生成暖场话术 */
+  /** 主动暖场开关（由旧机械/AI 暖场迁移合并） */
+  warmupEnabled: boolean;
+  /** 主动暖场 TTS 开关 */
+  warmupTtsEnabled: boolean;
+  /** 暖场提示词：指导模型结合直播内容生成暖场话术 */
   warmupAiPrompt: string;
-  /** 直播场景描述：用于 AI 批量生成暖场词 */
+  /** 直播场景描述 */
   warmupScenario: string;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
   warmupLowViewerSec: number;
   warmupMinIntervalSec: number;
   warmupMaxPerHour: number;
-  warmupPresets: string[];
+  /** 陪伴风格预设：balanced/emotional/entertainment/worker */
+  companionStyle: string;
+  /** 自定义补充 Prompt */
+  companionCustomPrompt: string;
+  /** 话题分类开关与权重（阶段三启用） */
+  topics: TopicSettings;
+  /** AI 语义表演开关（阶段二启用） */
+  aiPerformanceEnabled: boolean;
   songEnabled: boolean;
   songPrefix: string;
   songMinPlaySec: number;
@@ -120,6 +311,7 @@ export interface AssistantConfig {
   svcPitch: number;
   /** 弹幕来源：direct=软件直连抖音弹幕服务器（无需浏览器插件）；extension=浏览器插件 */
   danmakuSource: "direct" | "extension";
+  configVersion: number;
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -137,20 +329,15 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     maxRulesPerEvent: 1,
     blockSelfEcho: true,
     rules: [],
-    aiMode: "fallback",
     aiBaseUrl: "https://api.deepseek.com/v1",
     aiModel: "deepseek-chat",
     aiSystemPrompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。",
     ttsEnabled: true,
-    mechanicalEnabled: true,
     aiTtsEnabled: true,
-    mechanicalTtsEnabled: true,
     readAllChat: false,
     readRatePerMin: 0,
-    warmupMechanicalEnabled: false,
-    warmupMechanicalTtsEnabled: false,
-    warmupAiEnabled: false,
-    warmupAiTtsEnabled: false,
+    warmupEnabled: false,
+    warmupTtsEnabled: false,
     warmupAiPrompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。",
     warmupScenario: "",
     warmupIdleSec: 90,
@@ -158,7 +345,10 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     warmupLowViewerSec: 45,
     warmupMinIntervalSec: 150,
     warmupMaxPerHour: 12,
-    warmupPresets: [],
+    companionStyle: "balanced",
+    companionCustomPrompt: "",
+    topics: { enabled: [], weights: {}, custom: [], weatherCity: "" },
+    aiPerformanceEnabled: false,
     songEnabled: false,
     songPrefix: "点歌",
     songMinPlaySec: 60,
@@ -167,17 +357,13 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     svcSpk: "",
     svcPitch: 0,
     danmakuSource: "direct",
+    configVersion: 1,
   };
 }
 
 export interface BridgeInfo {
   address: string;
   token: string;
-}
-
-export interface SendTicket {
-  id: string;
-  status: "queued" | "rehearsal";
 }
 
 export interface ReplyResult {
@@ -189,6 +375,7 @@ export interface ReplyResult {
 }
 
 export interface AssistantDispatch {
+  taskId?: string | null;
   ruleName: string;
   text: string;
   status: string;

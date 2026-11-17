@@ -738,7 +738,7 @@ pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
                 } else {
                     data.gift.as_ref().map(|gift| gift.id).unwrap_or_default()
                 };
-                let count = data.repeat_count.max(data.combo_count).max(1).min(9999);
+                let count = data.repeat_count.max(data.combo_count).clamp(1, 9999);
                 let completed = data.repeat_end != 0;
                 output.can_reply = completed || count <= 1;
                 output.gift = Some(GiftInfo {

@@ -15,7 +15,12 @@ import type {
   AudienceRecord,
   BridgeInfo,
   GameSnapshot,
-  SendTicket,
+  HostEnqueueResult,
+  OutputKind,
+  OutputPolicy,
+  OutputStatus,
+  ReplyQueueSettings,
+  ReplyQueueSnapshot,
   SongSnapshot,
 } from "./live-assistant/types";
 
@@ -39,18 +44,46 @@ export const api = {
   saveAssistantConfig: (config: unknown) =>
     invoke<void>("save_assistant_config", { config }),
   getBridgeInfo: () => invoke<BridgeInfo>("get_bridge_info"),
-  queueAssistantReply: (text: string, tabId: number) =>
-    invoke<SendTicket>("queue_assistant_reply", { text, tabId }),
   processAssistantEvent: (event: AssistantEvent, tabId: number, simulated: boolean) =>
     invoke<AssistantProcessResult>("process_assistant_event", { event, tabId, simulated }),
   testAssistantAi: () => invoke<AssistantProcessResult>("test_assistant_ai"),
   setAssistantApiKey: (key: string) =>
     invoke<void>("set_assistant_api_key", { key }),
   getAssistantApiKey: () => invoke<string>("get_assistant_api_key"),
-  generateWarmupLines: (scenario: string, count: number) =>
-    invoke<string[]>("generate_warmup_lines", { scenario, count }),
   tickAssistant: (online: number, tabId: number) =>
     invoke<AssistantProcessResult>("tick_assistant", { online, tabId }),
+  /** 统一回复队列快照（等待/当前/历史，顺序以后端为准） */
+  getReplyQueueSnapshot: () => invoke<ReplyQueueSnapshot>("get_reply_queue_snapshot"),
+  /** 主播原文入队：默认下一条，正文不可变，公屏默认关 */
+  enqueueHostMessage: (params: {
+    text: string;
+    insertMode?: string;
+    outputPolicy?: OutputPolicy;
+    performanceChoice?: string;
+  }) =>
+    invoke<HostEnqueueResult>("enqueue_host_message", {
+      text: params.text,
+      insertMode: params.insertMode ?? null,
+      outputPolicy: params.outputPolicy ?? null,
+      performanceChoice: params.performanceChoice ?? null,
+    }),
+  cancelReplyTask: (taskId: string) =>
+    invoke<void>("cancel_reply_task", { taskId }),
+  clearPendingReplyTasks: () => invoke<number>("clear_pending_reply_tasks"),
+  stopCurrentReplyOutput: () => invoke<string | null>("stop_current_reply_output"),
+  setReplyQueuePaused: (paused: boolean) =>
+    invoke<void>("set_reply_queue_paused", { paused }),
+  updateReplyQueueSettings: (settings: ReplyQueueSettings) =>
+    invoke<void>("update_reply_queue_settings", { settings }),
+  /** 输出回执：started/ok/failed/skipped，按 taskId 归属 */
+  ackReplyOutput: (taskId: string, output: OutputKind, ackState: OutputStatus, detail?: string) =>
+    invoke<void>("ack_reply_output", { taskId, output, ackState, detail: detail ?? null }),
+  /** 前端同步输出阻塞状态（如演唱中） */
+  setInteractionOutputBlocked: (blocked: boolean, reason?: string) =>
+    invoke<void>("set_interaction_output_blocked", { blocked, reason: reason ?? null }),
+  /** 系统/旧规则引擎的观众输出入队（App.vue 旧规则 TTS） */
+  enqueueSystemMessage: (text: string, withPublic?: boolean) =>
+    invoke<AssistantProcessResult>("enqueue_system_message", { text, withPublic: withPublic ?? null }),
   listAudience: () => invoke<AudienceRecord[]>("list_audience"),
   listAudiencePage: (params: { search: string; sortBy: string; sortOrder: string; page: number; pageSize: number }) =>
     invoke<AudiencePage>("list_audience_page", params),

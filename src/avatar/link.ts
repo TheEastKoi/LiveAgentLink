@@ -480,3 +480,43 @@ export async function fireAiReplyReaction(): Promise<void> {
   }
   await fireAiReplyExpression();
 }
+
+/** 统一回复队列分发的表演事件负载（assistant-performance） */
+export interface AssistantPerformancePayload {
+  taskId: string;
+  source: string;
+  sceneId?: string | null;
+  performance?: unknown;
+}
+
+function sourceToEventKey(source: string): string {
+  // 队列来源 → 机械映射的事件键（member/follow/gift/like/chat）
+  if (source === "member" || source === "follow") return "member";
+  if (source === "gift") return "gift";
+  if (source === "like") return "like";
+  if (source === "chat" || source === "level_up") return "chat";
+  return "";
+}
+
+/**
+ * 消费队列分发器发来的表演事件。
+ * 阶段一：机械模式按来源触发映射表情，AI 全接管模式沿用自主反应；
+ * 阶段二：改为消费 performance 语义字段 + 白名单/仲裁。
+ * 返回 "ok"（已触发表演）或 "skipped"（无表演），由调用方回执队列。
+ */
+export async function handleAssistantPerformance(
+  payload: AssistantPerformancePayload,
+): Promise<"ok" | "skipped"> {
+  const linkage = currentLinkage();
+  if (linkage.dispatchMode === "ai") {
+    await fireAiAutonomousReaction();
+    return "ok";
+  }
+  const key = sourceToEventKey(payload.source);
+  const expression = key ? linkage.eventExpressions[key] : "";
+  if (expression) {
+    await triggerExpression(expression, false, true);
+    return "ok";
+  }
+  return "skipped";
+}

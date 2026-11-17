@@ -1858,18 +1858,16 @@ pub fn run() {
                 .load_json_setting("assistant_config")
                 .map_err(std::io::Error::other)?;
             // 迁移前整体备份旧配置（幂等：只备份一次）；备份失败不覆盖新配置
-            if assistant_config_raw.is_some()
-                && repository
+            if let Some(raw) = assistant_config_raw.as_ref() {
+                let has_backup = repository
                     .load_json_setting("assistant_config_backup_v1")
                     .map_err(std::io::Error::other)?
-                    .is_none()
-            {
-                repository
-                    .save_json_setting(
-                        "assistant_config_backup_v1",
-                        assistant_config_raw.as_ref().expect("checked"),
-                    )
-                    .map_err(std::io::Error::other)?;
+                    .is_some();
+                if !has_backup {
+                    repository
+                        .save_json_setting("assistant_config_backup_v1", raw)
+                        .map_err(std::io::Error::other)?;
+                }
             }
             let assistant_config = assistant_config_raw
                 .as_ref()

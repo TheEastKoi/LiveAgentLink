@@ -1009,9 +1009,7 @@ impl ReplyQueue {
             if current.task_id != task_id {
                 return None;
             }
-            let Some(record) = current.outputs.iter_mut().find(|r| r.output == output) else {
-                return None;
-            };
+            let record = current.outputs.iter_mut().find(|r| r.output == output)?;
             if !matches!(record.status, OutputStatus::Pending) {
                 return None;
             }

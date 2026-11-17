@@ -451,8 +451,10 @@ pub struct AssistantEngine {
 
 impl AssistantEngine {
     pub fn new(config: AssistantConfig) -> Self {
-        let mut state = RateState::default();
-        state.batch_enabled = true;
+        let state = RateState {
+            batch_enabled: true,
+            ..RateState::default()
+        };
         Self {
             config: RwLock::new(config),
             state: Mutex::new(state),
@@ -1783,9 +1785,10 @@ mod member_batch_tests {
     }
 
     fn batched_state() -> RateState {
-        let mut state = RateState::default();
-        state.batch_enabled = true;
-        state
+        RateState {
+            batch_enabled: true,
+            ..RateState::default()
+        }
     }
 
     #[test]

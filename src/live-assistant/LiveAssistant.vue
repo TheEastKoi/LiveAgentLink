@@ -6,18 +6,18 @@ import { emit as emitTauri, listen, type UnlistenFn } from "@tauri-apps/api/even
 import { api } from "../api";
 import { SpeechQueue } from "../speech";
 import {
-  fireAiReplyReaction,
-  fireEventExpression,
-  isAiDispatch,
+  handleAssistantPerformance,
   loadLive2dState,
   avatarSpeechStarted,
   avatarSpeechEnded,
+  type AssistantPerformancePayload,
 } from "../avatar/link";
 import {
   dispatchGiftChoreography,
   pushDanmaku,
   pushSubtitle,
 } from "../avatar/plugins/feed";
+import ReplyQueuePanel from "./ReplyQueuePanel.vue";
 import {
   createDefaultAssistantConfig,
   type AssistantConfig,
@@ -39,32 +39,16 @@ const emit = defineEmits<{
   status: [value: { connected: boolean; bound: boolean; online: number; tokens: number; replied: number }];
 }>();
 
-const section = ref<"live" | "rules" | "warmup" | "songs" | "audience" | "settings">("live");
+const section = ref<"live" | "interaction" | "queue" | "songs" | "audience" | "settings">("live");
 const sections = [
   { id: "live" as const, label: "直播事件" },
-  { id: "rules" as const, label: "回复规则" },
-  { id: "warmup" as const, label: "暖场配置" },
+  { id: "interaction" as const, label: "AI 互动" },
+  { id: "queue" as const, label: "回复队列" },
   { id: "audience" as const, label: "观众信息" },
   { id: "songs" as const, label: "弹幕点歌" },
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = assistantConfig;
-// 机械暖场与 AI 暖场的「启用」互斥：打开一个自动关闭另一个；
-// 「启用」关闭时同步关闭对应语音开关；重新启用后语音默认关闭，需手动再开
-watch(
-  () => config.warmupMechanicalEnabled,
-  (on) => {
-    if (on) config.warmupAiEnabled = false;
-    else config.warmupMechanicalTtsEnabled = false;
-  },
-);
-watch(
-  () => config.warmupAiEnabled,
-  (on) => {
-    if (on) config.warmupMechanicalEnabled = false;
-    else config.warmupAiTtsEnabled = false;
-  },
-);
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
@@ -153,31 +137,6 @@ const audienceTableHeight = ref(560);
 const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, lastError: "" });
 const songQuery = ref("晴天");
 const songBusy = ref(false);
-/** AI 生成暖场词：按直播场景一次生成多条，去重后加入自定义暖场语列表 */
-const warmupGenerating = ref(false);
-const warmupGenCount = ref(10);
-async function generateWarmup(): Promise<void> {
-  if (!config.warmupScenario.trim()) {
-    ElMessage.warning("请先填写直播场景，例如：深夜电台唱歌聊天");
-    return;
-  }
-  warmupGenerating.value = true;
-  try {
-    const lines = await api.generateWarmupLines(config.warmupScenario.trim(), warmupGenCount.value);
-    const existing = new Set(config.warmupPresets);
-    const added = lines.filter((line) => !existing.has(line));
-    config.warmupPresets = [...config.warmupPresets, ...added];
-    ElMessage.success(
-      added.length
-        ? `已生成并加入 ${added.length} 条暖场词${added.length < lines.length ? `，跳过重复 ${lines.length - added.length} 条` : ""}`
-        : "生成的暖场词均已存在，未重复添加",
-    );
-  } catch (error) {
-    ElMessage.error(String(error));
-  } finally {
-    warmupGenerating.value = false;
-  }
-}
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -200,6 +159,9 @@ let unlistenFrame: UnlistenFn | undefined;
 let unlistenPage: UnlistenFn | undefined;
 let unlistenResult: UnlistenFn | undefined;
 let unlistenTts: UnlistenFn | undefined;
+let unlistenSubtitle: UnlistenFn | undefined;
+let unlistenPerformance: UnlistenFn | undefined;
+let unlistenOutputStop: UnlistenFn | undefined;
 let unlistenRoom: UnlistenFn | undefined;
 let unlistenBound: UnlistenFn | undefined;
 let unlistenSing: UnlistenFn | undefined;
@@ -247,13 +209,18 @@ const filteredEvents = computed(() =>
 );
 const activeRules = computed(() => config.rules.filter((rule) => rule.enabled).length);
 let speechActive = false;
+/** 统一回复队列的 TTS 播放：按 taskId 回报 started/ended/failed */
 const speechQueue = new SpeechQueue({
-  onStart: (text) => {
+  onItemStart: (taskId, text) => {
     addRecord("info", "TTS 播报", text);
+    void api.ackReplyOutput(taskId, "tts", "started");
     if (!speechActive) {
       speechActive = true;
       void avatarSpeechStarted();
     }
+  },
+  onItemEnd: (taskId, ok, error) => {
+    void api.ackReplyOutput(taskId, "tts", ok ? "ok" : "failed", error);
   },
   onIdle: () => {
     if (speechActive) {
@@ -261,7 +228,6 @@ const speechQueue = new SpeechQueue({
       void avatarSpeechEnded();
     }
   },
-  onError: (message) => addRecord("error", "TTS 播报失败", message),
   onMouth: (value) => {
     void emitTauri("avatar-tts-mouth", value);
   },
@@ -317,29 +283,17 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
   try {
     const result = await api.processAssistantEvent(event, tabId, simulated);
     tokenUsed.value = result.tokenUsed;
-    let aiReplied = false;
     for (const record of result.records) {
       addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
-      const isAi = record.ruleName.includes("AI");
-      // 只要生成了正文就算「说过话」：即使公屏发送失败（直连模式没加载扩展时必然失败），
-      // 皮套窗口的表情/动作也要跟着动，否则表现就是「AI 全接管毫无反应」
-      // AI 全接管模式下机械回复（观众记忆/关键词等）占多数，这些正文同样要让皮套动起来，
-      // 否则 fallback 模式（机械优先）下永远走不到自主表情/动作
-      if (record.text && (isAi || isAiDispatch())) aiReplied = true;
-      // 正文一律进字幕插件：发送失败时同样是给观众看的内容，AI 回复带标签
-      if (record.text) void pushSubtitle(record.text, isAi ? "ai" : "tts");
+      if (record.status === "queued") replied.value += 1;
     }
-    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
+    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排（即时展示，不经回复队列）
     if (event.type === "chat" && event.content) {
       void pushDanmaku(event.user?.nickname ?? "观众", event.content);
     }
     if (event.type === "gift" && event.gift) {
       void dispatchGiftChoreography(event.gift.name);
     }
-    // Live2D 联动：直播事件按映射触发表情，AI 回复优先使用专属表情
-    if (aiReplied) void fireAiReplyReaction();
-    else void fireEventExpression(event.type);
     void refreshAudienceThrottled();
   } catch (error) {
     addRecord("error", "事件处理失败", String(error));
@@ -380,8 +334,8 @@ async function drainFrames(): Promise<void> {
         addRecord("warning", "事件洪泛保护", `直播间事件过多，已丢弃 ${dropped} 个积压帧，仅处理最新`);
       }
       try {
-        // 看门狗：AI/点歌等调用偶尔会很慢（Rust 侧最长 20s~180s），串行等待会把后续弹幕全部堵住，
-        // 表现成「mock 开了但界面毫无反应」。超时后先放行下一批，超时的那次结果回来仍会正常落库。
+        // 看门狗：后端偶尔会很慢（点歌搜索等），串行等待会把后续弹幕全部堵住，
+        // 超时后先放行下一批，超时的那次结果回来仍会正常落库。
         let watchdog = 0;
         const guard = new Promise<void>((resolve) => {
           watchdog = window.setTimeout(() => {
@@ -522,6 +476,8 @@ async function stopSingPlayback(): Promise<void> {
     singPlaying.value = false;
     singStatus.value = "";
     speechQueue.setPaused(false);
+    // 演唱结束：解除后端输出阻塞，回复队列恢复调度
+    void api.setInteractionOutputBlocked(false, "singing");
   }
 }
 
@@ -547,6 +503,8 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
   singPreparing.value = true;
   singStatus.value = "准备演唱音频…";
   speechQueue.setPaused(true);
+  // 演唱期间阻塞统一队列的 TTS/表演输出（新任务保持 Ready，不进入 Speaking）
+  void api.setInteractionOutputBlocked(true, "singing");
   try {
     const prepared = await api.prepareSingAudio(payload.songmid, payload.raw);
     if (generation !== singGeneration) return;
@@ -602,11 +560,7 @@ async function runAssistantTick(): Promise<void> {
     tokenUsed.value = result.tokenUsed;
     for (const record of result.records) {
       addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (["rehearsal", "queued"].includes(record.status)) replied.value += 1;
-    }
-    // 暖场也走 Live2D 联动：AI 暖场触发专属表情
-    if (result.records.some((record) => record.text && record.ruleName.includes("AI"))) {
-      void fireAiReplyReaction();
+      if (record.status === "queued") replied.value += 1;
     }
   } catch (error) {
     addRecord("error", "暖场调度失败", String(error));
@@ -616,13 +570,11 @@ async function runAssistantTick(): Promise<void> {
 const ruleDialog = ref(false);
 const ruleForm = ref<AssistantRule>(defaultRule());
 const patternsText = ref("");
-const repliesText = ref("");
 const giftNamesText = ref("");
 
 function editRule(rule?: AssistantRule): void {
   ruleForm.value = rule ? { ...rule } : defaultRule();
   patternsText.value = ruleForm.value.patterns.join("\n");
-  repliesText.value = ruleForm.value.replies.join("\n");
   giftNamesText.value = ruleForm.value.giftNames.join("\n");
   ruleDialog.value = true;
 }
@@ -631,11 +583,10 @@ function saveRule(): void {
   const rule: AssistantRule = {
     ...ruleForm.value,
     patterns: splitLines(patternsText.value),
-    replies: splitLines(repliesText.value),
     giftNames: splitLines(giftNamesText.value),
   };
-  if (!rule.replies.length) {
-    ElMessage.warning("请至少填写一条回复话术");
+  if (!rule.name.trim()) {
+    ElMessage.warning("请填写场景名称");
     return;
   }
   const index = config.rules.findIndex((item) => item.id === rule.id);
@@ -646,7 +597,7 @@ function saveRule(): void {
 }
 
 async function removeRule(rule: AssistantRule): Promise<void> {
-  await ElMessageBox.confirm(`确定删除“${rule.name}”吗？`, "删除规则", { type: "warning" });
+  await ElMessageBox.confirm(`确定删除“${rule.name}”吗？`, "删除场景", { type: "warning" });
   config.rules = config.rules.filter((item) => item.id !== rule.id);
 }
 
@@ -699,7 +650,37 @@ onMounted(async () => {
       if (event.payload.ok) addRecord("sent", "公屏回复 · 已发送", event.payload.warning || "页面已执行发送");
       else addRecord("error", "公屏回复 · 发送失败", event.payload.error || "未知错误");
     });
-    unlistenTts = await listen<string>("assistant-tts", (event) => speechQueue.enqueue(event.payload));
+    // 统一回复队列的 TTS：{taskId, text}
+    unlistenTts = await listen<{ taskId: string; text: string }>("assistant-tts", (event) => {
+      speechQueue.enqueue({ taskId: event.payload.taskId, text: event.payload.text });
+    });
+    // 字幕：正文进字幕插件，收到即回执（ack 表示展示链路已接收）
+    unlistenSubtitle = await listen<{ taskId: string; text: string; source: string }>(
+      "assistant-subtitle",
+      (event) => {
+        const tag = ["chat", "gift", "member", "follow", "like", "level_up", "warmup"].includes(
+          event.payload.source,
+        )
+          ? "ai"
+          : "tts";
+        void pushSubtitle(event.payload.text, tag);
+        void api.ackReplyOutput(event.payload.taskId, "subtitle", "ok");
+      },
+    );
+    // Live2D 表演：只消费队列分发事件（不再按事件名/规则名判断）
+    unlistenPerformance = await listen<AssistantPerformancePayload>(
+      "assistant-performance",
+      (event) => {
+        const payload = event.payload;
+        void handleAssistantPerformance(payload).then((result) =>
+          api.ackReplyOutput(payload.taskId, "avatar", result),
+        );
+      },
+    );
+    // 停止当前输出：停 TTS 播放（未播条目按失败回执，队列继续后续任务）
+    unlistenOutputStop = await listen("assistant-output-stop", () => {
+      speechQueue.stop();
+    });
     unlistenRoom = await listen<{ roomId: string }>("assistant-room-detected", (event) => {
       const roomId = event.payload?.roomId;
       if (!roomId) return;
@@ -749,6 +730,9 @@ onBeforeUnmount(() => {
   unlistenPage?.();
   unlistenResult?.();
   unlistenTts?.();
+  unlistenSubtitle?.();
+  unlistenPerformance?.();
+  unlistenOutputStop?.();
   unlistenRoom?.();
   unlistenBound?.();
   unlistenSing?.();
@@ -758,7 +742,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="assistant-shell">
-    <div class="assistant-section-tabs"><div class="assistant-section-pills"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button></div><span>{{ activeRules }} 条规则启用</span></div>
+    <div class="assistant-section-tabs"><div class="assistant-section-pills"><button v-for="item in sections" :key="item.id" type="button" :class="{ active: section === item.id }" @click="section = item.id">{{ item.label }}</button></div><span>{{ activeRules }} 个场景启用</span></div>
 
     <template v-if="section === 'live'">
       <div class="assistant-stats"><div><span>在线观众</span><strong>{{ fmtNumber(online) }}</strong></div><div><span>累计观看</span><strong>{{ fmtNumber(cumulative) }}</strong></div><div><span>收到事件</span><strong>{{ events.length }}</strong></div><div><span>已回复</span><strong>{{ replied }}</strong></div></div>
@@ -766,19 +750,24 @@ onBeforeUnmount(() => {
         <section class="panel assistant-events-panel">
           <div class="panel-header"><div><h2 class="panel-title">实时弹幕流</h2><p class="panel-subtitle">只处理绑定的我的直播间，超过 20 秒的旧消息不会自动回复</p></div><div class="stream-controls"><el-switch v-model="config.readAllChat" active-text="弹幕播报" /><el-select v-model="config.readRatePerMin" size="small" style="width: 136px" :disabled="!config.readAllChat"><el-option :value="0" label="播报不限速" /><el-option :value="10" label="每分钟最多 10 条" /><el-option :value="20" label="每分钟最多 20 条" /><el-option :value="30" label="每分钟最多 30 条" /><el-option :value="60" label="每分钟最多 60 条" /></el-select><el-select v-model="eventFilter" size="small" style="width: 112px"><el-option value="all" label="全部事件" /><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /></el-select><el-button size="small" @click="exportEvents">导出 CSV</el-button></div></div>
           <div v-if="filteredEvents.length" class="assistant-event-list"><div v-for="event in filteredEvents" :key="event.id" class="assistant-event" :class="`type-${event.type}`"><span class="event-time">{{ fmtClock(event.ts) }}</span><div class="event-avatar">{{ event.user?.nickname?.slice(0, 1) || "间" }}</div><div><div class="event-user"><strong>{{ event.user?.nickname || "直播间" }}</strong><span>{{ event.type }}</span></div><p>{{ eventText(event) }}</p></div></div></div>
-          <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证规则</p></div>
+          <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证场景</p></div>
         </section>
         <aside class="assistant-side">
           <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">弹幕获取方式</label><el-radio-group v-model="config.danmakuSource"><el-radio-button value="direct">直连模式（推荐）</el-radio-button><el-radio-button value="extension">浏览器插件</el-radio-button></el-radio-group><p class="field-help">直连模式：软件直接连接抖音弹幕服务器，延迟约 1 秒，无需打开浏览器；浏览器插件模式作为备用（如直连被风控时切换）。</p></div><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: isDirect ? directState === 'connected' : connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><template v-if="isDirect"><p class="field-help">直连模式读取弹幕无需浏览器；但抖音不会把礼物消息下发给直连通道，<strong>礼物答谢与礼物表情需要在浏览器打开直播间并加载扩展</strong>（公屏发送也走扩展）。</p></template><template v-else><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol></template><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框（公屏回复需要浏览器里打开直播间）" }}</div></div></section>
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实规则、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实场景、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
         </aside>
       </div>
     </template>
 
-    <template v-if="section === 'rules'">
-      <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复区</h2><p class="panel-subtitle">回复策略与人设 Prompt；模型接口和 Key 统一在左侧“AI 配置”中管理，配置好后 AI 回复自动生效</p></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">固定执行顺序</label><div class="mode-explanation"><p>机械规则命中时，执行机械回复区的固定模板；未命中时，由 AI 生成回复。</p><p>礼物、进场欢迎和关注答谢始终只使用机械回复区的模板，不会调用 AI。</p></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
-      <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械回复区</h2><p class="panel-subtitle">固定模板与固定话术：按列表顺序匹配关键词、正则、礼物条件、冷却和每人一次</p></div><div class="panel-heading-actions"><el-switch v-model="config.mechanicalEnabled" active-text="回复" /><el-switch v-model="config.mechanicalTtsEnabled" active-text="语音" /><el-button type="primary" @click="editRule()">新建规则</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }} → {{ rule.replies[0] || "未配置话术" }}</span></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
+    <template v-if="section === 'interaction'">
+      <div class="interaction-stack">
+        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">人设与陪伴风格</h2><p class="panel-subtitle">回复边界、陪伴风格与语音开关；模型接口和 Key 统一在左侧“AI 配置”中管理，配置好后 AI 回复自动生效</p></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">陪伴风格</label><el-radio-group v-model="config.companionStyle"><el-radio-button value="balanced">综合陪伴</el-radio-button><el-radio-button value="emotional">情感陪伴</el-radio-button><el-radio-button value="entertainment">娱乐搭子</el-radio-button><el-radio-button value="worker">牛马搭子</el-radio-button></el-radio-group><p class="field-help">风格只影响表达和话题倾向，不覆盖安全边界（阶段三接入生成链路）。</p><div class="form-block" style="margin-top: 12px"><label class="form-label">自定义补充 Prompt</label><el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" /></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">AI 互动场景</h2><p class="panel-subtitle">规则负责匹配与限流，AI 负责生成；命中场景后由 AI 现场生成回复</p></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒{{ rule.priority ? ` · 优先级 ${rule.priority}` : "" }}</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }}</span><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">主动暖场与话题预设</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度；触发后由 AI 现场生成暖场话</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupEnabled" active-text="启用" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.warmupScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">暖场提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" /></div><div class="form-block"><label class="form-label">话题预设</label><el-checkbox disabled>时间</el-checkbox><el-checkbox disabled>天气（阶段四接入）</el-checkbox><el-checkbox disabled>新闻资讯（阶段四接入）</el-checkbox><el-checkbox disabled>历史与情感话题（阶段三接入）</el-checkbox><p class="field-help">话题分类开关与权重在阶段三开放；未接入前不生成相关资讯，不使用假数据。</p></div></div></section>
+      </div>
     </template>
+
+    <ReplyQueuePanel v-if="section === 'queue'" />
 
     <template v-if="section === 'songs'">
       <div class="assistant-settings-grid">
@@ -787,26 +776,18 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <template v-if="section === 'warmup'">
-      <div class="warmup-stack">
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">暖场配置</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度，机械与 AI 暖场共用</p></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">机械自动暖场</h2><p class="panel-subtitle">启用后按自定义暖场语顺序循环播报/发送，播完一轮从头再来；关闭功能即停止循环</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupMechanicalEnabled" active-text="启用" /><el-switch v-model="config.warmupMechanicalTtsEnabled" active-text="语音" :disabled="!config.warmupMechanicalEnabled" /></div></div><div class="panel-body"><label class="form-label">直播场景（用于 AI 生成暖场词）</label><div class="room-input"><el-input v-model="config.warmupScenario" :disabled="warmupGenerating" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /><el-select v-model="warmupGenCount" style="width: 112px" :disabled="warmupGenerating"><el-option :value="5" label="生成 5 条" /><el-option :value="10" label="生成 10 条" /><el-option :value="15" label="生成 15 条" /></el-select><el-button type="primary" :loading="warmupGenerating" @click="generateWarmup">AI 生成</el-button></div><p class="field-help">一次生成多条暖场词并去重加入下方列表；生成需要可用的模型接口和 Key（左侧「AI 配置」）。</p><label class="form-label">自定义暖场语（每行一条，留空循环内置话术）</label><el-input :model-value="config.warmupPresets.join('\n')" type="textarea" :rows="4" :disabled="!config.warmupMechanicalEnabled" @update:model-value="config.warmupPresets = splitLines(String($event))" /></div></section>
-        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">AI 回复暖场</h2><p class="panel-subtitle">根据最近直播弹幕内容生成暖场话术，模型接口和 Key 在左侧「AI 配置」中管理</p></div><div class="panel-heading-actions"><span v-if="config.warmupAiEnabled" class="ai-badge">AI</span><el-switch v-model="config.warmupAiEnabled" active-text="启用" /><el-switch v-model="config.warmupAiTtsEnabled" active-text="语音" :disabled="!config.warmupAiEnabled" /></div></div><div class="panel-body"><label class="form-label">直播内容提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" :disabled="!config.warmupAiEnabled" /><p class="field-help">与机械暖场互斥，启用一个会自动关闭另一个。触发时把最近 30 条弹幕作为直播内容发给模型生成一句暖场话；AI 生成失败会自动回退到机械暖场语。</p></div></section>
-      </div>
-    </template>
-
     <template v-if="section === 'audience'">
       <section class="panel audience-panel"><div class="panel-header"><div><h2 class="panel-title">观众亲密度与记忆</h2><p class="panel-subtitle">按抖音 ID 保存到 SQLite，跨场次保留；问“还记得我吗”可触发记忆回复</p></div><span class="soft-badge">共 {{ audienceTotal }} 人</span></div><div class="audience-toolbar"><div class="audience-batch"><el-button size="small" type="danger" plain :disabled="!audienceSelection.length" @click="removeAudienceRows(audienceSelection)">删除所选{{ audienceSelection.length ? `（${audienceSelection.length}）` : "" }}</el-button><el-button size="small" type="danger" plain :disabled="!audienceTotal" @click="clearAudienceData">清空全部</el-button></div><el-input v-model="audienceSearch" placeholder="搜索观众昵称" clearable class="audience-search" size="small"><template #prefix><span class="search-icon">⌕</span></template></el-input></div><el-table :data="audienceRows" class="audience-table" :height="audienceTableHeight" @sort-change="onAudienceSortChange" @selection-change="onAudienceSelectionChange"><el-table-column type="selection" width="38" /><el-table-column label="观众" min-width="150"><template #default="{ row }"><div class="audience-cell"><span class="event-avatar">{{ row.nickname.slice(0, 1) || "观" }}</span><strong class="audience-name">{{ row.nickname }}</strong></div></template></el-table-column><el-table-column label="等级" prop="level" width="130" sortable="custom"><template #default="{ row }"><span class="event-pill">Lv.{{ row.level }} {{ row.title }}</span></template></el-table-column><el-table-column prop="points" label="积分" width="100" sortable="custom" /><el-table-column label="连续到场" prop="streak" width="110" sortable="custom"><template #default="{ row }">{{ row.streak }} 天</template></el-table-column><el-table-column label="最近记忆" min-width="200"><template #default="{ row }">{{ row.memories[row.memories.length - 1] || "暂无互动记忆" }}</template></el-table-column><el-table-column width="60" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="removeAudienceRows([row])">删除</el-button></template></el-table-column><template #empty><div class="assistant-empty compact">{{ audienceSearch ? "没有匹配的观众" : "暂无观众数据" }}</div></template></el-table><div class="audience-pagination"><el-pagination v-model:current-page="audiencePage" v-model:page-size="audiencePageSize" :total="audienceTotal" :page-sizes="[10, 25, 50]" layout="total, sizes, prev, pager, next" size="small" background /></div></section>
     </template>
 
     <template v-if="section === 'settings'">
-      <div class="assistant-settings-grid"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">发送风控</h2><p class="panel-subtitle">所有规则与 AI 回复共用，Rust 队列最多 20 条</p></div></div><div class="panel-body"><div class="settings-form"><label>全局发送间隔<el-input-number v-model="config.replyCooldownMs" :min="3000" :step="500" /><span>毫秒</span></label><label>每分钟最多回复<el-input-number v-model="config.maxRepliesPerMin" :min="1" :max="60" /><span>条</span></label><label>同一用户每分钟<el-input-number v-model="config.maxRepliesPerUserPerMin" :min="1" :max="20" /><span>条</span></label><label>单条回复字数<el-input-number v-model="config.maxReplyChars" :min="10" :max="100" /><span>字</span></label><label>单事件最多规则<el-input-number v-model="config.maxRulesPerEvent" :min="1" :max="3" /><span>条</span></label></div><el-checkbox v-model="config.blockSelfEcho">忽略自己回复的回显</el-checkbox></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">身份与过滤</h2><p class="panel-subtitle">避免主播自问自答及不良内容触发</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">我的昵称</label><el-input v-model="config.myNickname" /></div><div class="form-block"><label class="form-label">我的用户 ID（更精确）</label><el-input v-model="config.myUserId" /></div><div class="form-block"><label class="form-label">屏蔽关键词（每行一个）</label><el-input :model-value="config.blockedKeywords.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedKeywords = splitLines(String($event))" /></div><div class="form-block"><label class="form-label">忽略用户（昵称或 ID，每行一个）</label><el-input :model-value="config.blockedUsers.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedUsers = splitLines(String($event))" /></div><el-button @click="exportConfig">导出配置（不含 Key）</el-button></div></section></div>
-      <section class="panel records-panel"><div class="panel-header"><div><h2 class="panel-title">回复与运行记录</h2><p class="panel-subtitle">演练、排队、发送成功、限流和错误均在这里显示</p></div><el-button text @click="records = []">清空</el-button></div><div class="assistant-records"><div v-for="record in records" :key="record.id" :class="record.kind"><time>{{ record.time }}</time><div><strong>{{ record.text }}</strong><p>{{ record.detail }}</p></div></div></div></section>
+      <div class="assistant-settings-grid"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">发送风控</h2><p class="panel-subtitle">所有场景与 AI 回复共用，统一回复队列有容量与有效期控制</p></div></div><div class="panel-body"><div class="settings-form"><label>全局发送间隔<el-input-number v-model="config.replyCooldownMs" :min="3000" :step="500" /><span>毫秒</span></label><label>每分钟最多回复<el-input-number v-model="config.maxRepliesPerMin" :min="1" :max="60" /><span>条</span></label><label>同一用户每分钟<el-input-number v-model="config.maxRepliesPerUserPerMin" :min="1" :max="20" /><span>条</span></label><label>单条回复字数<el-input-number v-model="config.maxReplyChars" :min="10" :max="100" /><span>字</span></label><label>单事件最多场景<el-input-number v-model="config.maxRulesPerEvent" :min="1" :max="3" /><span>条</span></label></div><el-checkbox v-model="config.blockSelfEcho">忽略自己回复的回显</el-checkbox></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">身份与过滤</h2><p class="panel-subtitle">避免主播自问自答及不良内容触发</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">我的昵称</label><el-input v-model="config.myNickname" /></div><div class="form-block"><label class="form-label">我的用户 ID（更精确）</label><el-input v-model="config.myUserId" /></div><div class="form-block"><label class="form-label">屏蔽关键词（每行一个）</label><el-input :model-value="config.blockedKeywords.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedKeywords = splitLines(String($event))" /></div><div class="form-block"><label class="form-label">忽略用户（昵称或 ID，每行一个）</label><el-input :model-value="config.blockedUsers.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedUsers = splitLines(String($event))" /></div><el-button @click="exportConfig">导出配置（不含 Key）</el-button></div></section></div>
+      <section class="panel records-panel"><div class="panel-header"><div><h2 class="panel-title">回复与运行记录</h2><p class="panel-subtitle">入队、丢弃、发送成功、限流和错误均在这里显示；顺序与归属以“回复队列”页为准</p></div><el-button text @click="records = []">清空</el-button></div><div class="assistant-records"><div v-for="record in records" :key="record.id" :class="record.kind"><time>{{ record.time }}</time><div><strong>{{ record.text }}</strong><p>{{ record.detail }}</p></div></div></div></section>
     </template>
 
-    <el-dialog v-model="ruleDialog" :title="ruleForm.name" width="680px" append-to-body>
-      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="规则名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="回复话术（每行一条，支持 {nickname} 等变量）"><el-input v-model="repliesText" type="textarea" :rows="5" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="规则每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="话术选择"><el-radio-group v-model="ruleForm.replyMode"><el-radio-button value="random">随机</el-radio-button><el-radio-button value="sequence">轮换</el-radio-button></el-radio-group></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">支持 {nickname}、{content}、{gift}、{count}、{level}、{online}、{time} 和 <code v-text="'{{老板大气|感谢支持}}'"></code> 随机话术。</div></el-form></div>
-      <template #footer><el-button @click="ruleDialog = false">取消</el-button><el-button type="primary" @click="saveRule">保存规则</el-button></template>
+    <el-dialog v-model="ruleDialog" :title="ruleForm.name || '新场景'" width="680px" append-to-body>
+      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="场景名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="AI 补充要求（生成目标说明）"><el-input v-model="ruleForm.aiPrompt" type="textarea" :rows="3" placeholder="例如：结合礼物数量表达感谢，不重复同一开头" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="场景每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="优先级"><el-select v-model="ruleForm.priority" class="full-width" clearable placeholder="跟随来源默认"><el-option :value="null" label="跟随来源默认" /><el-option value="P1" label="P1（礼物/进场/关注/点歌）" /><el-option value="P2" label="P2（弹幕/关键词/升级）" /><el-option value="P3" label="P3（点赞/朗读/系统）" /><el-option value="P4" label="P4（AI 暖场）" /></el-select></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">场景命中后由 AI 现场生成回复：匹配、限流和优先级由规则控制，正文与表演由 AI 生成。</div></el-form></div>
+      <template #footer><el-button @click="ruleDialog = false">取消</el-button><el-button type="primary" @click="saveRule">保存场景</el-button></template>
     </el-dialog>
   </div>
 </template>

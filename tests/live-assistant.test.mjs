@@ -37,3 +37,24 @@ test('新规则默认包含安全限流参数', () => {
   assert.equal(rule.cooldownSec, 8);
   assert.equal(rule.maxPerMin, 6);
 });
+
+test('场景默认 AI 生成要求与优先级形状', () => {
+  const rule = defaultRule();
+  assert.equal(rule.aiPrompt, '');
+  assert.equal(rule.priority, null);
+  assert.equal('replies' in rule, false, '机械话术字段已删除');
+  assert.equal('replyMode' in rule, false);
+});
+
+test('默认助手配置为迁移后形状：主动暖场与陪伴风格', () => {
+  const config = createDefaultAssistantConfig();
+  assert.equal(config.warmupEnabled, false);
+  assert.equal(config.warmupTtsEnabled, false);
+  assert.equal(config.companionStyle, 'balanced');
+  assert.deepEqual(config.topics.enabled, []);
+  assert.equal(config.aiPerformanceEnabled, false);
+  assert.equal(config.configVersion, 1);
+  assert.equal('warmupMechanicalEnabled' in config, false, '旧机械暖场字段已删除');
+  assert.equal('warmupPresets' in config, false, '固定暖场话术池已删除');
+  assert.equal('mechanicalEnabled' in config, false);
+});

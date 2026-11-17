@@ -1,9 +1,18 @@
 import { api } from "./api";
 
+/** 语音队列条目：统一回复队列按 taskId 回执，绝不静默丢弃 */
+export interface SpeechItem {
+  taskId: string;
+  text: string;
+}
+
 interface SpeechCallbacks {
-  onStart: (text: string) => void;
-  onIdle: () => void;
-  onError: (message: string) => void;
+  /** 某一条开始播音（音频已就绪，即将开播） */
+  onItemStart?: (taskId: string, text: string) => void;
+  /** 某一条播音结束（ok=true 播完；false 合成失败/被停止/被丢弃） */
+  onItemEnd?: (taskId: string, ok: boolean, error?: string) => void;
+  /** 队列整体进入空闲（每轮 drain 结束只调一次） */
+  onIdle?: () => void;
   /**
    * 实时口型能量（0~1），播放期间每帧回调。
    * 来自 Web Audio 时域 RMS，与出声严格同源——杜绝「嘴先动/声先停」的假口型不同步。
@@ -19,8 +28,12 @@ function getAudioContext(): AudioContext {
   return sharedAudioCtx;
 }
 
+/** 队列容量：与统一回复队列的 TTS 回执超时配合；满员时新条目失败回执而不是被悄悄挤掉 */
+const SPEECH_QUEUE_CAP = 10;
+
 export class SpeechQueue {
-  private queue: string[] = [];
+  private queue: SpeechItem[] = [];
+  private current: SpeechItem | null = null;
   private cancelPlayback: (() => void) | null = null;
   private draining = false;
   private stopped = false;
@@ -31,7 +44,7 @@ export class SpeechQueue {
   constructor(private callbacks: SpeechCallbacks) {}
 
   get pendingCount(): number {
-    return this.queue.length + (this.draining ? 1 : 0);
+    return this.queue.length + (this.current ? 1 : 0);
   }
 
   /** 唱歌期间挂起 TTS：当前句播完后不再取下一条，解除暂停后从队列继续 */
@@ -43,10 +56,14 @@ export class SpeechQueue {
     }
   }
 
-  enqueue(text: string): void {
+  enqueue(item: SpeechItem): void {
     this.stopped = false;
-    if (this.queue.length >= 10) this.queue.shift();
-    this.queue.push(text);
+    if (this.queue.length >= SPEECH_QUEUE_CAP) {
+      // 队列满：本条失败回执，不允许静默挤掉其他任务
+      this.callbacks.onItemEnd?.(item.taskId, false, "语音播报队列已满，本条已丢弃");
+      return;
+    }
+    this.queue.push(item);
     if (!this.draining) {
       const generation = ++this.generation;
       void this.drain(generation);
@@ -56,14 +73,22 @@ export class SpeechQueue {
   stop(): void {
     this.generation += 1;
     this.stopped = true;
-    this.queue = [];
+    // 未播条目全部按失败回执，统一队列据此收尾任务
+    const pending = this.queue.splice(0);
+    for (const item of pending) {
+      this.callbacks.onItemEnd?.(item.taskId, false, "语音队列已停止");
+    }
+    if (this.current) {
+      this.callbacks.onItemEnd?.(this.current.taskId, false, "播放被停止");
+      this.current = null;
+    }
     this.cancelPlayback?.();
     this.cancelPlayback = null;
     this.draining = false;
     const waiters = this.resumeWaiters.splice(0);
     waiters.forEach((resolve) => resolve());
     this.callbacks.onMouth?.(0);
-    this.callbacks.onIdle();
+    this.callbacks.onIdle?.();
   }
 
   private async drain(generation: number): Promise<void> {
@@ -78,25 +103,31 @@ export class SpeechQueue {
         await new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
         continue;
       }
-      const text = this.queue.shift();
-      if (!text) continue;
+      const item = this.queue.shift();
+      if (!item) continue;
+      this.current = item;
       try {
-        // 先合成、后开播：onStart 会驱动皮套口型，必须在音频就绪后触发，
+        // 先合成、后开播：onItemStart 会驱动皮套口型，必须在音频就绪后触发，
         // 否则 Edge-TTS 网络合成的几秒里嘴巴空动，音画不同步
-        const result = await api.speakText(text);
+        const result = await api.speakText(item.text);
         if (this.stopped || generation !== this.generation) break;
-        this.callbacks.onStart(text);
+        this.callbacks.onItemStart?.(item.taskId, item.text);
         await this.play(result.audioBase64);
+        if (this.stopped || generation !== this.generation) break;
+        this.callbacks.onItemEnd?.(item.taskId, true);
       } catch (error) {
         if (!this.stopped && generation === this.generation) {
-          this.callbacks.onError(error instanceof Error ? error.message : String(error));
+          const message = error instanceof Error ? error.message : String(error);
+          this.callbacks.onItemEnd?.(item.taskId, false, message);
         }
+      } finally {
+        this.current = null;
       }
     }
 
     if (generation === this.generation) {
       this.draining = false;
-      this.callbacks.onIdle();
+      this.callbacks.onIdle?.();
     }
   }
 
@@ -111,7 +142,7 @@ export class SpeechQueue {
     for (let index = 0; index < binary.length; index += 1) {
       bytes[index] = binary.charCodeAt(index);
     }
-    // 合成服务偶发返回空音频：直接报错让上层重试，否则播放永久挂起 → 口型停在「播报中」
+    // 合成服务偶发返回空音频：直接报错让上层回执失败，否则播放永久挂起 → 口型停在「播报中」
     if (bytes.length === 0) {
       throw new Error("合成音频为空");
     }

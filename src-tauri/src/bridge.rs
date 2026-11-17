@@ -82,6 +82,10 @@ pub struct BridgeInfo {
     pub token: String,
 }
 
+/// 公屏 ticket 结果回调（ticket id, ok, detail），由 interaction 协调器注册，
+/// 用于把发送结果按 ticketId→taskId 映射回统一回复队列。
+type ResultHook = std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BridgeService {
     info: BridgeInfo,
@@ -91,10 +95,7 @@ pub struct BridgeService {
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
     live2d_root: SharedLive2dRoot,
     sing_root: std::path::PathBuf,
-    /// 公屏 ticket 结果回调（ticket id, ok, detail），由 interaction 协调器注册，
-    /// 用于把发送结果按 ticketId→taskId 映射回统一回复队列。
-    result_hook:
-        std::sync::Arc<Mutex<Option<std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>>>>,
+    result_hook: std::sync::Arc<Mutex<Option<ResultHook>>>,
 }
 
 impl BridgeService {
@@ -120,10 +121,7 @@ impl BridgeService {
     }
 
     /// 注册公屏发送结果回调；队列分发器据此回写 OutputRecord，不能只靠前端转发。
-    pub fn set_result_hook(
-        &self,
-        hook: std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>,
-    ) {
+    pub fn set_result_hook(&self, hook: ResultHook) {
         *self
             .result_hook
             .lock()

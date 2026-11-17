@@ -52,14 +52,14 @@ export function normalizeRoomUrl(raw: string): string {
 export function defaultRule(): AssistantRule {
   return {
     id: uid("rule"),
-    name: "新规则",
+    name: "新场景",
     enabled: true,
     scope: "chat",
     matchMode: "contains",
     ignoreCase: true,
     patterns: [],
-    replies: [],
-    replyMode: "random",
+    aiPrompt: "",
+    priority: null,
     cooldownSec: 8,
     perUserOnce: false,
     maxPerMin: 6,

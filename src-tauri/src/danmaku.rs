@@ -127,7 +127,7 @@ fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// 抖音签名专用 base64：自定义字母表、无填充
 fn custom_base64(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
@@ -182,7 +182,7 @@ fn web_rid_of(room_url: &str) -> String {
     }
     input
         .split('/')
-        .last()
+        .next_back()
         .unwrap_or(input)
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
