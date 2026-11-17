@@ -302,6 +302,17 @@ impl AudienceEngine {
         })
     }
 
+    /// 某观众的互动记忆（阶段三结构化注入生成上下文；无记录返回空）。
+    pub fn memories(&self, user_id: &str) -> Vec<String> {
+        let records = self.records.read().expect("audience lock poisoned");
+        let record = records
+            .get(user_id)
+            .or_else(|| records.values().find(|record| record.nickname == user_id));
+        record
+            .map(|record| record.memories.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// 观众记忆回复（原文入队，不经 AI）：观众问“还记得我吗/上次”时按记忆回一句。
     pub fn memory_reply(&self, event: &AssistantEvent) -> Option<String> {
         let content = event.content.as_deref().unwrap_or_default();

@@ -50,6 +50,31 @@ const sections = [
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = assistantConfig;
+/** 话题分类配置（阶段三开放本地分类；天气/新闻等阶段四接入外部数据源后开放） */
+const topicCategories = [
+  { key: "time", label: "时间与日常", weight: 10 },
+  { key: "history", label: "历史与历史上的今天", weight: 25 },
+  { key: "emotion", label: "情感话题", weight: 35 },
+  { key: "custom", label: "自定义话题", weight: 45 },
+  { key: "weather", label: "天气", weight: 0, phase4: true },
+  { key: "finance", label: "财经新闻", weight: 0, phase4: true },
+  { key: "entertainment", label: "娱乐新闻", weight: 0, phase4: true },
+  { key: "sports", label: "体育新闻", weight: 0, phase4: true },
+  { key: "technology", label: "科技新闻", weight: 0, phase4: true },
+];
+function toggleTopic(key: string): void {
+  const index = config.topics.enabled.indexOf(key);
+  if (index >= 0) config.topics.enabled.splice(index, 1);
+  else config.topics.enabled.push(key);
+}
+function topicWeight(key: string): number {
+  const preset = topicCategories.find((cat) => cat.key === key);
+  return config.topics.weights[key] ?? preset?.weight ?? 0;
+}
+function setTopicWeight(key: string, value: number | undefined): void {
+  if (value === undefined) return;
+  config.topics.weights = { ...config.topics.weights, [key]: value };
+}
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
@@ -762,7 +787,7 @@ onBeforeUnmount(() => {
       <div class="interaction-stack">
         <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">人设与陪伴风格</h2><p class="panel-subtitle">回复边界、陪伴风格与语音开关；模型接口和 Key 统一在左侧“AI 配置”中管理，配置好后 AI 回复自动生效</p></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiPerformanceEnabled" active-text="语义表演" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">陪伴风格</label><el-radio-group v-model="config.companionStyle"><el-radio-button value="balanced">综合陪伴</el-radio-button><el-radio-button value="emotional">情感陪伴</el-radio-button><el-radio-button value="entertainment">娱乐搭子</el-radio-button><el-radio-button value="worker">牛马搭子</el-radio-button></el-radio-group><p class="field-help">风格只影响表达和话题倾向，不覆盖安全边界（阶段三接入生成链路）。</p><p class="field-help">「语义表演」开启后，AI 一次生成文案+表情/动作（白名单与冷却仲裁见 App.vue 的 Live2D「AI 表演允许清单」）；关闭则只生成文案。</p><div class="form-block" style="margin-top: 12px"><label class="form-label">自定义补充 Prompt</label><el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" /></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">AI 互动场景</h2><p class="panel-subtitle">规则负责匹配与限流，AI 负责生成；命中场景后由 AI 现场生成回复</p></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒{{ rule.priority ? ` · 优先级 ${rule.priority}` : "" }}</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }}</span><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">主动暖场与话题预设</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度；触发后由 AI 现场生成暖场话</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupEnabled" active-text="启用" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.warmupScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">暖场提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" /></div><div class="form-block"><label class="form-label">话题预设</label><el-checkbox disabled>时间</el-checkbox><el-checkbox disabled>天气（阶段四接入）</el-checkbox><el-checkbox disabled>新闻资讯（阶段四接入）</el-checkbox><el-checkbox disabled>历史与情感话题（阶段三接入）</el-checkbox><p class="field-help">话题分类开关与权重在阶段三开放；未接入前不生成相关资讯，不使用假数据。</p></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">主动暖场与话题预设</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度；触发后由 AI 现场生成暖场话</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupEnabled" active-text="启用" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.warmupScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">暖场提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" /></div><div class="form-block"><label class="form-label">话题预设</label><div class="topic-grid"><template v-for="cat in topicCategories" :key="cat.key"><template v-if="!cat.phase4"><el-checkbox :model-value="config.topics.enabled.includes(cat.key)" @change="toggleTopic(cat.key)">{{ cat.label }}</el-checkbox><el-input-number :model-value="topicWeight(cat.key)" :min="0" :max="100" size="small" :disabled="!config.topics.enabled.includes(cat.key)" @update:model-value="setTopicWeight(cat.key, $event)" /></template><el-checkbox v-else disabled>{{ cat.label }}（阶段四接入）</el-checkbox></template></div><label class="form-label">自定义话题（每行一条）</label><el-input :model-value="config.topics.custom.join('\n')" type="textarea" :rows="3" @update:model-value="config.topics.custom = splitLines(String($event))" /><p class="field-help">开启后，主动暖场从已启用话题中按权重挑选（近期 20 分钟用过的话题不重复）；时间与日常只作辅助上下文，不会每次报时开场。</p></div></div></section>
       </div>
     </template>
 

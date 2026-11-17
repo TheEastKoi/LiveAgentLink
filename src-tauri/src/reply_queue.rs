@@ -223,6 +223,10 @@ pub struct GenerationContextSnapshot {
     pub warmup_reason: Option<String>,
     /// 只生成表演字段、正文保持不变（主播「AI 仅匹配表演」）。
     pub performance_only: bool,
+    /// 阶段三：主动暖场选中的话题（入队时固定，便于还原生成依据）。
+    pub topic_key: Option<String>,
+    pub topic_title: Option<String>,
+    pub topic_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

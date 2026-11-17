@@ -1986,3 +1986,14 @@ button {
   gap: 6px;
   min-width: 220px;
 }
+
+/* 话题预设配置（AI 互动页） */
+.topic-grid {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.topic-grid .el-input-number {
+  width: 96px;
+}
