@@ -475,8 +475,24 @@ pub fn tts_content(raw: &str) -> String {
             || character == ' '
             || matches!(
                 character,
-                '，' | '。' | '！' | '？' | '、' | '；' | '：' | '…' | '—' | '～'
-                    | '「' | '」' | '『' | '』' | '（' | '）' | '《' | '》' | '·'
+                '，' | '。'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '；'
+                    | '：'
+                    | '…'
+                    | '—'
+                    | '～'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '（'
+                    | '）'
+                    | '《'
+                    | '》'
+                    | '·'
             )
     }
     // 第一遍：整组丢掉方括号表情码（`[捂脸]`、`【比心】`），里面的表情名不读出来。
@@ -947,7 +963,7 @@ mod tests {
             combo_count: 3,
             user: None,
             repeat_end: 0,
-            group_count: 0,
+            group_id: 0,
             gift: None,
         };
         let input = frame(
@@ -1025,17 +1041,26 @@ mod tests {
     #[test]
     fn tts_content_keeps_punctuation_and_urls() {
         assert_eq!(tts_content("主播好，几点下播？!"), "主播好，几点下播？!");
-        assert_eq!(tts_content("网址 www.baidu.com/abc"), "网址 www.baidu.com/abc");
+        assert_eq!(
+            tts_content("网址 www.baidu.com/abc"),
+            "网址 www.baidu.com/abc"
+        );
     }
 
     #[test]
     fn tts_content_strips_bracket_emoji_codes() {
         // 抖音小表情是 [捂脸] 这种表情码，整组丢弃，不读表情名
-        assert_eq!(tts_content("隔壁阿伟有钢化[捂脸][捂脸][捂脸][捂脸]"), "隔壁阿伟有钢化");
+        assert_eq!(
+            tts_content("隔壁阿伟有钢化[捂脸][捂脸][捂脸][捂脸]"),
+            "隔壁阿伟有钢化"
+        );
         assert_eq!(tts_content("主播好[比心]【玫瑰】"), "主播好");
         assert_eq!(tts_content("[捂脸][笑哭]"), "");
         // 方括号里是带字母/数字/空格或超长的内容时不当作表情码，原样保留（括号本就可读）
         assert_eq!(tts_content("坐标[33,44]"), "坐标[33,44]");
-        assert_eq!(tts_content("这有个[超长超长的括号内容]哦"), "这有个[超长超长的括号内容]哦");
+        assert_eq!(
+            tts_content("这有个[超长超长的括号内容]哦"),
+            "这有个[超长超长的括号内容]哦"
+        );
     }
 }

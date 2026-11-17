@@ -1,15 +1,17 @@
+mod assistant;
 #[cfg(windows)]
 mod avatar_frame;
-mod assistant;
 mod bridge;
 mod danmaku;
 mod domain;
 mod engagement;
 mod engine;
 mod games;
+mod interaction;
 mod live2d;
 mod mock;
 mod protocol;
+mod reply_queue;
 mod songs;
 mod storage;
 mod tts;
@@ -210,9 +212,7 @@ fn set_assistant_api_key(key: String, state: State<'_, AppState>) -> Result<(), 
 
 #[tauri::command]
 fn get_assistant_api_key(state: State<'_, AppState>) -> String {
-    state
-        .assistant
-        .api_key()
+    state.assistant.api_key()
 }
 
 /// 按直播场景用 AI 批量生成暖场词（每行一条），供循环播报/发送
@@ -231,15 +231,18 @@ async fn generate_warmup_lines(
     let user = format!("直播场景：{scenario}\n\n请生成 {count} 条暖场话，每行一条。");
     // 估算输出长度：每条 20 字 + 换行，再留一部分余量
     let budget = count * 30 + 120;
-    let text = state.assistant.generate_content(system, user, budget).await?;
+    let text = state
+        .assistant
+        .generate_content(system, user, budget)
+        .await?;
     let mut seen = std::collections::HashSet::new();
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
         let line = raw
             .trim()
-            .trim_start_matches(
-                |c: char| c.is_ascii_digit() || c == '.' || c == '、' || c == ')' || c == '）',
-            )
+            .trim_start_matches(|c: char| {
+                c.is_ascii_digit() || c == '.' || c == '、' || c == ')' || c == '）'
+            })
             .trim()
             .trim_start_matches(['-', '*', '•', '·'])
             .trim();
@@ -456,7 +459,10 @@ async fn check_sing_engine(state: State<'_, AppState>) -> Result<serde_json::Val
     let speakers = data
         .pointer("/names")
         .and_then(serde_json::Value::as_array)
-        .or_else(|| data.pointer("/spk_list").and_then(serde_json::Value::as_array))
+        .or_else(|| {
+            data.pointer("/spk_list")
+                .and_then(serde_json::Value::as_array)
+        })
         .map(|items| {
             items
                 .iter()
@@ -723,7 +729,7 @@ async fn tick_assistant(
                     status: "queued".to_owned(),
                     detail: format!("{detail}已进入发送队列：{}", command.id),
                 }
-            },
+            }
             Err(error) => AssistantDispatch {
                 rule_name,
                 text,
@@ -1080,7 +1086,7 @@ fn dispatch_assistant_reply(plan: ReplyPlan, context: DispatchContext<'_>) -> As
                 status: "queued".to_owned(),
                 detail: format!("已进入发送队列：{}", command.id),
             }
-        },
+        }
         Err(error) => AssistantDispatch {
             rule_name: plan.rule_name,
             text: plan.text,
@@ -1216,10 +1222,7 @@ fn live2d_saved_state(state: &AppState) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-fn build_live2d_ui_state(
-    state: &AppState,
-    bridge: &BridgeService,
-) -> live2d::Live2dUiState {
+fn build_live2d_ui_state(state: &AppState, bridge: &BridgeService) -> live2d::Live2dUiState {
     let saved = live2d_saved_state(state);
     let root = state
         .live2d_root
@@ -1413,14 +1416,20 @@ pub fn run() {
                 // 点赞/升级是新引入的内置规则，统一默认打开（用户手动关闭后会在配置里持久化，
                 // 此处只兜底修复引入初期被默认关闭的旧存档）
                 for preset in assistant::default_rules() {
-                    if let Some(existing) = assistant_rules.iter_mut().find(|rule| rule.id == preset.id) {
-                        if matches!(preset.scope, assistant::RuleScope::Like | assistant::RuleScope::LevelUp) {
+                    if let Some(existing) =
+                        assistant_rules.iter_mut().find(|rule| rule.id == preset.id)
+                    {
+                        if matches!(
+                            preset.scope,
+                            assistant::RuleScope::Like | assistant::RuleScope::LevelUp
+                        ) {
                             existing.enabled = true;
                         }
                         // 礼物答谢旧版只有一句「老板大气」的固定模板，升级为带数量的多模板；
                         // 用户自己改过文案的不覆盖
                         if preset.id == "preset-gift"
-                            && existing.replies == vec!["感谢 {nickname} 送出的{gift}，老板大气！".to_owned()]
+                            && existing.replies
+                                == vec!["感谢 {nickname} 送出的{gift}，老板大气！".to_owned()]
                         {
                             existing.replies = preset.replies.clone();
                         }
@@ -1466,9 +1475,14 @@ pub fn run() {
                 ));
             let sing_root = app.path().app_data_dir()?.join("sing-cache");
             std::fs::create_dir_all(&sing_root).map_err(std::io::Error::other)?;
-            let bridge = BridgeService::new(app.handle().clone(), bridge_token, live2d_root.clone(), sing_root)
-                .start()
-                .map_err(std::io::Error::other)?;
+            let bridge = BridgeService::new(
+                app.handle().clone(),
+                bridge_token,
+                live2d_root.clone(),
+                sing_root,
+            )
+            .start()
+            .map_err(std::io::Error::other)?;
             bridge
                 .set_room_url(&assistant_config.room_url)
                 .map_err(std::io::Error::other)?;
@@ -1484,21 +1498,21 @@ pub fn run() {
                 .unwrap_or_default();
             let startup_danmaku_source = assistant_config.danmaku_source.clone();
             let startup_room_url = assistant_config.room_url.clone();
-            let danmaku_device_id =
-                match repository.load_json_setting("danmaku_device_id") {
-                    Ok(Some(serde_json::Value::String(id))) if !id.is_empty() => id,
-                    _ => {
-                        let id = format!(
-                            "{}",
-                            1_000_000_000_000_000_000u64 + rand::random::<u64>() % 8_000_000_000_000_000_000u64
-                        );
-                        let _ = repository.save_json_setting(
-                            "danmaku_device_id",
-                            &serde_json::Value::String(id.clone()),
-                        );
-                        id
-                    }
-                };
+            let danmaku_device_id = match repository.load_json_setting("danmaku_device_id") {
+                Ok(Some(serde_json::Value::String(id))) if !id.is_empty() => id,
+                _ => {
+                    let id = format!(
+                        "{}",
+                        1_000_000_000_000_000_000u64
+                            + rand::random::<u64>() % 8_000_000_000_000_000_000u64
+                    );
+                    let _ = repository.save_json_setting(
+                        "danmaku_device_id",
+                        &serde_json::Value::String(id.clone()),
+                    );
+                    id
+                }
+            };
             let assistant_engine = AssistantEngine::new(assistant_config);
             assistant_engine.set_api_key(assistant_api_key);
             app.manage(AppState {

@@ -124,7 +124,10 @@ pub async fn fetch_cover(url: &str) -> Result<String, String> {
     } else {
         "image/jpeg"
     };
-    let encoded = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
+    let encoded = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
     if let Ok(mut map) = cache.lock() {
         if map.len() < 64 {
             map.insert(url.to_owned(), encoded.clone());
@@ -244,7 +247,12 @@ pub async fn prepare_sing(
     let use_svc = !svc.base_url.trim().is_empty();
     let file_name = sing_cache_name(&song.songmid, use_svc);
     let target = cache.join(&file_name);
-    if target.is_file() && target.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+    if target.is_file()
+        && target
+            .metadata()
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    {
         return Ok(SingAudio {
             file: file_name,
             converted: use_svc,
@@ -293,8 +301,7 @@ pub async fn prepare_sing(
         });
     }
     let converted = convert_with_svc(&client, svc, source_bytes).await?;
-    std::fs::write(&target, &converted)
-        .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+    std::fs::write(&target, &converted).map_err(|error| format!("写入演唱缓存失败:{error}"))?;
     Ok(SingAudio {
         file: file_name,
         converted: true,
@@ -589,7 +596,9 @@ mod lyric_tests {
     async fn fetches_live_lyrics() {
         let lines = super::fetch_lyrics("0039MnYb0qxYhV").await.expect("lyrics");
         assert!(lines.len() > 10, "歌词行数太少：{}", lines.len());
-        assert!(lines.windows(2).all(|pair| pair[0].time_ms <= pair[1].time_ms));
+        assert!(lines
+            .windows(2)
+            .all(|pair| pair[0].time_ms <= pair[1].time_ms));
         assert!(!lines[0].text.is_empty());
     }
 }
@@ -636,9 +645,31 @@ fn normalize_match_text(raw: &str) -> String {
             !character.is_whitespace()
                 && !matches!(
                     character,
-                    '《' | '》' | '，' | '。' | '！' | '？' | '、' | '·' | '（' | '）'
-                        | ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '(' | ')' | '-'
-                        | '_' | '&' | '+' | '/' | '~'
+                    '《' | '》'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '·'
+                        | '（'
+                        | '）'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '-'
+                        | '_'
+                        | '&'
+                        | '+'
+                        | '/'
+                        | '~'
                 )
         })
         .flat_map(|character| character.to_lowercase())

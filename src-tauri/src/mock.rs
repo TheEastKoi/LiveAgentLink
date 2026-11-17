@@ -50,7 +50,11 @@ pub struct MockService {
 fn state_of(inner: &Inner) -> MockState {
     MockState {
         running: inner.child.is_some(),
-        port: if inner.port == 0 { DEFAULT_PORT } else { inner.port },
+        port: if inner.port == 0 {
+            DEFAULT_PORT
+        } else {
+            inner.port
+        },
         script: inner.script.clone(),
         error: inner.error.clone(),
     }
@@ -90,14 +94,21 @@ impl MockService {
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
             return Err(format!("端口 {port} 已被占用，先关掉占用的进程或换个端口"));
         }
-        let script = find_script().ok_or_else(|| "没找到 mock/live-mock.cjs（需要在源码目录里运行软件）".to_owned())?;
-        let node = find_node().ok_or_else(|| "没找到 node，可装 Node.js 或设置环境变量 MOCK_NODE".to_owned())?;
+        let script = find_script()
+            .ok_or_else(|| "没找到 mock/live-mock.cjs（需要在源码目录里运行软件）".to_owned())?;
+        let node = find_node()
+            .ok_or_else(|| "没找到 node，可装 Node.js 或设置环境变量 MOCK_NODE".to_owned())?;
 
         let mut command = Command::new(&node);
         command
             .arg(&script)
             .env("MOCK_PORT", port.to_string())
-            .current_dir(script.parent().and_then(|parent| parent.parent()).unwrap_or_else(|| std::path::Path::new(".")))
+            .current_dir(
+                script
+                    .parent()
+                    .and_then(|parent| parent.parent())
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -135,7 +146,11 @@ impl MockService {
             if child.is_some() {
                 inner.error = None;
             }
-            let port = if inner.port == 0 { DEFAULT_PORT } else { inner.port };
+            let port = if inner.port == 0 {
+                DEFAULT_PORT
+            } else {
+                inner.port
+            };
             (child, port)
         };
         if let Some(mut child) = taken {
@@ -219,7 +234,12 @@ pub fn cleanup_orphan() {
     }
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(app: AppHandle, stream: &'static str, source: R, emit_end: bool) {
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    app: AppHandle,
+    stream: &'static str,
+    source: R,
+    emit_end: bool,
+) {
     thread::spawn(move || {
         for line in BufReader::new(source).lines() {
             match line {

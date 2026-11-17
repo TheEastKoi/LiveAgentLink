@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MINMAXINFO, WM_GETMINMAXINFO, WM_NCLBUTTONDBLCLK, WM_SIZING, WMSZ_BOTTOM, WMSZ_TOP,
-    WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    MINMAXINFO, WMSZ_BOTTOM, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_GETMINMAXINFO,
+    WM_NCLBUTTONDBLCLK, WM_SIZING,
 };
 
 /// 锁定比例（宽 / 高）* 1000；0 表示自定义（自由缩放）

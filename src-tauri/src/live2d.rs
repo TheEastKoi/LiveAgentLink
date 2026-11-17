@@ -46,7 +46,7 @@ pub fn default_root() -> Option<PathBuf> {
                 Some(current) => {
                     candidates.push(current.join("live2D"));
                     dir = current.parent().map(Path::to_path_buf);
-                },
+                }
                 None => break,
             }
         }

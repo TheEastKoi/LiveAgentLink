@@ -367,7 +367,10 @@ impl AssistantEngine {
     }
 
     pub fn api_key(&self) -> String {
-        self.api_key.read().expect("assistant key lock poisoned").clone()
+        self.api_key
+            .read()
+            .expect("assistant key lock poisoned")
+            .clone()
     }
 
     pub fn tokens(&self) -> u64 {
@@ -469,7 +472,15 @@ impl AssistantEngine {
         let mut result = PlanResult::default();
         if let Some((merged, extra_users)) = build_member_batch_event(drained) {
             let merged_id = event_user_id(&merged);
-            result = plan_rules(&config, &mut state, &merged, &merged_id, &extra_users, now_ms, result);
+            result = plan_rules(
+                &config,
+                &mut state,
+                &merged,
+                &merged_id,
+                &extra_users,
+                now_ms,
+                result,
+            );
         }
         result
     }
@@ -1036,7 +1047,15 @@ fn plan_event_with(
         let drained = std::mem::take(&mut state.member_batch);
         if let Some((merged, extra_users)) = build_member_batch_event(drained) {
             let merged_id = event_user_id(&merged);
-            return plan_rules(config, state, &merged, &merged_id, &extra_users, now, result);
+            return plan_rules(
+                config,
+                state,
+                &merged,
+                &merged_id,
+                &extra_users,
+                now,
+                result,
+            );
         }
         return result;
     }
@@ -1052,7 +1071,11 @@ fn plan_event_with(
         if now - entry.1 > LIKE_WINDOW_MS {
             *entry = (0, now, false);
         }
-        entry.0 += event.like.as_ref().map(|like| like.count.max(1)).unwrap_or(1);
+        entry.0 += event
+            .like
+            .as_ref()
+            .map(|like| like.count.max(1))
+            .unwrap_or(1);
         aggregated_event = {
             let mut cloned = event.clone();
             if let Some(like) = cloned.like.as_mut() {
@@ -1502,7 +1525,10 @@ mod tests {
             can_reply: true,
             gift: None,
             member: None,
-            like: Some(LikeInfo { count, total: count }),
+            like: Some(LikeInfo {
+                count,
+                total: count,
+            }),
             stats: None,
             control_status: None,
         }
@@ -1581,10 +1607,7 @@ mod tests {
         let engine = AssistantEngine::new(config.clone());
         let result = engine.plan_level_up("u1", "小明", 3, "evt:1", base);
         assert_eq!(result.plans.len(), 1);
-        assert_eq!(
-            result.plans[0].text,
-            "恭喜小明 和主播亲密度升到 3 级了"
-        );
+        assert_eq!(result.plans[0].text, "恭喜小明 和主播亲密度升到 3 级了");
         // 升级规则不参与普通事件匹配
         let mut state = RateState::default();
         assert!(plan_event_with(&config, &mut state, &event("多少钱"), base)
@@ -1598,7 +1621,13 @@ mod member_batch_tests {
     use super::*;
     use crate::protocol::{AssistantUser, MemberInfo};
 
-    fn member_event(id: &str, user_id: &str, nickname: &str, action: &str, ts: i64) -> AssistantEvent {
+    fn member_event(
+        id: &str,
+        user_id: &str,
+        nickname: &str,
+        action: &str,
+        ts: i64,
+    ) -> AssistantEvent {
         AssistantEvent {
             id: id.to_owned(),
             event_type: AssistantEventType::Member,
@@ -1652,12 +1681,22 @@ mod member_batch_tests {
         let mut state = batched_state();
         let base = 1_000_000;
         // 窗口内先进来两人：只攒不触发
-        assert!(plan_event_with(&config, &mut state, &member_event("m1", "u1", "小明", "", base), base)
-            .plans
-            .is_empty());
-        assert!(plan_event_with(&config, &mut state, &member_event("m2", "u2", "小红", "", base + 500), base + 500)
-            .plans
-            .is_empty());
+        assert!(plan_event_with(
+            &config,
+            &mut state,
+            &member_event("m1", "u1", "小明", "", base),
+            base
+        )
+        .plans
+        .is_empty());
+        assert!(plan_event_with(
+            &config,
+            &mut state,
+            &member_event("m2", "u2", "小红", "", base + 500),
+            base + 500
+        )
+        .plans
+        .is_empty());
         // 第三人把窗口顶过 2500ms：合并成一条欢迎
         let merged = plan_event_with(
             &config,

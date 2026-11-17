@@ -20,9 +20,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex, Notify};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::client::IntoClientRequest,
-    tungstenite::http::HeaderValue,
+    connect_async, tungstenite::client::IntoClientRequest, tungstenite::http::HeaderValue,
     tungstenite::protocol::Message,
 };
 
@@ -34,7 +32,8 @@ const SDK_VERSION: &str = "1.0.15";
 const PUSH_HOST: &str = "webcast3-ws-web-hl.douyin.com";
 const HEARTBEAT_SECS: u64 = 10;
 /// 自定义 base64 字母表（抖音签名专用，无填充）
-const SIGN_ALPHABET: &[u8; 64] = b"Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe";
+const SIGN_ALPHABET: &[u8; 64] =
+    b"Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -412,7 +411,10 @@ fn build_ws_request(
         .into_client_request()
         .map_err(|error| error.to_string())?;
     let headers = request.headers_mut();
-    headers.insert("Origin", HeaderValue::from_static("https://live.douyin.com"));
+    headers.insert(
+        "Origin",
+        HeaderValue::from_static("https://live.douyin.com"),
+    );
     headers.insert(
         "Referer",
         HeaderValue::from_str(&format!("https://live.douyin.com/{web_rid}"))
@@ -702,7 +704,6 @@ async fn run_connection<S>(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,7 +751,9 @@ mod tests {
     #[test]
     fn web_rid_extraction() {
         assert_eq!(
-            web_rid_of("https://live.douyin.com/662972931699?anchor_id=1&room_id=7705498392906304299"),
+            web_rid_of(
+                "https://live.douyin.com/662972931699?anchor_id=1&room_id=7705498392906304299"
+            ),
             "662972931699"
         );
         assert_eq!(web_rid_of("7706555218732944168"), "7706555218732944168");

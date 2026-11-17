@@ -58,7 +58,9 @@ impl WarmupEngine {
             if let Some(content) = event.content.as_deref() {
                 let content = content.trim();
                 if !content.is_empty() {
-                    state.recent_chats.push_back(content.chars().take(60).collect());
+                    state
+                        .recent_chats
+                        .push_back(content.chars().take(60).collect());
                     while state.recent_chats.len() > 30 {
                         state.recent_chats.pop_front();
                     }
@@ -484,17 +486,33 @@ mod tests {
         let engine = WarmupEngine::default();
         let config = AssistantConfig {
             warmup_mechanical_enabled: true,
-            warmup_presets: vec!["第一句".to_owned(), "第二句".to_owned(), "第三句".to_owned()],
+            warmup_presets: vec![
+                "第一句".to_owned(),
+                "第二句".to_owned(),
+                "第三句".to_owned(),
+            ],
             warmup_idle_sec: 10,
             warmup_min_interval_sec: 10,
             ..AssistantConfig::default()
         };
         let base = now_ms();
         // 机械暖场默认按自定义暖场语顺序循环，播完一轮从头再来
-        assert_eq!(engine.tick(&config, 20, base + 11_000).unwrap().text, "第一句");
-        assert_eq!(engine.tick(&config, 20, base + 22_000).unwrap().text, "第二句");
-        assert_eq!(engine.tick(&config, 20, base + 33_000).unwrap().text, "第三句");
-        assert_eq!(engine.tick(&config, 20, base + 44_000).unwrap().text, "第一句");
+        assert_eq!(
+            engine.tick(&config, 20, base + 11_000).unwrap().text,
+            "第一句"
+        );
+        assert_eq!(
+            engine.tick(&config, 20, base + 22_000).unwrap().text,
+            "第二句"
+        );
+        assert_eq!(
+            engine.tick(&config, 20, base + 33_000).unwrap().text,
+            "第三句"
+        );
+        assert_eq!(
+            engine.tick(&config, 20, base + 44_000).unwrap().text,
+            "第一句"
+        );
     }
 
     #[test]

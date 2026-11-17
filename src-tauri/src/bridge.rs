@@ -379,7 +379,10 @@ async fn serve_static_file(root: &std::path::Path, rel: &str, model_mimes: bool)
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+        .header(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        )
         .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
         .body(axum::body::Body::from(bytes))
         .expect("static response")
@@ -402,8 +405,7 @@ async fn receive_frame(
     let bytes = STANDARD
         .decode(frame.b64.as_bytes())
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let decoded =
-        protocol::decode_frame(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let decoded = protocol::decode_frame(&bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     service
         .dispatch_decoded(
             &frame.socket_url,
@@ -448,7 +450,9 @@ async fn bind_room(
         let mut config = state.assistant.config();
         config.room_url = room_url.clone();
         if let Ok(value) = serde_json::to_value(&config) {
-            let _ = state.repository.save_json_setting("assistant_config", &value);
+            let _ = state
+                .repository
+                .save_json_setting("assistant_config", &value);
         }
         state.assistant.update_config(config.clone());
         // 插件「一键链接」也视为绑定变化：直连模式下同步重启弹幕客户端
@@ -516,7 +520,10 @@ mod tests {
     #[test]
     fn rejects_when_bound_is_already_long_id() {
         // 已绑定真实房间号时保持严格匹配，不自动切换
-        assert!(!should_adopt_room("7705394009933794088", "7711111111111111111"));
+        assert!(!should_adopt_room(
+            "7705394009933794088",
+            "7711111111111111111"
+        ));
     }
 
     #[test]
@@ -534,6 +541,9 @@ mod tests {
 
     #[test]
     fn rejects_same_source() {
-        assert!(!should_adopt_room("7705394009933794088", "7705394009933794088"));
+        assert!(!should_adopt_room(
+            "7705394009933794088",
+            "7705394009933794088"
+        ));
     }
 }
