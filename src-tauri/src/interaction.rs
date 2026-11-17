@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::reply_queue::{
-    GenerationOutput, OutputKind, OutputRecord, OutputStatus, QueueTask, ReplyQueue, TaskStatus,
+    GenerationOutput, OutputKind, OutputRecord, OutputStatus, Performance, QueueTask, ReplyQueue,
+    TaskStatus,
 };
 
 fn now_ms() -> i64 {
@@ -30,7 +31,28 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-/// 阶段一纯文本生成器；阶段二替换为结构化 JSON 契约（见技术方案 9）。
+/// 情绪固定枚举：不同皮肤按本地映射解释，模型只需在此集合内取值。
+pub const EMOTIONS: &[&str] = &[
+    "neutral",
+    "gentle",
+    "happy",
+    "excited",
+    "moved",
+    "surprised",
+    "calm",
+];
+
+/// 组装好的生成请求：system/user 之外，携带输出契约（纯文本或 JSON）与是否只生成表演。
+pub struct GenerationRequest {
+    pub system: String,
+    pub user: String,
+    /// true = 要求模型按 text/emotion/expression/motion/intensity JSON 契约输出
+    pub json: bool,
+    /// true = 只生成表演字段，正文保持入队原文不变（主播「AI 仅匹配表演」）
+    pub performance_only: bool,
+}
+
+/// 阶段二：生成器返回原始正文（json 模式下为 JSON 文本），由协调器解析校验。
 pub trait TextGenerator: Send + Sync {
     fn generate<'a>(
         &'a self,
@@ -43,12 +65,16 @@ pub trait TextGenerator: Send + Sync {
 /// 协调器对外的副作用接口：Prompt 组装、历史写入、全局开关、事件发送与公屏发送。
 /// lib.rs 用真实实现（经 AppHandle 取受管状态），测试用假实现。
 pub trait InteractionIO: Send + Sync {
-    /// 组装生成 Prompt：system = 人设 + 场景 aiPrompt + 输出契约；user = 私历史 + 公共流水 + 任务事实。
-    fn build_prompt(&self, task: &QueueTask) -> (String, String);
+    /// 组装生成请求：system = 人设 + 场景 aiPrompt + 输出契约；
+    /// user = 私历史 + 公共流水 + 任务事实。
+    fn build_generation(&self, task: &QueueTask) -> GenerationRequest;
     /// 正文被任务采纳后写入 (roomId,userId) 私历史与公共流水；聚合/主播/失败任务不写。
     fn on_generation_adopted(&self, task: &QueueTask, text: &str);
     /// 公共流水中其他观众昵称（称呼归属校验用，不得出现在正文里）。
     fn other_audience_names(&self, task: &QueueTask) -> Vec<String>;
+    /// 表演白名单校验/收敛：过滤不在当前皮肤清单（或允许清单）里的表情动作名，
+    /// 收敛情绪与强度；无白名单数据时原样放行（播放层对不存在名称会安全失败）。
+    fn validate_performance(&self, task: &QueueTask, performance: Performance) -> Performance;
     /// 全局总开关：false 视同暂停，不开始新输出（任务保持 Ready）。
     fn assistant_enabled(&self) -> bool;
     /// 演练模式：公屏路 Skipped，其余路照常。
@@ -64,6 +90,125 @@ pub trait InteractionIO: Send + Sync {
     fn on_task_finished(&self, task: &QueueTask);
 }
 
+/// 表演仲裁：相同动作/表情短冷却，避免复读式表演。
+/// 覆盖与打断由前端播放层（FORCE 语义）处理；演唱期间整体分发已被阻塞。
+const PERFORMANCE_COOLDOWN_MS: i64 = 8_000;
+
+#[derive(Default)]
+struct PerformanceArbiter {
+    last_motion: Option<(String, i64)>,
+    last_expression: Option<(String, i64)>,
+}
+
+impl PerformanceArbiter {
+    /// 冷却过滤：冷却期内的相同动作/表情被剔除。
+    fn filter(&self, performance: &Performance, now: i64) -> Performance {
+        let motion = performance.motion.clone().filter(|name| {
+            self.last_motion
+                .as_ref()
+                .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
+        });
+        let expression = performance.expression.clone().filter(|name| {
+            self.last_expression
+                .as_ref()
+                .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
+        });
+        Performance {
+            motion,
+            expression,
+            ..performance.clone()
+        }
+    }
+
+    fn note_played(&mut self, performance: &Performance, now: i64) {
+        if let Some(name) = &performance.motion {
+            self.last_motion = Some((name.clone(), now));
+        }
+        if let Some(name) = &performance.expression {
+            self.last_expression = Some((name.clone(), now));
+        }
+    }
+}
+
+/// 解析模型的原始输出。
+/// - 纯文本模式：正文即原文；
+/// - JSON 契约模式：解析 text/emotion/expression/motion/intensity；解析失败但正文可
+///   靠提取时只保留正文（表演为空）；结构与容错规则见技术方案 4.1/9。
+pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOutput {
+    if !json_mode {
+        return GenerationOutput {
+            text: raw.to_owned(),
+            tokens,
+            performance: None,
+        };
+    }
+    match parse_json_contract(raw) {
+        Some((text, performance)) => GenerationOutput {
+            text,
+            tokens,
+            performance: Some(performance),
+        },
+        None => GenerationOutput {
+            text: raw.trim().to_owned(),
+            tokens,
+            performance: None,
+        },
+    }
+}
+
+fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("```")
+        .map(|inner| {
+            let inner = inner.strip_prefix("json").unwrap_or(inner);
+            inner.strip_suffix("```").unwrap_or(inner).trim()
+        })
+        .unwrap_or(trimmed);
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    let value: Value = serde_json::from_str(body.get(start..=end)?).ok()?;
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let emotion = value
+        .get("emotion")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let emotion = if EMOTIONS.contains(&emotion.as_str()) {
+        emotion
+    } else {
+        "neutral".to_owned()
+    };
+    let name_of = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    let intensity = value
+        .get("intensity")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.6)
+        .clamp(0.0, 1.0);
+    Some((
+        text,
+        Performance {
+            emotion,
+            expression: name_of("expression"),
+            motion: name_of("motion"),
+            intensity,
+        },
+    ))
+}
+
 pub struct Interaction {
     pub queue: Arc<ReplyQueue>,
     io: Arc<dyn InteractionIO>,
@@ -74,6 +219,8 @@ pub struct Interaction {
     pending_tickets: Mutex<HashMap<String, String>>,
     /// 前端同步的演唱等阻塞状态（set_interaction_output_blocked 命令写入）。
     output_blocked: AtomicBool,
+    /// 表演冷却仲裁。
+    arbiter: Mutex<PerformanceArbiter>,
 }
 
 impl Interaction {
@@ -90,6 +237,7 @@ impl Interaction {
             dispatch_notify: Notify::new(),
             pending_tickets: Mutex::new(HashMap::new()),
             output_blocked: AtomicBool::new(false),
+            arbiter: Mutex::new(PerformanceArbiter::default()),
         })
     }
 
@@ -151,6 +299,19 @@ impl Interaction {
         status: OutputStatus,
         detail: String,
     ) -> Option<QueueTask> {
+        if output == OutputKind::Avatar && status == OutputStatus::Started {
+            // 表演实际开演（前端回执）：记录冷却仲裁所需的名字与时间
+            if let Some(current) = self.queue.current_task() {
+                if current.task_id == task_id {
+                    if let Some(performance) = &current.performance {
+                        self.arbiter
+                            .lock()
+                            .expect("performance arbiter lock poisoned")
+                            .note_played(performance, now_ms());
+                    }
+                }
+            }
+        }
         let finished = self
             .queue
             .ack_output(task_id, output, status, detail, now_ms());
@@ -201,17 +362,35 @@ impl Interaction {
             }
             let mut result: Result<GenerationOutput, String> = Err(String::new());
             for attempt in 0..2 {
-                let (system, user) = self.io.build_prompt(&task);
+                let request = self.io.build_generation(&task);
                 let system = if attempt > 0 {
                     format!(
-                        "{system}\n再次强调：只回复当前指定观众，禁止 @ 任何人，禁止点名公共上下文中的其他观众。"
+                        "{}\n再次强调：只回复当前指定观众，禁止 @ 任何人，禁止点名公共上下文中的其他观众。",
+                        request.system
                     )
                 } else {
-                    system
+                    request.system
                 };
-                let generated = self.generator.generate(&task, system, user).await;
+                let generated = self.generator.generate(&task, system, request.user).await;
                 match generated {
-                    Ok(output) => {
+                    Ok(raw) => {
+                        let mut output = parse_generation(&raw.text, raw.tokens, request.json);
+                        if request.performance_only {
+                            // 主播「AI 仅匹配表演」：正文保持入队原文，AI 无权修改
+                            output.text = task.text.clone().unwrap_or_default();
+                        }
+                        if output.text.trim().is_empty() && !request.performance_only {
+                            if attempt == 0 {
+                                result = Err("AI 返回正文为空".to_owned());
+                                continue;
+                            }
+                            result = Err("AI 返回正文为空".to_owned());
+                            break;
+                        }
+                        output.performance = output
+                            .performance
+                            .map(|performance| self.io.validate_performance(&task, performance))
+                            .filter(|performance| !performance.is_empty());
                         if let Some(error) = self.attribution_error(&task, &output.text) {
                             if attempt == 0 {
                                 result = Err(error);
@@ -322,8 +501,34 @@ impl Interaction {
         if policy.tts {
             records.push(pending(OutputKind::Tts, now));
         }
+        // 表演仲裁：AI 提供了表演时先过冷却过滤；全部被冷却则整路 Skipped 不再下发。
+        let mut performance_for_emit: Option<Performance> = task.performance.clone();
         if policy.avatar {
-            records.push(pending(OutputKind::Avatar, now));
+            match &task.performance {
+                Some(performance) if !performance.is_empty() => {
+                    let filtered = self
+                        .arbiter
+                        .lock()
+                        .expect("performance arbiter lock poisoned")
+                        .filter(performance, now);
+                    if filtered.is_empty() {
+                        records.push(skipped(
+                            OutputKind::Avatar,
+                            "表演冷却中（相同动作/表情 8 秒内不重复）",
+                            now,
+                        ));
+                        performance_for_emit = None;
+                    } else {
+                        records.push(pending(OutputKind::Avatar, now));
+                        performance_for_emit = Some(filtered);
+                    }
+                }
+                _ => {
+                    // AI 未提供表演：仍下发事件（表演为 null），由前端决定
+                    // 机械映射回落或保持待机——AI 模式不随机补动作。
+                    records.push(pending(OutputKind::Avatar, now));
+                }
+            }
         }
         let finalized = self.queue.begin_dispatch(&task.task_id, records, now);
         if let Some(done) = &finalized {
@@ -380,7 +585,7 @@ impl Interaction {
                             "taskId": task.task_id,
                             "source": task.source,
                             "sceneId": task.scene_id,
-                            "performance": task.performance,
+                            "performance": performance_for_emit,
                         }),
                     );
                 }
@@ -474,6 +679,8 @@ mod tests {
         adopted: Mutex<Vec<(String, String)>>,
         hold_tts: AtomicBool,
         public_fail: AtomicBool,
+        json_mode: AtomicBool,
+        whitelist: Mutex<Option<(Vec<String>, Vec<String>)>>,
     }
 
     impl FakeIO {
@@ -484,6 +691,8 @@ mod tests {
                 adopted: Mutex::new(Vec::new()),
                 hold_tts: AtomicBool::new(false),
                 public_fail: AtomicBool::new(false),
+                json_mode: AtomicBool::new(false),
+                whitelist: Mutex::new(None),
             }
         }
 
@@ -505,8 +714,28 @@ mod tests {
     }
 
     impl InteractionIO for FakeIO {
-        fn build_prompt(&self, _task: &QueueTask) -> (String, String) {
-            ("system".to_owned(), "user".to_owned())
+        fn build_generation(&self, task: &QueueTask) -> GenerationRequest {
+            GenerationRequest {
+                system: "system".to_owned(),
+                user: "user".to_owned(),
+                json: self.json_mode.load(AtomicOrdering::SeqCst),
+                performance_only: task.generation_context.performance_only,
+            }
+        }
+
+        fn validate_performance(&self, _task: &QueueTask, performance: Performance) -> Performance {
+            match self.whitelist.lock().expect("whitelist lock").clone() {
+                Some((motions, expressions)) => Performance {
+                    motion: performance
+                        .motion
+                        .filter(|name| motions.iter().any(|allowed| allowed == name)),
+                    expression: performance
+                        .expression
+                        .filter(|name| expressions.iter().any(|allowed| allowed == name)),
+                    ..performance
+                },
+                None => performance,
+            }
         }
 
         fn on_generation_adopted(&self, task: &QueueTask, text: &str) {
@@ -651,7 +880,11 @@ mod tests {
                     .expect("texts lock")
                     .pop_front()
                     .unwrap_or_else(|| Ok("默认回复".to_owned()))?;
-                Ok(GenerationOutput { text, tokens: 7 })
+                Ok(GenerationOutput {
+                    text,
+                    tokens: 7,
+                    performance: None,
+                })
             })
         }
     }
@@ -794,6 +1027,120 @@ mod tests {
         .await
         .expect("retried and ready");
         assert_eq!(generator.calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn parse_generation_json_contract_full() {
+        let out = parse_generation(
+            r#"{"text":"你好呀","emotion":"happy","expression":"微笑","motion":"招手","intensity":1.4}"#,
+            5,
+            true,
+        );
+        assert_eq!(out.text, "你好呀");
+        let performance = out.performance.expect("性能字段");
+        assert_eq!(performance.emotion, "happy");
+        assert_eq!(performance.expression.as_deref(), Some("微笑"));
+        assert_eq!(performance.motion.as_deref(), Some("招手"));
+        assert_eq!(performance.intensity, 1.0, "强度收敛到 0~1");
+    }
+
+    #[test]
+    fn parse_generation_fenced_json_and_fallbacks() {
+        let fenced = parse_generation(
+            "```json
+{\"text\":\"带围栏\",\"emotion\":\"weird\",\"expression\":\"\",\"motion\":\"\",\"intensity\":0.1}
+```",
+            1,
+            true,
+        );
+        assert_eq!(fenced.text, "带围栏");
+        let performance = fenced.performance.expect("围栏 JSON 仍被解析");
+        assert_eq!(performance.emotion, "neutral", "非法情绪回落 neutral");
+        assert!(performance.is_empty());
+
+        let bad = parse_generation("这不是 JSON", 1, true);
+        assert_eq!(bad.text, "这不是 JSON", "解析失败保留原文");
+        assert!(bad.performance.is_none(), "解析失败使用中立表演（空）");
+
+        let plain = parse_generation("纯文本回复", 1, false);
+        assert_eq!(plain.text, "纯文本回复");
+        assert!(plain.performance.is_none());
+    }
+
+    #[test]
+    fn arbiter_filters_repeated_performance_within_cooldown() {
+        let mut arbiter = PerformanceArbiter::default();
+        let base = 1_000_000i64;
+        let perf = Performance {
+            emotion: "happy".to_owned(),
+            expression: Some("微笑".to_owned()),
+            motion: Some("招手".to_owned()),
+            intensity: 0.6,
+        };
+        let first = arbiter.filter(&perf, base);
+        assert!(first.expression.is_some() && first.motion.is_some());
+        arbiter.note_played(&perf, base);
+        let again = arbiter.filter(&perf, base + 3_000);
+        assert!(again.is_empty(), "冷却期内相同动作/表情全部剔除");
+        let different = arbiter.filter(
+            &Performance {
+                motion: Some("点头".to_owned()),
+                ..perf.clone()
+            },
+            base + 3_000,
+        );
+        assert!(
+            different.motion.is_some() && different.expression.is_none(),
+            "不同动作不受冷却限制，相同表情仍被剔除"
+        );
+        let later = arbiter.filter(&perf, base + PERFORMANCE_COOLDOWN_MS + 1);
+        assert!(later.expression.is_some(), "冷却结束后允许复演");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_ai_match_preserves_text_and_validates_whitelist() {
+        let (interaction, queue, io, generator) = interaction_fixture(false);
+        interaction.start();
+        io.json_mode.store(true, AtomicOrdering::SeqCst);
+        *io.whitelist.lock().expect("whitelist lock") =
+            Some((vec!["招手".to_owned()], vec!["微笑".to_owned()]));
+        // ai_match：正文已存在但任务仍需等待表演生成
+        let mut new = host_task("主播原文不变");
+        new.generation_context.performance_only = true;
+        let host = queue.enqueue(new, base_now()).task;
+        assert_eq!(host.status, TaskStatus::Queued, "ai_match 等待表演生成");
+        generator.push_text(Ok(
+            r#"{"expression":"微笑","motion":"不存在的动作","emotion":"happy","intensity":0.8}"#
+                .to_owned(),
+        ));
+        interaction.kick_generation();
+        // FakeIO 会立即回执，Ready 窗口可能短到轮询错过：直接等到终态再断言
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = queue.snapshot(now_ms());
+                let task = snapshot
+                    .waiting
+                    .iter()
+                    .chain(snapshot.history.iter())
+                    .find(|t| t.task_id == host.task_id)
+                    .cloned();
+                if let Some(done) = task.filter(|t| t.status.is_terminal()) {
+                    return done;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("ai_match 任务到达终态");
+        assert_eq!(finished.status, TaskStatus::Completed);
+        assert_eq!(finished.text.as_deref(), Some("主播原文不变"), "正文不可变");
+        let performance = finished.performance.expect("表演已生成");
+        assert_eq!(performance.expression.as_deref(), Some("微笑"));
+        assert_eq!(
+            performance.motion.as_deref(),
+            None,
+            "白名单之外的动作名必须被剔除"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -134,6 +134,12 @@ export interface Performance {
   intensity: number;
 }
 
+/** 某皮肤的「允许 AI 使用」表演清单（空数组 = 全部允许） */
+export interface AiPerformanceAllow {
+  motions: string[];
+  expressions: string[];
+}
+
 export interface DropDisposition {
   reason: DropReason;
   detail: string;

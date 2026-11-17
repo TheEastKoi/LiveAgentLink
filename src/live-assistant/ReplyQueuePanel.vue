@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { api } from "../api";
+import { getModelCatalog } from "../avatar/link";
 import type {
   OutputPolicy,
   QueueTask,
@@ -54,8 +55,15 @@ const hostPublic = ref(false);
 const hostSubtitle = ref(true);
 const hostTts = ref(true);
 const hostAvatar = ref(true);
-const hostPerformance = ref<"none">("none");
+const hostPerformance = ref<"none" | "manual" | "ai_match">("none");
+const hostManualExpression = ref("");
+const hostManualMotion = ref("");
+const catalog = ref<{ motions: string[]; expressions: string[] }>({ motions: [], expressions: [] });
 const hostBusy = ref(false);
+
+function refreshCatalog(): void {
+  catalog.value = getModelCatalog();
+}
 
 async function submitHostMessage(): Promise<void> {
   const text = hostText.value.trim();
@@ -75,11 +83,22 @@ async function submitHostMessage(): Promise<void> {
       tts: hostTts.value,
       avatar: hostAvatar.value,
     };
+    refreshCatalog();
+    const performance =
+      hostPerformance.value === "manual"
+        ? {
+            emotion: "",
+            expression: hostManualExpression.value || null,
+            motion: hostManualMotion.value || null,
+            intensity: 0.6,
+          }
+        : undefined;
     const result = await api.enqueueHostMessage({
       text,
       insertMode: hostInsertMode.value,
       outputPolicy,
       performanceChoice: hostPerformance.value,
+      performance,
     });
     ElMessage.success(`已入队：${result.taskId.slice(0, 8)}，插入位置 #${result.position + 1}（当前播放不打断）`);
     hostText.value = "";
@@ -271,9 +290,19 @@ function statusLabel(task: QueueTask): string {
           <el-checkbox v-model="hostAvatar">Live2D 表演</el-checkbox>
           <el-checkbox v-model="hostPublic">公屏发送（默认关闭）</el-checkbox>
           <label class="form-label">表演</label>
-          <el-select v-model="hostPerformance" size="small" style="width: 180px" disabled>
-            <el-option value="none" label="不表演（AI 匹配表演阶段二开放）" />
+          <el-select v-model="hostPerformance" size="small" style="width: 150px" @focus="refreshCatalog">
+            <el-option value="none" label="不表演" />
+            <el-option value="manual" label="手动选择表情/动作" />
+            <el-option value="ai_match" label="AI 仅匹配表演（正文不变）" />
           </el-select>
+          <template v-if="hostPerformance === 'manual'">
+            <el-select v-model="hostManualExpression" size="small" style="width: 130px" clearable placeholder="表情（可选）" @focus="refreshCatalog">
+              <el-option v-for="name in catalog.expressions" :key="name" :label="name" :value="name" />
+            </el-select>
+            <el-select v-model="hostManualMotion" size="small" style="width: 130px" clearable placeholder="动作（可选）" @focus="refreshCatalog">
+              <el-option v-for="name in catalog.motions" :key="name" :label="name" :value="name" />
+            </el-select>
+          </template>
         </div>
       </div>
     </section>

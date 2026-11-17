@@ -180,6 +180,14 @@ pub struct Performance {
     pub intensity: f64,
 }
 
+impl Performance {
+    /// 没有任何可执行的表情/动作。
+    pub fn is_empty(&self) -> bool {
+        self.expression.as_deref().is_none_or(str::is_empty)
+            && self.motion.as_deref().is_none_or(str::is_empty)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DropDisposition {
@@ -213,6 +221,8 @@ pub struct GenerationContextSnapshot {
     pub scene_name: Option<String>,
     pub scene_ai_prompt: Option<String>,
     pub warmup_reason: Option<String>,
+    /// 只生成表演字段、正文保持不变（主播「AI 仅匹配表演」）。
+    pub performance_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -554,7 +564,8 @@ impl ReplyQueue {
 
         let task_id = uuid::Uuid::new_v4().to_string();
         inner.seq += 1;
-        let has_text = new.text.is_some();
+        // 「AI 仅匹配表演」的任务虽已有正文，仍需等待表演生成，不入即就绪。
+        let has_text = new.text.is_some() && !new.generation_context.performance_only;
         let not_after = if new.source == TaskSource::Host {
             None
         } else {
@@ -905,6 +916,7 @@ impl ReplyQueue {
                 Ok(output) => {
                     let task = inner.waiting.get_mut(index)?;
                     task.text = Some(output.text);
+                    task.performance = output.performance;
                     task.tokens = output.tokens;
                     task.status = TaskStatus::Ready;
                     task.ready_at = Some(now);
@@ -1140,6 +1152,26 @@ impl ReplyQueue {
             .map(|task| task.task_id.clone())
     }
 
+    /// 当前任务快照（表演仲裁按 taskId 核对表演归属）。
+    pub fn current_task(&self) -> Option<QueueTask> {
+        self.lock().current.clone()
+    }
+
+    /// 回填任务表演（主播手动选择的表情/动作；任务必须仍在等待列表）。
+    pub fn set_task_performance(
+        &self,
+        task_id: &str,
+        performance: Performance,
+    ) -> Option<QueueTask> {
+        let mut inner = self.lock();
+        let task = inner
+            .waiting
+            .iter_mut()
+            .find(|task| task.task_id == task_id)?;
+        task.performance = Some(performance);
+        Some(task.clone())
+    }
+
     /// 清空等待队列（不含当前任务）。
     pub fn clear_waiting(&self, detail: String, now: i64) -> Vec<QueueTask> {
         let settings = self.settings();
@@ -1264,10 +1296,12 @@ impl ReplyQueue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GenerationOutput {
     pub text: String,
     pub tokens: u64,
+    /// 阶段二结构化契约解析出的语义表演（已按白名单校验/收敛）。
+    pub performance: Option<Performance>,
 }
 
 fn day_key(now_ms: i64) -> String {
@@ -1410,6 +1444,7 @@ mod tests {
                 Ok(GenerationOutput {
                     text: "你好".to_owned(),
                     tokens: 42,
+                    performance: None,
                 }),
                 BASE + 2,
             )
@@ -1446,6 +1481,7 @@ mod tests {
                 Ok(GenerationOutput {
                     text: "迟到正文".to_owned(),
                     tokens: 1,
+                    performance: None,
                 }),
                 BASE + 3,
             )
@@ -1654,6 +1690,7 @@ mod tests {
                 Ok(GenerationOutput {
                     text: "迟到".to_owned(),
                     tokens: 3,
+                    performance: None,
                 }),
                 BASE + 3,
             )
@@ -1800,6 +1837,7 @@ mod tests {
             Ok(GenerationOutput {
                 text: "正文".to_owned(),
                 tokens: 0,
+                performance: None,
             }),
             BASE + 2,
         );

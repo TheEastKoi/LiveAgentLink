@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watchEffect } from "vue";
+import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch, watchEffect } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
@@ -151,10 +151,48 @@ const expressionOptions = computed(() =>
 const motionOptions = computed(() =>
   (currentModel.value?.motions ?? []).map((rel) => stemOf(rel)),
 );
-// AI 全接管时的随机动作/表情在主窗挑选，这里把当前模型的清单同步过去
+// 当前模型清单同步给 link.ts（主播手动表演候选），并上报 Rust 作为 AI 表演白名单依据
 watchEffect(() => {
+  const model = currentModel.value;
   setModelCatalog(motionOptions.value, expressionOptions.value);
+  if (model) {
+    void api.reportAvatarCatalog(model.id, motionOptions.value, expressionOptions.value);
+  }
 });
+// 按皮肤持久化的「允许 AI 使用」表演清单：未配置 = 全部允许（UI 呈现为全选）
+const aiAllowDraft = reactive({ motions: [] as string[], expressions: [] as string[] });
+async function loadAiAllow(): Promise<void> {
+  if (!currentModel.value) {
+    aiAllowDraft.motions = [];
+    aiAllowDraft.expressions = [];
+    return;
+  }
+  try {
+    const allow = await api.getAiPerformanceAllow(currentModel.value.id);
+    aiAllowDraft.expressions =
+      allow.expressions.length || allow.motions.length
+        ? allow.expressions
+        : [...expressionOptions.value];
+    aiAllowDraft.motions =
+      allow.expressions.length || allow.motions.length ? allow.motions : [...motionOptions.value];
+  } catch {
+    aiAllowDraft.expressions = [...expressionOptions.value];
+    aiAllowDraft.motions = [...motionOptions.value];
+  }
+}
+watch(currentModel, () => void loadAiAllow(), { immediate: true });
+async function saveAiAllow(): Promise<void> {
+  if (!currentModel.value) return;
+  try {
+    await api.saveAiPerformanceAllow(
+      currentModel.value.id,
+      [...aiAllowDraft.motions],
+      [...aiAllowDraft.expressions],
+    );
+  } catch (error) {
+    ElMessage.error(String(error));
+  }
+}
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
 const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
@@ -1835,7 +1873,7 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>表情调度模式</strong>
-                  <p class="field-help">机械调度 = 按下面的映射触发表情；AI 全接管 = 每条 AI 回复随机换表情并配动作（自动跳过体型/换装表情与狗尾巴草动作）。两者互斥，动作播完自动恢复、表情自动回默认</p>
+                  <p class="field-help">机械调度 = 按下面的映射触发表情；AI 全接管 = 每条回复由 AI 一次生成文案+语义表演（表情/动作来自下方允许清单，冷却 8 秒内不重复，动作播完恢复待机、表情自动回默认；AI 没给表演时保持待机，不随机补）</p>
                 </div>
                 <el-radio-group
                   v-model="linkageDraft.dispatchMode"
@@ -1889,6 +1927,46 @@ onBeforeUnmount(() => {
                     :label="name"
                   />
                 </el-select>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>AI 表演允许清单</strong>
+                  <p class="field-help">勾选允许 AI 语义表演使用的表情和动作（保存后即时生效）；默认全选，体型/换装/已知问题动作请取消勾选</p>
+                </div>
+                <div class="ai-allow-selects">
+                  <el-select
+                    v-model="aiAllowDraft.expressions"
+                    multiple
+                    collapse-tags
+                    class="linkage-select"
+                    placeholder="允许的表情"
+                    :disabled="!currentModel"
+                    @change="saveAiAllow"
+                  >
+                    <el-option
+                      v-for="name in expressionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                  <el-select
+                    v-model="aiAllowDraft.motions"
+                    multiple
+                    collapse-tags
+                    class="linkage-select"
+                    placeholder="允许的动作"
+                    :disabled="!currentModel"
+                    @change="saveAiAllow"
+                  >
+                    <el-option
+                      v-for="name in motionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                </div>
               </div>
               <p class="field-help">
                 皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。

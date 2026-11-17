@@ -7,6 +7,7 @@ import { api } from "../api";
 import { SpeechQueue } from "../speech";
 import {
   handleAssistantPerformance,
+  initPerformanceAckLoop,
   loadLive2dState,
   avatarSpeechStarted,
   avatarSpeechEnded,
@@ -626,6 +627,7 @@ watch([connected, bound, online, tokenUsed, replied, directState], () => {
 
 onMounted(async () => {
   void loadLive2dState();
+  void initPerformanceAckLoop();
   try {
     const [saved, bridgeInfo, savedSongs] = await Promise.all([
       api.getAssistantConfig(),
@@ -667,14 +669,11 @@ onMounted(async () => {
         void api.ackReplyOutput(event.payload.taskId, "subtitle", "ok");
       },
     );
-    // Live2D 表演：只消费队列分发事件（不再按事件名/规则名判断）
+    // Live2D 表演：只消费队列分发事件（回执 started/ended/skipped 由 link.ts 按 taskId 发出）
     unlistenPerformance = await listen<AssistantPerformancePayload>(
       "assistant-performance",
       (event) => {
-        const payload = event.payload;
-        void handleAssistantPerformance(payload).then((result) =>
-          api.ackReplyOutput(payload.taskId, "avatar", result),
-        );
+        void handleAssistantPerformance(event.payload);
       },
     );
     // 停止当前输出：停 TTS 播放（未播条目按失败回执，队列继续后续任务）

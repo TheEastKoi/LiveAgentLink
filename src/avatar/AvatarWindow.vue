@@ -13,7 +13,14 @@ import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect
 import { AvatarPlayback } from "./playback";
 import { startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
-import type { AvatarDecoration, AvatarStageConfig, ModelView, WindowRatioId } from "./link";
+import type {
+  AvatarDecoration,
+  AvatarExpressionEvent,
+  AvatarMotionEvent,
+  AvatarStageConfig,
+  ModelView,
+  WindowRatioId,
+} from "./link";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 
@@ -423,12 +430,21 @@ onMounted(async () => {
     await listen("avatar-stage-dirty", () => {
       void resyncStage();
     }),
-    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),    await listen<{ name: string; autoRevert: boolean }>("avatar-expression", (event) => {
-      playback.applyExpression(event.payload.name, event.payload.autoRevert);
+    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
+    await listen<AvatarExpressionEvent | { name: string; autoRevert: boolean }>("avatar-expression", (event) => {
+      const payload = event.payload;
+      playback.applyExpression(payload.name, payload.autoRevert, ("taskId" in payload && payload.taskId) ? () => {
+        void emit("avatar-performance-finished", { taskId: payload.taskId, part: "expression" });
+      } : undefined);
     }),
-    await listen<string>("avatar-motion", async (event) => {
-      if (!event.payload) return;
-      await playback.applyMotion(event.payload);
+    await listen<AvatarMotionEvent | string>("avatar-motion", async (event) => {
+      const payload = event.payload;
+      const group = typeof payload === "string" ? payload : payload.group;
+      if (!group) return;
+      const taskId = typeof payload === "string" ? undefined : payload.taskId;
+      await playback.applyMotion(group, taskId ? () => {
+        void emit("avatar-performance-finished", { taskId, part: "motion" });
+      } : undefined);
     }),
     await listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;

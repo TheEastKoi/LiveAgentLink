@@ -26,14 +26,14 @@ use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
 use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
 use games::{GameEngine, GameSnapshot};
-use interaction::{Interaction, InteractionIO, TextGenerator};
+use interaction::{GenerationRequest, Interaction, InteractionIO, TextGenerator};
 use protocol::AssistantEvent;
 use reply_queue::{
     AudienceTarget, DispatchContextSnapshot, GenerationContextSnapshot, HostInsertMode, NewTask,
-    OutputKind, OutputPolicy, OutputStatus, QueueTask, ReplyQueue, ReplyQueueSettings,
+    OutputKind, OutputPolicy, OutputStatus, Performance, QueueTask, ReplyQueue, ReplyQueueSettings,
     ReplyQueueSnapshot, TaskPriority, TaskSource,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use songs::{SongManager, SongSnapshot};
 use storage::Repository;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -56,6 +56,8 @@ struct AppState {
     danmaku_device_id: String,
     /// 统一回复队列（唯一任务所有者）
     reply_queue: Arc<ReplyQueue>,
+    /// 当前皮套模型的动作/表情清单（白名单校验依据，前端加载模型时上报）
+    avatar_catalog: RwLock<Option<AvatarCatalog>>,
     /// 互动协调器（生成/分发双 worker）
     interaction: Arc<Interaction>,
 }
@@ -260,21 +262,36 @@ fn enqueue_host_message(
     insert_mode: Option<String>,
     output_policy: Option<OutputPolicy>,
     performance_choice: Option<String>,
+    performance: Option<Performance>,
     state: State<'_, AppState>,
 ) -> Result<HostEnqueueResult, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("发言内容不能为空".to_owned());
     }
-    // 阶段一仅支持 next；manual/none 立即可 ready，ai_match 阶段二生成表演（正文仍原文）。
+    // 只支持「下一条」：P0 插就绪队首，当前条播完
     let _ = insert_mode;
-    let _ = performance_choice;
+    let choice = performance_choice.unwrap_or_else(|| "none".to_owned());
     let policy = output_policy.unwrap_or(OutputPolicy {
         public_screen: false,
         subtitle: true,
         tts: true,
         avatar: true,
     });
+    // ai_match：只生成表演，正文保持原文不可变；manual：使用面板选定表演；
+    // none/其他：不表演（正文入队即就绪）。
+    let ai_match = choice == "ai_match";
+    let generation_context = GenerationContextSnapshot {
+        performance_only: ai_match,
+        ..GenerationContextSnapshot::default()
+    };
+    let task_performance = if ai_match {
+        None
+    } else if choice == "manual" {
+        performance.filter(|performance| !performance.is_empty())
+    } else {
+        None
+    };
     let outcome = state.reply_queue.enqueue(
         NewTask {
             room_id: String::new(),
@@ -289,13 +306,21 @@ fn enqueue_host_message(
                 tab_id: 0,
                 simulated: false,
             },
-            generation_context: GenerationContextSnapshot::default(),
+            generation_context,
             text: Some(text.to_owned()),
             output_policy: policy,
             host_insert_mode: Some(HostInsertMode::Next),
         },
         now_ms(),
     );
+    // performance 在入队后回填（NewTask 不携带，避免与生成结果混淆）
+    if outcome.accepted {
+        if let Some(performance) = task_performance {
+            state
+                .reply_queue
+                .set_task_performance(&outcome.task.task_id, performance);
+        }
+    }
     if !outcome.accepted {
         let detail = outcome
             .task
@@ -304,17 +329,85 @@ fn enqueue_host_message(
             .unwrap_or_else(|| "任务被拒绝".to_owned());
         return Err(detail);
     }
+    state.interaction.kick_generation();
     state.interaction.kick_dispatch();
     let task_id = outcome.task.task_id.clone();
-    // 实际插入位置：以快照中 Ready 排序后的下标为准（P0 主播任务位于非 P0 之前）
-    let position = state
-        .reply_queue
-        .snapshot(now_ms())
-        .waiting
-        .iter()
-        .position(|task| task.task_id == task_id)
-        .unwrap_or(0);
+    // 实际插入位置：以快照中 Ready 排序后的下标为准（P0 主播任务位于非 P0 之前）；
+    // ai_match 任务等待表演生成，按「下一条」语义 position 记 0
+    let position = if ai_match {
+        0
+    } else {
+        state
+            .reply_queue
+            .snapshot(now_ms())
+            .waiting
+            .iter()
+            .position(|task| task.task_id == task_id)
+            .unwrap_or(0)
+    };
     Ok(HostEnqueueResult { task_id, position })
+}
+
+/// 前端模型加载后上报当前皮肤清单（表演白名单校验依据）。
+#[tauri::command]
+fn report_avatar_catalog(
+    model_id: String,
+    motions: Vec<String>,
+    expressions: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    *state
+        .avatar_catalog
+        .write()
+        .map_err(|error| error.to_string())? = Some(AvatarCatalog {
+        model_id,
+        motions,
+        expressions,
+    });
+    state.interaction.kick_generation();
+    Ok(())
+}
+
+/// 保存某皮肤的「允许 AI 使用」清单（空数组 = 全部允许）。
+#[tauri::command]
+fn save_ai_performance_allow(
+    model_id: String,
+    motions: Vec<String>,
+    expressions: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut saved = live2d_saved_state(&state);
+    let allow = AiPerformanceAllow {
+        motions,
+        expressions,
+    };
+    let value = serde_json::to_value(&allow).map_err(|error| error.to_string())?;
+    match saved.get_mut("aiAllow") {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert(model_id, value);
+        }
+        _ => {
+            saved["aiAllow"] = serde_json::json!({ model_id: value });
+        }
+    }
+    state
+        .repository
+        .save_json_setting("live2d_state", &saved)
+        .map_err(|error| error.to_string())
+}
+
+/// 读取某皮肤的允许清单（未配置 = 全部允许）。
+#[tauri::command]
+fn get_ai_performance_allow(
+    model_id: String,
+    state: State<'_, AppState>,
+) -> Result<AiPerformanceAllow, String> {
+    let saved = live2d_saved_state(&state);
+    Ok(saved
+        .get("aiAllow")
+        .and_then(|value| value.get(&model_id))
+        .and_then(|value| serde_json::from_value::<AiPerformanceAllow>(value.clone()).ok())
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -883,6 +976,7 @@ fn scene_hit_task(
             Some(hit.rule.ai_prompt.clone())
         },
         warmup_reason: None,
+        performance_only: false,
     };
     let nickname = hit.nickname.clone();
     let user_id = if hit.user_id.is_empty() {
@@ -1647,19 +1741,78 @@ fn set_live2d_root(
 
 // ── interaction 的生产实现：经 AppHandle 取受管状态 ────────────────────
 
+/// 当前皮套模型的动作/表情清单（前端模型加载时上报，白名单校验的依据）。
+#[derive(Debug, Clone, Default)]
+pub struct AvatarCatalog {
+    pub model_id: String,
+    pub motions: Vec<String>,
+    pub expressions: Vec<String>,
+}
+
+/// 表演允许清单（按皮肤持久化在 live2d_state.aiAllow，缺省 = 全部允许）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AiPerformanceAllow {
+    motions: Vec<String>,
+    expressions: Vec<String>,
+}
+
 struct LiveInteractionIO {
     app: AppHandle,
 }
 
+impl LiveInteractionIO {
+    /// 当前模型的有效白名单：上报清单 ∩ 允许清单；未上报（皮套未加载）返回 None。
+    fn performance_whitelist(&self) -> Option<(Vec<String>, Vec<String>)> {
+        let state = self.app.state::<AppState>();
+        let catalog = state
+            .avatar_catalog
+            .read()
+            .map(|catalog| catalog.clone())
+            .ok()
+            .flatten()?;
+        let saved = live2d_saved_state(&state);
+        let allow = saved
+            .get("aiAllow")
+            .and_then(|value| value.get(&catalog.model_id))
+            .and_then(|value| serde_json::from_value::<AiPerformanceAllow>(value.clone()).ok());
+        let allowed = |name: &str, list: &Option<Vec<String>>| {
+            list.as_ref()
+                .is_none_or(|allowed| allowed.iter().any(|item| item == name))
+        };
+        let motions = catalog
+            .motions
+            .iter()
+            .filter(|name| allowed(name, &allow.as_ref().map(|a| a.motions.clone())))
+            .cloned()
+            .collect();
+        let expressions = catalog
+            .expressions
+            .iter()
+            .filter(|name| allowed(name, &allow.as_ref().map(|a| a.expressions.clone())))
+            .cloned()
+            .collect();
+        Some((motions, expressions))
+    }
+}
+
 impl InteractionIO for LiveInteractionIO {
-    fn build_prompt(&self, task: &QueueTask) -> (String, String) {
+    fn build_generation(&self, task: &QueueTask) -> GenerationRequest {
         let state = self.app.state::<AppState>();
         let config = state.assistant.config();
         let context = &task.generation_context;
+        let performance_only = context.performance_only;
+        let json = config.ai_performance_enabled || performance_only;
         let mut system = format!(
-            "{}\n你是正在直播的主播。只输出一句自然、口语化的中文回复，不要客服腔；不超过 {} 字；不要加引号或解释；不要 @ 任何人；只能称呼当前指定观众的昵称，或不点名。",
-            config.ai_system_prompt, config.max_reply_chars
+            "{}\n你是正在直播的主播。不要客服腔；不要加引号或解释；不要 @ 任何人；只能称呼当前指定观众的昵称，或不点名。",
+            config.ai_system_prompt
         );
+        if !performance_only {
+            system.push_str(&format!(
+                "每次只输出一句自然、口语化的中文回复，不超过 {} 字。",
+                config.max_reply_chars
+            ));
+        }
         if let Some(scene_prompt) = context.scene_ai_prompt.as_deref() {
             if !scene_prompt.trim().is_empty() {
                 system.push_str("\n本场景要求：");
@@ -1670,6 +1823,50 @@ impl InteractionIO for LiveInteractionIO {
             system.push_str("\n补充风格：");
             system.push_str(config.companion_custom_prompt.trim());
         }
+        if json {
+            system.push_str("\n输出格式：严格只输出一个 JSON 对象，不要输出任何其他内容。");
+            if performance_only {
+                system.push_str(
+                    "正文已由主播给定且不可更改，你只选择表演，JSON 里不要包含 text 字段。",
+                );
+            }
+            system.push_str(&format!(
+                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）。",
+                if performance_only {
+                    String::new()
+                } else {
+                    "\"text\"（回复正文）、".to_owned()
+                },
+                interaction::EMOTIONS.join("/")
+            ));
+            match self.performance_whitelist() {
+                Some((motions, expressions)) if !motions.is_empty() || !expressions.is_empty() => {
+                    system.push_str(&format!(
+                        "\n当前皮肤可选表情：{}；可选动作：{}。只能使用列表中真实存在的名称，不确定就留空字符串。",
+                        if expressions.is_empty() {
+                            "（无）".to_owned()
+                        } else {
+                            expressions.join("、")
+                        },
+                        if motions.is_empty() {
+                            "（无）".to_owned()
+                        } else {
+                            motions.join("、")
+                        },
+                    ));
+                }
+                Some(_) => {
+                    system.push_str(
+                        "\n当前皮肤没有可用表情和动作，expression 和 motion 一律留空字符串。",
+                    );
+                }
+                None => {
+                    system.push_str(
+                        "\n只能使用当前模型真实存在的表情/动作名称，不确定就留空字符串。",
+                    );
+                }
+            }
+        }
         // 暖场：结合最近直播弹幕生成一句暖场话
         if task.source == TaskSource::Warmup {
             let recent = state.warmup.recent_chats().join("\n");
@@ -1677,7 +1874,25 @@ impl InteractionIO for LiveInteractionIO {
             let user = format!(
                 "直播间最近弹幕：\n{recent}\n\n触发原因：{reason}\n请生成一句暖场话，带动气氛、引导互动，不要重复弹幕原文。"
             );
-            return (system, user);
+            return GenerationRequest {
+                system,
+                user,
+                json,
+                performance_only,
+            };
+        }
+        // 主播「AI 仅匹配表演」：给出正文与场景，让模型选择配套表演
+        if performance_only {
+            let user = format!(
+                "主播指定原文：「{}」\n请为这句原文选择合适的表情和动作，情绪贴合语义，强度适中。",
+                task.trigger_text
+            );
+            return GenerationRequest {
+                system,
+                user,
+                json,
+                performance_only,
+            };
         }
         let target = task.targets.first();
         let target_nickname = target
@@ -1732,7 +1947,12 @@ impl InteractionIO for LiveInteractionIO {
         };
         user.push_str(&event_line);
         user.push_str("\n请直接给出你的回复，一句话。");
-        (system, user)
+        GenerationRequest {
+            system,
+            user,
+            json,
+            performance_only,
+        }
     }
 
     fn on_generation_adopted(&self, task: &QueueTask, text: &str) {
@@ -1767,6 +1987,23 @@ impl InteractionIO for LiveInteractionIO {
             .map(|target| target.user_id.as_str())
             .unwrap_or_default();
         state.assistant.other_audience_names(&task.room_id, exclude)
+    }
+
+    fn validate_performance(&self, _task: &QueueTask, performance: Performance) -> Performance {
+        match self.performance_whitelist() {
+            Some((motions, expressions)) => Performance {
+                motion: performance
+                    .motion
+                    .filter(|name| motions.iter().any(|allowed| allowed == name)),
+                expression: performance
+                    .expression
+                    .filter(|name| expressions.iter().any(|allowed| allowed == name)),
+                intensity: performance.intensity.clamp(0.0, 1.0),
+                ..performance
+            },
+            // 皮套未加载：无法校验，原样放行（播放层对不存在名称会安全失败）
+            None => performance,
+        }
     }
 
     fn assistant_enabled(&self) -> bool {
@@ -1831,7 +2068,11 @@ impl TextGenerator for OpenAiTextGenerator {
             ];
             let _ = task;
             let (text, tokens) = state.assistant.generate_text(max_chars, messages).await?;
-            Ok(reply_queue::GenerationOutput { text, tokens })
+            Ok(reply_queue::GenerationOutput {
+                text,
+                tokens,
+                performance: None,
+            })
         })
     }
 }
@@ -1992,6 +2233,7 @@ pub fn run() {
                 danmaku: danmaku::DanmakuHandle::default(),
                 danmaku_device_id,
                 reply_queue,
+                avatar_catalog: RwLock::new(None),
                 interaction: Arc::clone(&interaction),
             });
             app.manage(bridge);
@@ -2054,6 +2296,9 @@ pub fn run() {
             ack_reply_output,
             set_interaction_output_blocked,
             enqueue_system_message,
+            report_avatar_catalog,
+            save_ai_performance_allow,
+            get_ai_performance_allow,
             process_assistant_event,
             test_assistant_ai,
             tick_assistant,

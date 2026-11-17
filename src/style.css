@@ -1978,3 +1978,11 @@ button {
   src: url("/fonts/YouranXiaokai.ttf") format("truetype");
   font-display: swap;
 }
+
+/* AI 语义表演允许清单（App.vue Live2D 联动区） */
+.ai-allow-selects {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 220px;
+}

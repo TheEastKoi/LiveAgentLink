@@ -70,12 +70,16 @@ export class AvatarPlayback {
   private motionTimer = 0;
   /** 自增令牌：模型重载/新动作触发后，过期的计时器不再生效 */
   private motionToken = 0;
+  /** 当前动作的结束通知：被打断/重载时立即触发，避免上游表演回执只能靠超时兜底 */
+  private motionEndNotify: (() => void) | null = null;
 
   constructor(private readonly getModel: () => AvatarLive2DModel | null) {}
 
   /** 模型重载/销毁时调用：清掉挂起的恢复计时，避免作用到新模型 */
   clear(): void {
     this.motionToken += 1;
+    this.motionEndNotify?.();
+    this.motionEndNotify = null;
     window.clearTimeout(this.expressionTimer);
     window.clearTimeout(this.motionTimer);
   }
@@ -84,8 +88,9 @@ export class AvatarPlayback {
    * 播放表情；空名 = 重置表情。
    * autoRevert=false（默认，手动检查）：常驻不还原；
    * autoRevert=true（直播互动触发）：几秒后平滑淡回默认表情。
+   * onEnded：淡回完成后回调（统一回复队列的表演结束回执）。
    */
-  applyExpression(name: string, autoRevert = false): void {
+  applyExpression(name: string, autoRevert = false, onEnded?: () => void): void {
     const model = this.getModel();
     if (!model) return;
     window.clearTimeout(this.expressionTimer);
@@ -103,6 +108,7 @@ export class AvatarPlayback {
       );
       if (!defaultName) {
         stopAllExpressions(current);
+        onEnded?.();
         return;
       }
       // 平滑恢复：直接播默认表情（与手动点「默认体型」同一效果），
@@ -113,6 +119,7 @@ export class AvatarPlayback {
       } | null;
       motion?.setFadeInTime?.(EXPRESSION_FADE_IN_MS / 1000);
       current.setExpression(defaultName);
+      onEnded?.();
     }, EXPRESSION_REVERT_MS);
   }
 
@@ -120,12 +127,25 @@ export class AvatarPlayback {
    * 播放动作（FORCE 优先级，打断当前动作），按时长播一遍后停在结束帧。
    * 不自动切回、不还原参数——点了看效果，想复位请点「重置表情与口型」。
    * 返回是否成功开始播放（组不存在等为 false）。
+   * onEnded：动作停在结束帧后回调（统一回复队列的表演结束回执）。
    */
-  async applyMotion(group: string): Promise<boolean> {
+  async applyMotion(group: string, onEnded?: () => void): Promise<boolean> {
     const model = this.getModel();
     if (!model || !group) return false;
     window.clearTimeout(this.motionTimer);
+    // 旧动作被打断：它的表演随之结束，立即触发上游结束回执
+    this.motionEndNotify?.();
+    this.motionEndNotify = null;
     const token = ++this.motionToken;
+    let ended = false;
+    const fireEnded = () => {
+      if (ended) return;
+      ended = true;
+      if (this.motionEndNotify === notifyRef) this.motionEndNotify = null;
+      onEnded?.();
+    };
+    const notifyRef = fireEnded;
+    this.motionEndNotify = notifyRef;
     const meta = motionMeta(model, group);
     // Loop 动作一到时长就循环回第一帧（中间值重影），提前一点停在结束帧
     const holdMs = Math.max(200, (meta?.durationMs || MOTION_FALLBACK_MS) - MOTION_STOP_AHEAD_MS);
@@ -133,6 +153,7 @@ export class AvatarPlayback {
     const holdEndFrame = () => {
       if (this.motionToken !== token) return;
       this.getModel()?.motionManager.stopAllMotions();
+      fireEnded();
     };
 
     // 清空队列：旧动作淡出期间会与新动作叠加参数，正是「错影重叠」的来源

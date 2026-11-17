@@ -9,6 +9,7 @@ import type {
   TriggerRule,
 } from "./types";
 import type {
+  AiPerformanceAllow,
   AssistantEvent,
   AssistantProcessResult,
   AudiencePage,
@@ -19,6 +20,7 @@ import type {
   OutputKind,
   OutputPolicy,
   OutputStatus,
+  Performance,
   ReplyQueueSettings,
   ReplyQueueSnapshot,
   SongSnapshot,
@@ -60,13 +62,24 @@ export const api = {
     insertMode?: string;
     outputPolicy?: OutputPolicy;
     performanceChoice?: string;
+    performance?: Performance;
   }) =>
     invoke<HostEnqueueResult>("enqueue_host_message", {
       text: params.text,
       insertMode: params.insertMode ?? null,
       outputPolicy: params.outputPolicy ?? null,
       performanceChoice: params.performanceChoice ?? null,
+      performance: params.performance ?? null,
     }),
+  /** 前端加载皮套模型后上报动作/表情清单（AI 表演白名单校验依据） */
+  reportAvatarCatalog: (modelId: string, motions: string[], expressions: string[]) =>
+    invoke<void>("report_avatar_catalog", { modelId, motions, expressions }),
+  /** 保存某皮肤的「允许 AI 使用」表演清单（空数组 = 全部允许） */
+  saveAiPerformanceAllow: (modelId: string, motions: string[], expressions: string[]) =>
+    invoke<void>("save_ai_performance_allow", { modelId, motions, expressions }),
+  /** 读取某皮肤的允许清单（未配置 = 全部允许） */
+  getAiPerformanceAllow: (modelId: string) =>
+    invoke<AiPerformanceAllow>("get_ai_performance_allow", { modelId }),
   cancelReplyTask: (taskId: string) =>
     invoke<void>("cancel_reply_task", { taskId }),
   clearPendingReplyTasks: () => invoke<number>("clear_pending_reply_tasks"),

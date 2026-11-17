@@ -1,5 +1,5 @@
 import { reactive } from "vue";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
@@ -360,24 +360,32 @@ export interface AvatarExpressionEvent {
   name: string;
   /** true=直播互动触发，几秒后自动淡回默认表情；false=手动检查，常驻不还原 */
   autoRevert: boolean;
+  /** 统一回复队列 taskId：表演结束回执按它归属（手动预览为空） */
+  taskId?: string;
 }
 
 /** 触发表情；autoRevert 仅直播互动触发时置 true（手动检查点了就常驻看效果） */
-export async function triggerExpression(name: string, force = false, autoRevert = false): Promise<void> {
+export async function triggerExpression(name: string, force = false, autoRevert = false, taskId?: string): Promise<void> {
   if (!name) return;
   const now = Date.now();
   if (!force && now - expressionGate < 2500) return;
   expressionGate = now;
-  await emit("avatar-expression", { name, autoRevert } satisfies AvatarExpressionEvent);
+  await emit("avatar-expression", { name, autoRevert, taskId } satisfies AvatarExpressionEvent);
 }
 
 export async function resetExpression(): Promise<void> {
   await emit("avatar-expression", { name: "", autoRevert: false } satisfies AvatarExpressionEvent);
 }
 
-export async function triggerMotion(group: string): Promise<void> {
+export interface AvatarMotionEvent {
+  group: string;
+  /** 统一回复队列 taskId：表演结束回执按它归属（手动预览为空） */
+  taskId?: string;
+}
+
+export async function triggerMotion(group: string, taskId?: string): Promise<void> {
   if (!group) return;
-  await emit("avatar-motion", group);
+  await emit("avatar-motion", { group, taskId } satisfies AvatarMotionEvent);
 }
 
 let lastSpeaking = false;
@@ -411,74 +419,24 @@ export async function fireEventExpression(eventType: string): Promise<void> {
   if (linkage.eventExpressions[eventType]) await triggerExpression(linkage.eventExpressions[eventType], false, true);
 }
 
-/** AI 生成回复时触发映射的表情 */
-export async function fireAiReplyExpression(): Promise<void> {
-  const linkage = currentLinkage();
-  if (linkage.dispatchMode !== "mechanical") return;
-  if (linkage.aiReplyExpression) await triggerExpression(linkage.aiReplyExpression, true, true);
-}
-
-/** 当前模型可用的动作 / 表情名（主窗扫描结果注入；AI 全接管时从这里随机挑） */
+/** 当前模型可用的动作 / 表情名（主窗扫描结果注入；AI 语义表演与主播手动选择的候选清单） */
 let modelCatalog: { motions: string[]; expressions: string[] } = { motions: [], expressions: [] };
-let lastAiExpression = "";
-let lastAiMotion = "";
-let aiReplyCount = 0;
 
 export function setModelCatalog(motions: string[], expressions: string[]): void {
   modelCatalog = { motions: [...motions], expressions: [...expressions] };
 }
 
-/** 会改体型 / 换装的表情不适合直播画面，AI 自主调度一律跳过 */
-const AI_BLOCKED_EXPRESSIONS = ["体型1", "体型2", "裙子切换", "胸部切换", "钢盆"];
-/** 狗尾巴草系列与脱捕动作绑定有问题，跳过 */
-const AI_BLOCKED_MOTIONS = ["狗尾巴草", "脱捕"];
-
-function pickFrom(pool: string[], avoid: string): string {
-  const options = pool.length > 1 ? pool.filter((item) => item !== avoid) : pool;
-  return options[Math.floor(Math.random() * options.length)] ?? "";
+/** 当前模型清单（主播互动面板的手动表演候选） */
+export function getModelCatalog(): { motions: string[]; expressions: string[] } {
+  return { motions: [...modelCatalog.motions], expressions: [...modelCatalog.expressions] };
 }
 
-/**
- * AI 全接管：每条 AI 回复随机换一个表情，并且大多数时候再配一个动作。
- * 排除体型/换装表情与狗尾巴草动作；机械调度模式不受影响。
- */
-export async function fireAiAutonomousReaction(): Promise<void> {
-  const expressions = modelCatalog.expressions.filter(
-    (name) => !AI_BLOCKED_EXPRESSIONS.some((blocked) => name.includes(blocked)),
-  );
-  if (expressions.length) {
-    const pick = pickFrom(expressions, lastAiExpression);
-    if (pick) {
-      lastAiExpression = pick;
-      await triggerExpression(pick, true, true);
-    }
-  }
-  aiReplyCount += 1;
-  const motions = modelCatalog.motions.filter(
-    (name) => !AI_BLOCKED_MOTIONS.some((blocked) => name.includes(blocked)),
-  );
-  // 每两条回复挑一次动作，或三成概率补一个，避免动作过密
-  if (motions.length && (aiReplyCount % 2 === 0 || Math.random() < 0.3)) {
-    const pick = pickFrom(motions, lastAiMotion);
-    if (pick) {
-      lastAiMotion = pick;
-      await triggerMotion(pick);
-    }
-  }
-}
-
-/** 当前是否 AI 全接管调度（此时机械回复也该让皮套动起来） */
-export function isAiDispatch(): boolean {
-  return currentLinkage().dispatchMode === "ai";
-}
-
-/** 直播互动里的「AI 回复」联动入口：按调度模式分流 */
-export async function fireAiReplyReaction(): Promise<void> {
-  if (currentLinkage().dispatchMode === "ai") {
-    await fireAiAutonomousReaction();
-    return;
-  }
-  await fireAiReplyExpression();
+/** 统一回复队列分发的语义表演（已按白名单校验/收敛） */
+export interface SemanticPerformance {
+  emotion: string;
+  expression?: string | null;
+  motion?: string | null;
+  intensity: number;
 }
 
 /** 统一回复队列分发的表演事件负载（assistant-performance） */
@@ -486,7 +444,7 @@ export interface AssistantPerformancePayload {
   taskId: string;
   source: string;
   sceneId?: string | null;
-  performance?: unknown;
+  performance?: SemanticPerformance | null;
 }
 
 function sourceToEventKey(source: string): string {
@@ -498,25 +456,97 @@ function sourceToEventKey(source: string): string {
   return "";
 }
 
-/**
- * 消费队列分发器发来的表演事件。
- * 阶段一：机械模式按来源触发映射表情，AI 全接管模式沿用自主反应；
- * 阶段二：改为消费 performance 语义字段 + 白名单/仲裁。
- * 返回 "ok"（已触发表演）或 "skipped"（无表演），由调用方回执队列。
- */
-export async function handleAssistantPerformance(
-  payload: AssistantPerformancePayload,
-): Promise<"ok" | "skipped"> {
-  const linkage = currentLinkage();
-  if (linkage.dispatchMode === "ai") {
-    await fireAiAutonomousReaction();
-    return "ok";
-  }
-  const key = sourceToEventKey(payload.source);
-  const expression = key ? linkage.eventExpressions[key] : "";
-  if (expression) {
-    await triggerExpression(expression, false, true);
-    return "ok";
-  }
-  return "skipped";
+/** 皮套窗口回执：某 taskId 的某个表演部件播放结束 */
+interface PerformanceFinishedEvent {
+  taskId: string;
+  part: "motion" | "expression";
 }
+
+/** 进行中表演：等待皮套窗口回执结束后向队列 ack ended */
+interface PendingPerformance {
+  taskId: string;
+  remaining: Set<string>;
+  safetyTimer: number;
+}
+
+const pendingPerformances = new Map<string, PendingPerformance>();
+let performanceListenerStarted = false;
+
+/** 结束回执安全兜底：皮套窗口丢失结束事件时也不能让任务卡在播报中 */
+const PERFORMANCE_SAFETY_MS = 9_000;
+
+function finishPerformancePart(taskId: string, part: string): void {
+  const pending = pendingPerformances.get(taskId);
+  if (!pending) return;
+  pending.remaining.delete(part);
+  if (pending.remaining.size > 0) return;
+  window.clearTimeout(pending.safetyTimer);
+  pendingPerformances.delete(taskId);
+  void api.ackReplyOutput(taskId, "avatar", "ok", "表演完成");
+}
+
+/**
+ * 启动表演结束回执监听（LiveAssistant 挂载时调用一次）。
+ * 皮套窗口播完动作/表情淡回后回执 avatar-performance-finished，这里按 taskId 收敛。
+ */
+export async function initPerformanceAckLoop(): Promise<void> {
+  if (performanceListenerStarted) return;
+  performanceListenerStarted = true;
+  await listen<PerformanceFinishedEvent>("avatar-performance-finished", (event) => {
+    finishPerformancePart(event.payload.taskId, event.payload.part);
+  });
+}
+
+function beginPerformancePart(taskId: string, part: "motion" | "expression"): void {
+  let pending = pendingPerformances.get(taskId);
+  if (!pending) {
+    pending = {
+      taskId,
+      remaining: new Set(),
+      safetyTimer: window.setTimeout(() => {
+        // 安全兜底：超时未收到结束事件也放行任务，避免队列卡死
+        const stale = pendingPerformances.get(taskId);
+        if (!stale) return;
+        pendingPerformances.delete(taskId);
+        void api.ackReplyOutput(taskId, "avatar", "ok", "表演结束回执超时，按完成处理");
+      }, PERFORMANCE_SAFETY_MS),
+    };
+    pendingPerformances.set(taskId, pending);
+  }
+  pending.remaining.add(part);
+}
+
+/**
+ * 消费队列分发器发来的表演事件（阶段二：语义表演）。
+ * - performance 有表情/动作：播放并回执 started，全部部件结束后回执 ended；
+ * - 无表演：机械调度模式回落事件映射表情，AI 模式保持待机不随机补；
+ * 回执全部由本函数发出（含 skipped）。
+ */
+export async function handleAssistantPerformance(payload: AssistantPerformancePayload): Promise<void> {
+  const performance = payload.performance ?? null;
+  const expression = performance?.expression?.trim() || "";
+  const motion = performance?.motion?.trim() || "";
+  if (!expression && !motion) {
+    // AI 未提供表演：机械模式回落映射表情；AI 全接管模式保持待机
+    if (currentLinkage().dispatchMode === "mechanical") {
+      const key = sourceToEventKey(payload.source);
+      const mapped = key ? currentLinkage().eventExpressions[key] : "";
+      if (mapped) {
+        await triggerExpression(mapped, false, true);
+        void api.ackReplyOutput(payload.taskId, "avatar", "started");
+        window.setTimeout(() => {
+          void api.ackReplyOutput(payload.taskId, "avatar", "ok", "映射表情完成");
+        }, 4_000);
+        return;
+      }
+    }
+    void api.ackReplyOutput(payload.taskId, "avatar", "skipped", "无表演");
+    return;
+  }
+  if (expression) beginPerformancePart(payload.taskId, "expression");
+  if (motion) beginPerformancePart(payload.taskId, "motion");
+  if (expression) await triggerExpression(expression, true, true, payload.taskId);
+  if (motion) await triggerMotion(motion, payload.taskId);
+  void api.ackReplyOutput(payload.taskId, "avatar", "started");
+}
+

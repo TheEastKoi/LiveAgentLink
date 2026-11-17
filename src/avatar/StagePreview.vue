@@ -118,11 +118,15 @@ const playback = new AvatarPlayback(() => l2d);
 
 async function bindPreviewEvents(): Promise<void> {
   const { listen } = await import("@tauri-apps/api/event");
-  unlistenExpression = await listen<{ name: string; autoRevert: boolean }>("avatar-expression", (event) => {
-    playback.applyExpression(event.payload.name, event.payload.autoRevert);
-  });
-  unlistenMotion = await listen<string>("avatar-motion", (event) => {
-    if (event.payload) void playback.applyMotion(event.payload);
+  unlistenExpression = await listen<{ name: string; autoRevert: boolean; taskId?: string }>(
+    "avatar-expression",
+    (event) => {
+      playback.applyExpression(event.payload.name, event.payload.autoRevert);
+    },
+  );
+  unlistenMotion = await listen<string | { group: string; taskId?: string }>("avatar-motion", (event) => {
+    const group = typeof event.payload === "string" ? event.payload : event.payload.group;
+    if (group) void playback.applyMotion(group);
   });
 }
 
