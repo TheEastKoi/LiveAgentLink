@@ -6,6 +6,7 @@ src-tauri/gen/schemas/
 .DS_Store
 Thumbs.db
 .reference/
+.tmp/
 live2D/*/psd/
 *.log
 .dev/
