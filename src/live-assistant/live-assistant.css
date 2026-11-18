@@ -278,10 +278,14 @@
   margin-bottom: 0;
 }
 .persona-extras {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   margin-top: 14px;
+}
+.persona-extra-item .el-input-number,
+.persona-extra-item .el-select {
+  width: 100%;
 }
 .persona-extra-item .form-label {
   margin-bottom: 4px;
