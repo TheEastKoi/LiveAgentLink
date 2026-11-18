@@ -201,13 +201,21 @@ export interface QueueTask {
   tokens: number;
 }
 
+/** 简易日志：终态任务即删，只留一行可核对的结果/原因 */
+export interface QueueLogEntry {
+  at: number;
+  /** completed | failed | cancelled | dropped | note */
+  kind: string;
+  line: string;
+}
+
 export interface ReplyQueueSnapshot {
   paused: boolean;
   current?: QueueTask | null;
   /** 已排序：ready → generating → queued，前端不做二次排序 */
   waiting: QueueTask[];
-  /** 终态历史，最新在前，有界 */
-  history: QueueTask[];
+  /** 简易日志，最新在前，有界（终态任务本体已删除，不占内存） */
+  log: QueueLogEntry[];
   capacity: number;
   totalCount: number;
   countsByPriority: [TaskPriority, number][];
@@ -238,7 +246,8 @@ export interface OutputTimeouts {
 
 export interface ReplyQueueSettings {
   capacity: number;
-  historyLen: number;
+  /** 简易日志保留条数（终态任务本体即删） */
+  logLen: number;
   perUserWaitingLimit: number;
   mergeSameUserChat: boolean;
   perUserOverflow: "supersede_oldest" | "reject_new";

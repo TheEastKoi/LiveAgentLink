@@ -198,6 +198,16 @@ pub struct DropDisposition {
     pub dropped_at: i64,
 }
 
+/// 简易日志：终态任务即删，只在日志里留一行可核对的结果/原因（右侧日志栏展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueLogEntry {
+    pub at: i64,
+    /// completed | failed | cancelled | dropped | note
+    pub kind: String,
+    pub line: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputRecord {
@@ -431,7 +441,9 @@ impl OutputTimeouts {
 #[serde(default, rename_all = "camelCase")]
 pub struct ReplyQueueSettings {
     pub capacity: usize,
-    pub history_len: usize,
+    /// 简易日志保留条数（终态任务本体即删，不占内存）
+    #[serde(alias = "historyLen")]
+    pub log_len: usize,
     pub per_user_waiting_limit: usize,
     /// 同一观众连续普通弹幕是否以新任务取代尚未生成的旧任务。
     pub merge_same_user_chat: bool,
@@ -447,7 +459,7 @@ impl Default for ReplyQueueSettings {
     fn default() -> Self {
         Self {
             capacity: 50,
-            history_len: 100,
+            log_len: 50,
             per_user_waiting_limit: 3,
             merge_same_user_chat: true,
             per_user_overflow: PerUserOverflow::SupersedeOldest,
@@ -465,7 +477,8 @@ pub struct ReplyQueueSnapshot {
     pub paused: bool,
     pub current: Option<QueueTask>,
     pub waiting: Vec<QueueTask>,
-    pub history: Vec<QueueTask>,
+    /// 简易日志，最新在前，有界（终态任务本体已删除，不占内存）
+    pub log: Vec<QueueLogEntry>,
     pub capacity: usize,
     pub total_count: usize,
     pub counts_by_priority: Vec<(TaskPriority, usize)>,
@@ -480,8 +493,8 @@ struct QueueInner {
     live_ended: bool,
     current: Option<QueueTask>,
     waiting: Vec<QueueTask>,
-    /// 新任务在前。
-    history: VecDeque<QueueTask>,
+    /// 简易日志，新条目在前。
+    log: VecDeque<QueueLogEntry>,
     seen_keys: HashSet<String>,
     day_key: String,
     today_completed: usize,
@@ -529,6 +542,7 @@ impl ReplyQueue {
         task.finished_at = task.finished_at.or(Some(now));
     }
 
+    /// 终态落账：统计今日数量，写一行简易日志，任务本体直接删除不占内存。
     fn push_history(inner: &mut QueueInner, settings: &ReplyQueueSettings, task: QueueTask) {
         if !task.status.is_terminal() {
             return;
@@ -538,9 +552,77 @@ impl ReplyQueue {
             TaskStatus::Dropped => inner.today_dropped += 1,
             _ => {}
         }
-        inner.history.push_front(task);
-        while inner.history.len() > settings.history_len {
-            inner.history.pop_back();
+        let (kind, line) = Self::terminal_log_line(&task);
+        inner.log.push_front(QueueLogEntry {
+            at: task.finished_at.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_default()
+            }),
+            kind: kind.to_owned(),
+            line,
+        });
+        while inner.log.len() > settings.log_len.max(1) {
+            inner.log.pop_back();
+        }
+    }
+
+    /// 从终态任务生成一行可核对的日志（来源/对象/结果或丢弃原因）。
+    fn terminal_log_line(task: &QueueTask) -> (&'static str, String) {
+        let source = format!("{:?}", task.source);
+        let target = task
+            .targets
+            .first()
+            .map(|target| target.nickname_snapshot.as_str())
+            .unwrap_or("直播间");
+        match task.status {
+            TaskStatus::Completed => {
+                let text = task.text.clone().unwrap_or_default();
+                let text: String = text.chars().take(24).collect();
+                ("completed", format!("[{source}] {target}：{text} · 完成"))
+            }
+            TaskStatus::Failed => {
+                let error = task.last_error.clone().unwrap_or_default();
+                let text: String = task
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(24)
+                    .collect();
+                (
+                    "failed",
+                    format!("[{source}] {target}：{text} · 失败：{error}"),
+                )
+            }
+            TaskStatus::Cancelled => {
+                let detail = task.cancel_detail.clone().unwrap_or_default();
+                let text: String = task
+                    .text
+                    .clone()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(24)
+                    .collect();
+                if detail.is_empty() {
+                    ("cancelled", format!("[{source}] {target}：{text} · 已取消"))
+                } else {
+                    (
+                        "cancelled",
+                        format!("[{source}] {target}：{text} · 已取消（{detail}）"),
+                    )
+                }
+            }
+            TaskStatus::Dropped => {
+                let reason = task
+                    .disposition
+                    .as_ref()
+                    .map(|d| format!("{:?}：{}", d.reason, d.detail))
+                    .unwrap_or_else(|| "已丢弃".to_owned());
+                ("dropped", format!("[{source}] {target} · 丢弃：{reason}"))
+            }
+            _ => ("note", format!("[{source}] {target}")),
         }
     }
 
@@ -935,21 +1017,21 @@ impl ReplyQueue {
                 }
             }
         }
-        // 迟到结果：任务已不在等待列表（被取消/丢弃/容量淘汰）。
-        if let Some(task) = inner.history.iter_mut().find(|t| t.task_id == task_id) {
-            let note = match &result {
-                Ok(output) => format!(
-                    "迟到的 AI 结果已忽略（任务已终态）：{}",
-                    output.text.chars().take(40).collect::<String>()
-                ),
-                Err(error) => format!("迟到的 AI 失败已忽略（任务已终态）：{error}"),
-            };
-            let merged = match task.last_error.take() {
-                Some(existing) => format!("{existing}；{note}"),
-                None => note,
-            };
-            task.last_error = Some(merged);
-            return Some(task.clone());
+        // 迟到结果：任务已终态删除，只记一行日志，绝不复活或触发输出。
+        let note = match &result {
+            Ok(output) => format!(
+                "迟到的 AI 结果已忽略（任务已终态）：{}",
+                output.text.chars().take(40).collect::<String>()
+            ),
+            Err(error) => format!("迟到的 AI 失败已忽略（任务已终态）：{error}"),
+        };
+        inner.log.push_front(QueueLogEntry {
+            at: now,
+            kind: "note".to_owned(),
+            line: format!("[迟到] {note}"),
+        });
+        while inner.log.len() > settings.log_len.max(1) {
+            inner.log.pop_back();
         }
         None
     }
@@ -1290,7 +1372,7 @@ impl ReplyQueue {
             paused: inner.paused,
             current: inner.current.clone(),
             waiting,
-            history: inner.history.iter().cloned().collect(),
+            log: inner.log.iter().cloned().collect(),
             capacity: settings.capacity,
             total_count: inner.waiting.len(),
             counts_by_priority: counts,
@@ -1387,8 +1469,8 @@ mod tests {
         task
     }
 
-    fn history(queue: &ReplyQueue) -> Vec<QueueTask> {
-        queue.snapshot(BASE).history
+    fn log(queue: &ReplyQueue) -> Vec<QueueLogEntry> {
+        queue.snapshot(BASE).log
     }
 
     #[test]
@@ -1470,9 +1552,9 @@ mod tests {
             .expect("failed task");
         assert_eq!(failed.status, TaskStatus::Failed);
         assert_eq!(failed.last_error.as_deref(), Some("AI 服务超时"));
-        assert!(history(&queue)
+        assert!(log(&queue)
             .iter()
-            .any(|t| t.task_id == task.task_id && t.status == TaskStatus::Failed));
+            .any(|e| e.kind == "failed" && e.line.contains("AI 服务超时")));
     }
 
     #[test]
@@ -1481,7 +1563,7 @@ mod tests {
         let task = queue.enqueue(chat("u1"), BASE).task;
         queue.next_for_generation(BASE + 1);
         queue.cancel_task(&task.task_id, "主播取消".to_owned(), BASE + 2);
-        let late = queue
+        assert!(queue
             .complete_generation(
                 &task.task_id,
                 Ok(GenerationOutput {
@@ -1491,13 +1573,10 @@ mod tests {
                 }),
                 BASE + 3,
             )
-            .expect("late note");
-        assert_eq!(late.status, TaskStatus::Cancelled);
-        assert!(late
-            .last_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("迟到"));
+            .is_none());
+        assert!(log(&queue)
+            .iter()
+            .any(|e| e.line.contains("迟到的 AI 结果已忽略")));
         assert!(
             queue
                 .snapshot(BASE + 4)
@@ -1513,9 +1592,11 @@ mod tests {
         let queue = ReplyQueue::default();
         let old = queue.enqueue(chat("u1"), BASE).task;
         queue.enqueue(chat("u2"), BASE + 1);
-        let new = queue.enqueue(chat("u1"), BASE + 2).task;
+        let outcome = queue.enqueue(chat("u1"), BASE + 2);
+        let new = outcome.task.clone();
         assert!(new.accepted_status_queued());
-        let dropped = history(&queue)
+        let dropped = outcome
+            .displaced
             .iter()
             .find(|t| t.task_id == old.task_id)
             .cloned()
@@ -1543,7 +1624,7 @@ mod tests {
         let like_old = queue
             .enqueue(new_task(TaskSource::Like, "u1", None), BASE + 1)
             .task;
-        let _new_chat = queue.enqueue(chat("u1"), BASE + 2);
+        let outcome = queue.enqueue(chat("u1"), BASE + 2);
         let snapshot = queue.snapshot(BASE + 3);
         assert!(snapshot
             .waiting
@@ -1553,9 +1634,10 @@ mod tests {
             .waiting
             .iter()
             .any(|t| t.task_id == like_old.task_id));
-        assert!(!history(&queue)
-            .iter()
-            .any(|t| t.task_id == ready_old.task_id));
+        assert!(
+            outcome.displaced.is_empty(),
+            "就绪任务与其他来源不被同人取代"
+        );
     }
 
     #[test]
@@ -1568,7 +1650,8 @@ mod tests {
         let queue = ReplyQueue::new(settings);
         let a = queue.enqueue(chat("u1"), BASE).task;
         queue.enqueue(chat("u1"), BASE + 1);
-        let c = queue.enqueue(chat("u1"), BASE + 2).task;
+        let outcome = queue.enqueue(chat("u1"), BASE + 2);
+        let c = outcome.task.clone();
         let snapshot = queue.snapshot(BASE + 3);
         assert_eq!(
             snapshot
@@ -1582,7 +1665,8 @@ mod tests {
                 .count(),
             2
         );
-        let dropped = history(&queue)
+        let dropped = outcome
+            .displaced
             .into_iter()
             .find(|t| t.task_id == a.task_id)
             .expect("oldest dropped");
@@ -1629,9 +1713,11 @@ mod tests {
         let like_task = queue
             .enqueue(new_task(TaskSource::Like, "u2", None), BASE + 1)
             .task;
-        let host = queue.enqueue(ready_host("主播"), BASE + 2).task;
+        let outcome = queue.enqueue(ready_host("主播"), BASE + 2);
+        let host = outcome.task.clone();
         assert_eq!(host.priority, TaskPriority::P0);
-        let dropped = history(&queue)
+        let dropped = outcome
+            .displaced
             .iter()
             .find(|t| t.task_id == warmup.task_id)
             .cloned()
@@ -1690,19 +1776,23 @@ mod tests {
         assert_eq!(picked.task_id, chat_task.task_id);
         let host = queue.enqueue(ready_host("主播"), BASE + 2).task;
         assert_eq!(host.status, TaskStatus::Ready);
-        let late = queue
-            .complete_generation(
-                &chat_task.task_id,
-                Ok(GenerationOutput {
-                    text: "迟到".to_owned(),
-                    tokens: 3,
-                    performance: None,
-                }),
-                BASE + 3,
-            )
-            .expect("late recorded");
-        assert_eq!(late.status, TaskStatus::Dropped);
-        assert_ne!(late.status, TaskStatus::Ready);
+        assert!(
+            queue
+                .complete_generation(
+                    &chat_task.task_id,
+                    Ok(GenerationOutput {
+                        text: "迟到".to_owned(),
+                        tokens: 3,
+                        performance: None,
+                    }),
+                    BASE + 3,
+                )
+                .is_none(),
+            "被容量淘汰的任务收到迟到结果只记日志"
+        );
+        assert!(log(&queue)
+            .iter()
+            .any(|e| e.line.contains("迟到的 AI 结果已忽略")));
         let snapshot = queue.snapshot(BASE + 4);
         assert!(
             snapshot
@@ -1729,7 +1819,10 @@ mod tests {
             DropReason::DuplicateEvent
         );
         assert!(!outcome.task.task_id.is_empty());
-        let history = history(&queue);
+        assert!(
+            outcome.displaced.is_empty(),
+            "重复事件直接拒绝，不挤占既有任务"
+        );
         assert!(
             queue
                 .snapshot(BASE + 2)
@@ -1738,7 +1831,10 @@ mod tests {
                 .any(|t| t.task_id == accepted.task_id),
             "被接受的任务留在等待列表"
         );
-        assert!(history.iter().any(|t| t.task_id == outcome.task.task_id));
+        assert!(
+            log(&queue).iter().any(|e| e.kind == "dropped"),
+            "丢弃原因落简易日志"
+        );
     }
 
     #[test]
@@ -1752,19 +1848,20 @@ mod tests {
         };
         let queue = ReplyQueue::new(settings);
         let task = queue.enqueue(chat("u1"), BASE).task;
-        assert!(
-            queue.claim_next_ready(BASE + 5_000).is_none(),
-            "已过期任务不得被分发"
-        );
-        let expired = history(&queue)
-            .iter()
+        let expired = queue
+            .expire_waiting(BASE + 5_000)
+            .into_iter()
             .find(|t| t.task_id == task.task_id)
-            .cloned()
-            .expect("expired in history");
+            .expect("expired returned");
         assert_eq!(expired.status, TaskStatus::Dropped);
         assert_eq!(
             expired.disposition.as_ref().unwrap().reason,
             DropReason::Expired
+        );
+        assert!(log(&queue).iter().any(|e| e.kind == "dropped"));
+        assert!(
+            queue.claim_next_ready(BASE + 5_001).is_none(),
+            "已过期任务不得被分发"
         );
     }
 
@@ -1774,8 +1871,9 @@ mod tests {
         let warmup_a = queue
             .enqueue(new_task(TaskSource::Warmup, "", None), BASE)
             .task;
-        let _chat = queue.enqueue(chat("u1"), BASE + 1);
-        let dropped_a = history(&queue)
+        let chat_outcome = queue.enqueue(chat("u1"), BASE + 1);
+        let dropped_a = chat_outcome
+            .displaced
             .iter()
             .find(|t| t.task_id == warmup_a.task_id)
             .cloned()
@@ -1921,13 +2019,11 @@ mod tests {
             .expect("finalized");
         assert_eq!(done.status, TaskStatus::Completed);
         assert!(done.finished_at.is_some());
-        assert_eq!(
-            history(&queue)
+        assert!(
+            log(&queue)
                 .iter()
-                .find(|t| t.task_id == host.task_id)
-                .unwrap()
-                .status,
-            TaskStatus::Completed
+                .any(|e| e.kind == "completed" && e.line.contains("主播原文")),
+            "完成结果落简易日志"
         );
     }
 
@@ -2083,7 +2179,7 @@ mod tests {
     #[test]
     fn history_is_bounded() {
         let settings = ReplyQueueSettings {
-            history_len: 5,
+            log_len: 5,
             ..ReplyQueueSettings::default()
         };
         let queue = ReplyQueue::new(settings);
@@ -2095,12 +2191,8 @@ mod tests {
             queue.stop_current("test".to_owned(), BASE + index + 2);
             assert!(!task.task_id.is_empty());
         }
-        assert_eq!(history(&queue).len(), 5);
-        assert_eq!(
-            history(&queue).first().unwrap().text.as_deref(),
-            Some("T7"),
-            "最新在前"
-        );
+        assert_eq!(log(&queue).len(), 5);
+        assert!(log(&queue).first().unwrap().line.contains("T7"), "最新在前");
     }
 
     #[test]

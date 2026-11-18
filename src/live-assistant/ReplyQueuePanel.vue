@@ -77,13 +77,13 @@ async function submitHostMessage(): Promise<void> {
   }
   hostBusy.value = true;
   try {
+    refreshCatalog();
     const outputPolicy: OutputPolicy = {
       publicScreen: hostPublic.value,
       subtitle: hostSubtitle.value,
       tts: hostTts.value,
       avatar: hostAvatar.value,
     };
-    refreshCatalog();
     const performance =
       hostPerformance.value === "manual"
         ? {
@@ -184,9 +184,6 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
   dropped: "已丢弃",
 };
 
-const priorityRank = (priority: TaskPriority): number =>
-  ({ P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 })[priority];
-
 function waitMs(task: QueueTask): number {
   return Math.max(0, Date.now() - task.createdAt);
 }
@@ -203,28 +200,6 @@ function targetLabel(task: QueueTask): string {
   return `${task.targets[0].nicknameSnapshot} 等 ${task.targets.length} 人`;
 }
 
-function outcomeText(task: QueueTask): string {
-  if (task.status === "dropped") {
-    const disposition = task.disposition;
-    return disposition ? `丢弃：${disposition.detail}` : "已丢弃";
-  }
-  if (task.status === "cancelled") {
-    return task.cancelDetail || "已取消";
-  }
-  if (task.status === "failed") {
-    return task.lastError || "失败";
-  }
-  const failedOutputs = task.outputs.filter((record) => record.status === "failed");
-  if (failedOutputs.length) {
-    return failedOutputs.map((record) => `${record.output} 路失败：${record.detail}`).join("；");
-  }
-  const skipped = task.outputs.filter((record) => record.status === "skipped");
-  if (skipped.length && task.status === "completed") {
-    return skipped.map((record) => `${record.output} 路跳过：${record.detail}`).join("；");
-  }
-  return "";
-}
-
 function textStateLabel(task: QueueTask): string {
   if (task.text) return task.text;
   if (task.status === "generating") return "生成中…";
@@ -234,20 +209,11 @@ function textStateLabel(task: QueueTask): string {
 
 const current = computed(() => snapshot.value?.current ?? null);
 const waiting = computed(() => snapshot.value?.waiting ?? []);
-const history = computed(() => snapshot.value?.history ?? []);
+const logEntries = computed(() => snapshot.value?.log ?? []);
 const paused = computed(() => snapshot.value?.paused ?? false);
 const capacity = computed(() => snapshot.value?.capacity ?? 0);
 const todayCompleted = computed(() => snapshot.value?.todayCompleted ?? 0);
 const todayDropped = computed(() => snapshot.value?.todayDropped ?? 0);
-
-const historyFilter = ref<"all" | TaskStatus>("all");
-const filteredHistory = computed(() =>
-  historyFilter.value === "all" ? history.value : history.value.filter((task) => task.status === historyFilter.value),
-);
-
-function taskRowClass(task: QueueTask): string {
-  return `source-${task.source}`;
-}
 
 // el-table 作用域插槽行数据是 any：用助手函数收口索引，避免隐式 any 索引
 function srcLabel(task: QueueTask): string {
@@ -256,130 +222,136 @@ function srcLabel(task: QueueTask): string {
 function statusLabel(task: QueueTask): string {
   return STATUS_LABELS[task.status] ?? task.status;
 }
+function logKindLabel(kind: string): string {
+  return (
+    { completed: "完成", failed: "失败", cancelled: "取消", dropped: "丢弃", note: "记录" }[kind] ??
+    kind
+  );
+}
 </script>
 
 <template>
   <div class="queue-panel">
-    <section class="panel host-panel">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">主播互动</h2>
-          <p class="panel-subtitle">正文按原文入队，不被 AI 改写；默认“下一条”，当前播放不被打断</p>
+    <div class="queue-main">
+      <section class="panel host-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">主播互动</h2>
+          </div>
+          <div class="panel-heading-actions">
+            <el-button @click="stopCurrent">停止当前播放</el-button>
+            <el-button type="primary" :loading="hostBusy" @click="submitHostMessage">插入发言</el-button>
+          </div>
         </div>
-        <div class="panel-heading-actions">
-          <el-button @click="stopCurrent">停止当前播放</el-button>
-          <el-button type="primary" :loading="hostBusy" @click="submitHostMessage">插入发言</el-button>
-        </div>
-      </div>
-      <div class="panel-body">
-        <el-input
-          v-model="hostText"
-          type="textarea"
-          :rows="3"
-          maxlength="500"
-          show-word-limit
-          placeholder="输入要插入的发言内容，例如：感谢大家的陪伴，马上开始抽奖～"
-          @keydown.ctrl.enter="submitHostMessage"
-        />
-        <div class="host-options">
-          <label class="form-label">插入位置</label>
-          <el-radio-group v-model="hostInsertMode" size="small"><el-radio-button value="next">下一条</el-radio-button></el-radio-group>
-          <label class="form-label">输出</label>
-          <el-checkbox v-model="hostSubtitle">字幕</el-checkbox>
-          <el-checkbox v-model="hostTts">TTS / 口型</el-checkbox>
-          <el-checkbox v-model="hostAvatar">Live2D 表演</el-checkbox>
-          <el-checkbox v-model="hostPublic">公屏发送（默认关闭）</el-checkbox>
-          <label class="form-label">表演</label>
-          <el-select v-model="hostPerformance" size="small" style="width: 150px" @focus="refreshCatalog">
-            <el-option value="none" label="不表演" />
-            <el-option value="manual" label="手动选择表情/动作" />
-            <el-option value="ai_match" label="AI 仅匹配表演（正文不变）" />
-          </el-select>
-          <template v-if="hostPerformance === 'manual'">
-            <el-select v-model="hostManualExpression" size="small" style="width: 130px" clearable placeholder="表情（可选）" @focus="refreshCatalog">
-              <el-option v-for="name in catalog.expressions" :key="name" :label="name" :value="name" />
+        <div class="panel-body">
+          <el-input
+            v-model="hostText"
+            type="textarea"
+            :rows="3"
+            maxlength="500"
+            show-word-limit
+            placeholder="输入要插入的发言内容，例如：感谢大家的陪伴，马上开始抽奖～"
+            @keydown.ctrl.enter="submitHostMessage"
+          />
+          <div class="host-options">
+            <label class="form-label">插入位置</label>
+            <el-radio-group v-model="hostInsertMode" size="small"><el-radio-button value="next">下一条</el-radio-button></el-radio-group>
+            <label class="form-label">输出</label>
+            <el-checkbox v-model="hostSubtitle">字幕</el-checkbox>
+            <el-checkbox v-model="hostTts">TTS / 口型</el-checkbox>
+            <el-checkbox v-model="hostAvatar">Live2D 表演</el-checkbox>
+            <el-checkbox v-model="hostPublic">公屏发送（默认关闭）</el-checkbox>
+            <label class="form-label">表演</label>
+            <el-select v-model="hostPerformance" size="small" style="width: 150px" @focus="refreshCatalog">
+              <el-option value="none" label="不表演" />
+              <el-option value="manual" label="手动选择表情/动作" />
+              <el-option value="ai_match" label="AI 仅匹配表演（正文不变）" />
             </el-select>
-            <el-select v-model="hostManualMotion" size="small" style="width: 130px" clearable placeholder="动作（可选）" @focus="refreshCatalog">
-              <el-option v-for="name in catalog.motions" :key="name" :label="name" :value="name" />
-            </el-select>
-          </template>
+            <template v-if="hostPerformance === 'manual'">
+              <el-select v-model="hostManualExpression" size="small" style="width: 130px" clearable placeholder="表情（可选）" @focus="refreshCatalog">
+                <el-option v-for="name in catalog.expressions" :key="name" :label="name" :value="name" />
+              </el-select>
+              <el-select v-model="hostManualMotion" size="small" style="width: 130px" clearable placeholder="动作（可选）" @focus="refreshCatalog">
+                <el-option v-for="name in catalog.motions" :key="name" :label="name" :value="name" />
+              </el-select>
+            </template>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="panel queue-list-panel">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">统一回复队列</h2>
-          <p class="panel-subtitle">
-            等待 {{ snapshot?.totalCount ?? 0 }} / 容量 {{ capacity }} · 今日完成 {{ todayCompleted }} · 今日丢弃 {{ todayDropped }}
-            <template v-if="snapshot"> · <template v-for="[priority, count] in snapshot.countsByPriority" :key="priority"><span v-if="count" class="priority-chip">{{ priority }}×{{ count }}</span></template></template>
-          </p>
+      <section class="panel queue-list-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">统一回复队列</h2>
+            <p class="panel-subtitle">
+              等待 {{ snapshot?.totalCount ?? 0 }} / 容量 {{ capacity }} · 今日完成 {{ todayCompleted }} · 今日丢弃 {{ todayDropped }}
+            </p>
+          </div>
+          <div class="panel-heading-actions">
+            <el-button size="small" :type="paused ? 'success' : 'warning'" plain @click="togglePaused">{{ paused ? "恢复队列" : "暂停队列" }}</el-button>
+            <el-button size="small" plain :disabled="!waiting.length" @click="clearPending">清空等待</el-button>
+          </div>
         </div>
-        <div class="panel-heading-actions">
-          <el-button size="small" :type="paused ? 'success' : 'warning'" plain @click="togglePaused">{{ paused ? "恢复队列" : "暂停队列" }}</el-button>
-          <el-button size="small" plain :disabled="!waiting.length" @click="clearPending">清空等待</el-button>
+        <div v-if="current" class="queue-current" :class="`status-${current.status}`">
+          <span class="queue-current-badge">正在输出</span>
+          <span class="priority-chip">{{ current.priority }}</span>
+          <span class="source-chip">{{ srcLabel(current) }}</span>
+          <span class="queue-target">{{ targetLabel(current) }}</span>
+          <span class="queue-text">{{ current.text || "（无正文）" }}</span>
+          <span class="queue-status">{{ statusLabel(current) }}</span>
         </div>
-      </div>
-      <div v-if="current" class="queue-current" :class="`status-${current.status}`">
-        <span class="queue-current-badge">正在输出</span>
-        <span class="priority-chip">{{ current.priority }}</span>
-        <span class="source-chip">{{ SOURCE_LABELS[current.source] }}</span>
-        <span class="queue-target">{{ targetLabel(current) }}</span>
-        <span class="queue-text">{{ current.text || "（无正文）" }}</span>
-        <span class="queue-status">{{ STATUS_LABELS[current.status] }}</span>
-      </div>
-      <div v-else class="queue-current empty"><span class="queue-current-badge idle">空闲</span><span class="queue-text muted">没有正在输出的任务</span></div>
-      <el-table :data="waiting" size="small" class="queue-table" empty-text="等待队列为空">
-        <el-table-column label="#" width="46" type="index" />
-        <el-table-column label="优先级" width="72"><template #default="{ row }"><span class="priority-chip">{{ row.priority }}</span></template></el-table-column>
-        <el-table-column label="来源" width="72"><template #default="{ row }"><span class="source-chip" :class="taskRowClass(row)">{{ srcLabel(row) }}</span></template></el-table-column>
-        <el-table-column label="回复对象" min-width="110"><template #default="{ row }">{{ targetLabel(row) }}</template></el-table-column>
-        <el-table-column label="触发内容" min-width="140" show-overflow-tooltip><template #default="{ row }">{{ row.triggerText || "—" }}</template></el-table-column>
-        <el-table-column label="回复内容" min-width="180" show-overflow-tooltip><template #default="{ row }"><span :class="{ muted: !row.text }">{{ textStateLabel(row) }}</span></template></el-table-column>
-        <el-table-column label="状态" width="96"><template #default="{ row }"><span class="status-chip" :class="`status-${row.status}`">{{ statusLabel(row) }}</span></template></el-table-column>
-        <el-table-column label="已等待" width="90"><template #default="{ row }">{{ fmtDuration(waitMs(row)) }}</template></el-table-column>
-        <el-table-column label="Token" width="76"><template #default="{ row }">{{ row.tokens || "—" }}</template></el-table-column>
-        <el-table-column label="取舍说明" min-width="150" show-overflow-tooltip><template #default="{ row }"><span class="muted">{{ outcomeText(row) || "—" }}</span></template></el-table-column>
-        <el-table-column width="70" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="cancelTask(row)">取消</el-button></template></el-table-column>
-      </el-table>
-    </section>
+        <div v-else class="queue-current empty"><span class="queue-current-badge idle">空闲</span><span class="queue-text muted">没有正在输出的任务</span></div>
+        <div class="queue-table-wrap">
+          <el-table :data="waiting" size="small" class="queue-table" empty-text="等待队列为空">
+            <el-table-column label="#" width="46" type="index" />
+            <el-table-column label="优先级" width="72"><template #default="{ row }"><span class="priority-chip">{{ row.priority }}</span></template></el-table-column>
+            <el-table-column label="来源" width="72"><template #default="{ row }"><span class="source-chip">{{ srcLabel(row) }}</span></template></el-table-column>
+            <el-table-column label="回复对象" min-width="100"><template #default="{ row }">{{ targetLabel(row) }}</template></el-table-column>
+            <el-table-column label="触发内容" min-width="130" show-overflow-tooltip><template #default="{ row }">{{ row.triggerText || "—" }}</template></el-table-column>
+            <el-table-column label="回复内容" min-width="170" show-overflow-tooltip><template #default="{ row }"><span :class="{ muted: !row.text }">{{ textStateLabel(row) }}</span></template></el-table-column>
+            <el-table-column label="状态" width="96"><template #default="{ row }"><span class="status-chip" :class="`status-${row.status}`">{{ statusLabel(row) }}</span></template></el-table-column>
+            <el-table-column label="已等待" width="86"><template #default="{ row }">{{ fmtDuration(waitMs(row)) }}</template></el-table-column>
+            <el-table-column label="Token" width="70"><template #default="{ row }">{{ row.tokens || "—" }}</template></el-table-column>
+            <el-table-column width="66" align="center"><template #default="{ row }"><el-button text type="danger" size="small" @click="cancelTask(row)">取消</el-button></template></el-table-column>
+          </el-table>
+        </div>
+      </section>
+    </div>
 
-    <section class="panel queue-history-panel">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">完成 / 丢弃历史</h2>
-          <p class="panel-subtitle">逐条保留终态与原因，便于核对取舍</p>
+    <aside class="queue-side">
+      <section class="panel log-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">简易日志</h2>
+            <p class="panel-subtitle">完成 / 丢弃即删，只留一行结果</p>
+          </div>
+          <span class="soft-badge">{{ logEntries.length }} 条</span>
         </div>
-        <el-select v-model="historyFilter" size="small" style="width: 140px">
-          <el-option value="all" label="全部终态" />
-          <el-option value="completed" label="已完成" />
-          <el-option value="failed" label="失败" />
-          <el-option value="cancelled" label="已取消" />
-          <el-option value="dropped" label="已丢弃" />
-        </el-select>
-      </div>
-      <div class="queue-history">
-        <div v-for="task in filteredHistory" :key="task.taskId" class="queue-history-row" :class="`status-${task.status}`">
-          <span class="queue-time">{{ fmtClock(task.createdAt) }}</span>
-          <span class="priority-chip">{{ task.priority }}</span>
-          <span class="source-chip">{{ SOURCE_LABELS[task.source] }}</span>
-          <span class="queue-target">{{ targetLabel(task) }}</span>
-          <span class="queue-text">{{ task.text || task.triggerText || "—" }}</span>
-          <span class="status-chip" :class="`status-${task.status}`">{{ STATUS_LABELS[task.status] }}</span>
-          <span class="queue-outcome muted">{{ outcomeText(task) }}</span>
+        <div class="queue-log">
+          <div v-for="(entry, index) in logEntries" :key="`${entry.at}-${index}`" class="queue-log-row" :class="`log-${entry.kind}`">
+            <span class="queue-time">{{ fmtClock(entry.at) }}</span>
+            <span class="log-kind">{{ logKindLabel(entry.kind) }}</span>
+            <span class="queue-log-line">{{ entry.line }}</span>
+          </div>
+          <div v-if="!logEntries.length" class="assistant-empty compact">暂无日志</div>
         </div>
-        <div v-if="!filteredHistory.length" class="assistant-empty compact">暂无历史记录</div>
-      </div>
-    </section>
+      </section>
+    </aside>
   </div>
 </template>
 
 <style scoped>
 .queue-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 14px;
+  align-items: start;
+}
+.queue-main {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
 }
 .host-options {
   display: flex;
@@ -411,6 +383,7 @@ function statusLabel(task: QueueTask): string {
   border-radius: 999px;
   background: #409eff;
   color: #fff;
+  flex-shrink: 0;
 }
 .queue-current-badge.idle {
   background: #909399;
@@ -422,6 +395,7 @@ function statusLabel(task: QueueTask): string {
   border-radius: 4px;
   background: rgba(103, 194, 58, 0.15);
   color: #67c23a;
+  flex-shrink: 0;
 }
 .source-chip {
   font-size: 12px;
@@ -429,6 +403,7 @@ function statusLabel(task: QueueTask): string {
   border-radius: 4px;
   background: rgba(144, 147, 153, 0.15);
   color: #606266;
+  flex-shrink: 0;
 }
 .queue-target {
   font-weight: 600;
@@ -439,10 +414,12 @@ function statusLabel(task: QueueTask): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 .queue-status {
   font-size: 12px;
   color: #409eff;
+  flex-shrink: 0;
 }
 .status-chip {
   font-size: 12px;
@@ -464,31 +441,61 @@ function statusLabel(task: QueueTask): string {
   background: rgba(103, 194, 58, 0.15);
   color: #67c23a;
 }
-.queue-history {
+/* 固定高度区域：内部滚动，页面不无限延伸 */
+.queue-table-wrap {
+  max-height: 380px;
+  overflow-y: auto;
+}
+.queue-side {
+  position: sticky;
+  top: 0;
+}
+.queue-log {
+  height: 560px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 320px;
-  overflow-y: auto;
 }
-.queue-history-row {
+.queue-log-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  gap: 8px;
   padding: 6px 10px;
   border-radius: 6px;
   background: rgba(128, 128, 128, 0.05);
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .queue-time {
   color: #909399;
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
-.queue-outcome {
-  max-width: 320px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.log-kind {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(64, 158, 255, 0.12);
+  color: #409eff;
+}
+.log-completed .log-kind {
+  background: rgba(103, 194, 58, 0.15);
+  color: #67c23a;
+}
+.log-failed .log-kind,
+.log-dropped .log-kind {
+  background: rgba(245, 108, 108, 0.12);
+  color: #f56c6c;
+}
+.log-cancelled .log-kind {
+  background: rgba(230, 162, 60, 0.14);
+  color: #e6a23c;
+}
+.queue-log-line {
+  flex: 1;
+  min-width: 0;
 }
 .muted {
   color: #a0a4ab;

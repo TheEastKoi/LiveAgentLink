@@ -930,7 +930,7 @@ mod tests {
             .expect("generation started");
         std::thread::sleep(Duration::from_millis(100));
         // AI 等待期间主播任务入队即分发
-        let host = queue.enqueue(host_task("主播插话"), base_now() + 1).task;
+        let _host = queue.enqueue(host_task("主播插话"), base_now() + 1).task;
         interaction.kick_dispatch();
         let tts = io
             .wait_for_event("assistant-tts", 3000)
@@ -940,9 +940,9 @@ mod tests {
             loop {
                 let snapshot = queue.snapshot(now_ms());
                 if snapshot
-                    .history
+                    .log
                     .iter()
-                    .any(|t| t.task_id == host.task_id && t.status == TaskStatus::Completed)
+                    .any(|e| e.kind == "completed" && e.line.contains("主播插话"))
                 {
                     break;
                 }
@@ -1015,25 +1015,23 @@ mod tests {
         interaction.start();
         generator.push_text(Ok("@小明 你好呀".to_owned()));
         generator.push_text(Ok("换个说法".to_owned()));
-        let chat = queue.enqueue(chat_task("u1"), base_now()).task;
+        let _chat = queue.enqueue(chat_task("u1"), base_now()).task;
         interaction.kick_generation();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let snapshot = queue.snapshot(now_ms());
-                let task = snapshot
-                    .waiting
+                if snapshot
+                    .log
                     .iter()
-                    .chain(snapshot.history.iter())
-                    .find(|t| t.task_id == chat.task_id && t.text.is_some());
-                if let Some(done) = task {
-                    assert_eq!(done.text.as_deref(), Some("换个说法"));
+                    .any(|e| e.kind == "completed" && e.line.contains("换个说法"))
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("retried and ready");
+        .expect("retried and completed");
         assert_eq!(generator.calls.load(AtomicOrdering::SeqCst), 2);
     }
 
@@ -1109,6 +1107,8 @@ mod tests {
     async fn host_ai_match_preserves_text_and_validates_whitelist() {
         let (interaction, queue, io, generator) = interaction_fixture(false);
         interaction.start();
+        // 暂停队列：分发被阻止，Ready 任务留在等待列表，便于稳定断言
+        queue.set_paused(true);
         io.json_mode.store(true, AtomicOrdering::SeqCst);
         *io.whitelist.lock().expect("whitelist lock") =
             Some((vec!["招手".to_owned()], vec!["微笑".to_owned()]));
@@ -1122,33 +1122,48 @@ mod tests {
                 .to_owned(),
         ));
         interaction.kick_generation();
-        // FakeIO 会立即回执，Ready 窗口可能短到轮询错过：直接等到终态再断言
-        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let snapshot = queue.snapshot(now_ms());
-                let task = snapshot
+                if let Some(done) = snapshot
                     .waiting
                     .iter()
-                    .chain(snapshot.history.iter())
-                    .find(|t| t.task_id == host.task_id)
-                    .cloned();
-                if let Some(done) = task.filter(|t| t.status.is_terminal()) {
+                    .find(|t| t.task_id == host.task_id && t.status == TaskStatus::Ready)
+                    .cloned()
+                {
                     return done;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("ai_match 任务到达终态");
-        assert_eq!(finished.status, TaskStatus::Completed);
-        assert_eq!(finished.text.as_deref(), Some("主播原文不变"), "正文不可变");
-        let performance = finished.performance.expect("表演已生成");
+        .expect("ai_match 任务就绪");
+        assert_eq!(ready.text.as_deref(), Some("主播原文不变"), "正文不可变");
+        let performance = ready.performance.expect("表演已生成");
         assert_eq!(performance.expression.as_deref(), Some("微笑"));
         assert_eq!(
             performance.motion.as_deref(),
             None,
             "白名单之外的动作名必须被剔除"
         );
+        // 恢复分发：任务完成即删，只在简易日志留一行
+        queue.set_paused(false);
+        interaction.kick_dispatch();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if queue
+                    .snapshot(now_ms())
+                    .log
+                    .iter()
+                    .any(|e| e.kind == "completed" && e.line.contains("主播原文不变"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("ai_match 任务完成并落日志");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1163,18 +1178,17 @@ mod tests {
             tts: false,
             avatar: false,
         };
-        let host = queue.enqueue(task, base_now()).task;
+        let _host = queue.enqueue(task, base_now()).task;
         interaction.kick_dispatch();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let snapshot = queue.snapshot(now_ms());
-                if let Some(done) = snapshot.history.iter().find(|t| t.task_id == host.task_id) {
-                    assert_eq!(done.status, TaskStatus::Failed);
-                    assert!(done
-                        .last_error
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains("公屏发送失败"));
+                if let Some(entry) = snapshot
+                    .log
+                    .iter()
+                    .find(|e| e.kind == "failed" && e.line.contains("公屏发送失败"))
+                {
+                    assert!(entry.line.contains("公屏发送失败"));
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
