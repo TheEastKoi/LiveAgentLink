@@ -323,6 +323,8 @@ export interface AssistantConfig {
   aiSystemPrompt: string;
   /** AI 互动总开关：关闭时不生成任何 AI 回复与主动暖场（顶部开关区控制） */
   interactionEnabled: boolean;
+  /** 公屏输出开关：开启后 AI 回复才发到聊天公屏；关闭时只上字幕插件与 TTS（默认关闭） */
+  aiPublicScreenEnabled: boolean;
   /** 各陪伴风格独立的主播人设与回复边界提示词（key=风格；缺省回落 aiSystemPrompt） */
   personaPrompts: Record<string, string>;
   /** 各陪伴风格的开场白/口头禅（每行一条） */
@@ -394,6 +396,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     aiModel: "deepseek-chat",
     aiSystemPrompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。",
     interactionEnabled: true,
+    aiPublicScreenEnabled: false,
     personaPrompts: {},
     personaCatchphrases: {},
     personaMaxChars: {},

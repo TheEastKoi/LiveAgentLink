@@ -297,6 +297,10 @@ pub struct AssistantConfig {
     /// （弹幕播报、点歌、游戏等功能性输出不受影响）
     #[serde(default = "default_interaction_enabled")]
     pub interaction_enabled: bool,
+    /// 公屏输出开关：开启后 AI 回复才发送到聊天公屏；默认关闭——回复只上
+    /// 字幕插件与 TTS，不影响 Live2D AI 字幕展示
+    #[serde(default)]
+    pub ai_public_screen_enabled: bool,
     pub ai_base_url: String,
     pub ai_model: String,
     pub ai_system_prompt: String,
@@ -394,6 +398,7 @@ impl Default for AssistantConfig {
             rules: Vec::new(),
             ai_enabled: true,
             interaction_enabled: true,
+            ai_public_screen_enabled: false,
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_model: "deepseek-chat".to_owned(),
             ai_system_prompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。".to_owned(),

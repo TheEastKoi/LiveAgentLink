@@ -46,6 +46,12 @@ test('场景默认 AI 生成要求与优先级形状', () => {
   assert.equal('replyMode' in rule, false);
 });
 
+test('AI 回复默认不发公屏，语音不受影响', () => {
+  const config = createDefaultAssistantConfig();
+  assert.equal(config.aiPublicScreenEnabled, false, '公屏输出默认关闭');
+  assert.equal(config.aiTtsEnabled, true, '语音不受公屏开关影响');
+});
+
 test('默认助手配置为迁移后形状：主动暖场与人格设定', () => {
   const config = createDefaultAssistantConfig();
   assert.equal(config.warmupEnabled, false);

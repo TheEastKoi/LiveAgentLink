@@ -947,9 +947,11 @@ fn submit_task(state: &AppState, new: NewTask) -> AssistantDispatch {
     }
 }
 
-fn voice_policy(tts_on: bool) -> OutputPolicy {
+/// 面向观众的 AI 回复输出策略：公屏发送由「公屏输出」开关控制（默认关闭——
+/// 回复只上字幕插件与 TTS）；字幕/TTS/表演不受公屏开关影响。
+fn voice_policy(config: &AssistantConfig, tts_on: bool) -> OutputPolicy {
     OutputPolicy {
-        public_screen: true,
+        public_screen: config.ai_public_screen_enabled,
         subtitle: true,
         tts: tts_on,
         avatar: true,
@@ -1018,7 +1020,7 @@ fn scene_hit_task(
         dispatch_context: DispatchContextSnapshot { tab_id, simulated },
         generation_context,
         text: None,
-        output_policy: voice_policy(config.ai_tts_enabled),
+        output_policy: voice_policy(config, config.ai_tts_enabled),
         host_insert_mode: None,
     }
 }
@@ -1207,7 +1209,7 @@ async fn tick_assistant(
                             },
                             generation_context,
                             text: None,
-                            output_policy: voice_policy(config.warmup_tts_enabled),
+                            output_policy: voice_policy(&config, config.warmup_tts_enabled),
                             host_insert_mode: None,
                         },
                     ));
@@ -1522,7 +1524,7 @@ async fn process_assistant_event(
                             ..GenerationContextSnapshot::default()
                         },
                         text: Some(memory),
-                        output_policy: voice_policy(config.ai_tts_enabled),
+                        output_policy: voice_policy(&config, config.ai_tts_enabled),
                         host_insert_mode: None,
                     },
                 ));
@@ -1558,7 +1560,7 @@ async fn process_assistant_event(
                         generation_context: GenerationContextSnapshot::default(),
                         text: Some(text),
                         output_policy: OutputPolicy {
-                            public_screen: true,
+                            public_screen: config.ai_public_screen_enabled,
                             subtitle: true,
                             tts: config.ai_tts_enabled,
                             avatar: false,
@@ -1590,7 +1592,7 @@ async fn process_assistant_event(
                             generation_context: GenerationContextSnapshot::default(),
                             text: Some(song_fallback_text(&event, &error)),
                             output_policy: OutputPolicy {
-                                public_screen: true,
+                                public_screen: config.ai_public_screen_enabled,
                                 subtitle: true,
                                 tts: config.ai_tts_enabled,
                                 avatar: false,
@@ -1677,7 +1679,7 @@ async fn process_assistant_event(
                             ..GenerationContextSnapshot::default()
                         },
                         text: None,
-                        output_policy: voice_policy(config.ai_tts_enabled),
+                        output_policy: voice_policy(&config, config.ai_tts_enabled),
                         host_insert_mode: None,
                     },
                 ));

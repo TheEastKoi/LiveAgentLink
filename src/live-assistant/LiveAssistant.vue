@@ -912,6 +912,12 @@ onBeforeUnmount(() => {
           <el-divider direction="vertical" class="switch-divider" />
           <div class="switch-bar-item"><span class="switch-bar-label">主动暖场</span><el-switch v-model="config.warmupEnabled" :disabled="!config.interactionEnabled" /></div>
           <div class="switch-bar-item"><span class="switch-bar-label">暖场语音</span><el-switch v-model="config.warmupTtsEnabled" :disabled="!config.interactionEnabled || !config.warmupEnabled" /></div>
+          <el-divider direction="vertical" class="switch-divider" />
+          <div class="switch-bar-item">
+            <span class="switch-bar-label">公屏输出</span>
+            <el-switch v-model="config.aiPublicScreenEnabled" :disabled="!config.interactionEnabled" />
+            <small class="switch-bar-hint">关闭时回复只上字幕与语音，不发公屏</small>
+          </div>
         </div>
 
         <section class="panel persona-panel">
