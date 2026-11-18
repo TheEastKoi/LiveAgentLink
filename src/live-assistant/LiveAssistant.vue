@@ -904,7 +904,6 @@ onBeforeUnmount(() => {
           <div class="switch-bar-item switch-master">
             <span class="switch-bar-label">总开关</span>
             <el-switch v-model="config.interactionEnabled" />
-            <small class="switch-bar-hint">{{ config.interactionEnabled ? "AI 回复与主动暖场运行中" : "已关闭：不生成任何 AI 回复与主动暖场" }}</small>
           </div>
           <el-divider direction="vertical" class="switch-divider" />
           <div class="switch-bar-item"><span class="switch-bar-label">AI 语音</span><el-switch v-model="config.aiTtsEnabled" :disabled="!config.interactionEnabled" /></div>
@@ -916,13 +915,12 @@ onBeforeUnmount(() => {
           <div class="switch-bar-item">
             <span class="switch-bar-label">公屏输出</span>
             <el-switch v-model="config.aiPublicScreenEnabled" :disabled="!config.interactionEnabled" />
-            <small class="switch-bar-hint">关闭时回复只上字幕与语音，不发公屏</small>
           </div>
         </div>
 
         <section class="panel persona-panel">
           <div class="panel-header">
-            <div><h2 class="panel-title">人设设定</h2><p class="panel-subtitle">每种陪伴风格一套独立人设与回复边界，随生成实时切换</p></div>
+            <div><h2 class="panel-title">人设设定</h2></div>
           </div>
           <div class="panel-body persona-body">
             <div class="persona-styles">
@@ -985,7 +983,7 @@ onBeforeUnmount(() => {
 
         <section class="panel">
           <div class="panel-header">
-            <div><h2 class="panel-title">主动暖场设定</h2><p class="panel-subtitle">安静时按直播话题预设与最近弹幕生成暖场话；开关与语音在顶部开关区</p></div>
+            <div><h2 class="panel-title">主动暖场设定</h2></div>
           </div>
           <div class="panel-body">
             <div class="settings-form">
