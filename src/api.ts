@@ -17,6 +17,7 @@ import type {
   BridgeInfo,
   GameSnapshot,
   HostEnqueueResult,
+  NewsTopicSnapshot,
   OutputKind,
   OutputPolicy,
   OutputStatus,
@@ -49,6 +50,8 @@ export const api = {
   processAssistantEvent: (event: AssistantEvent, tabId: number, simulated: boolean) =>
     invoke<AssistantProcessResult>("process_assistant_event", { event, tabId, simulated }),
   testAssistantAi: () => invoke<AssistantProcessResult>("test_assistant_ai"),
+  /** 按当前 Base URL + Key 探索可用模型列表（GET /models） */
+  listAiModels: () => invoke<string[]>("list_ai_models"),
   setAssistantApiKey: (key: string) =>
     invoke<void>("set_assistant_api_key", { key }),
   getAssistantApiKey: () => invoke<string>("get_assistant_api_key"),
@@ -98,6 +101,13 @@ export const api = {
   enqueueSystemMessage: (text: string, withPublic?: boolean) =>
     invoke<AssistantProcessResult>("enqueue_system_message", { text, withPublic: withPublic ?? null }),
   listAudience: () => invoke<AudienceRecord[]>("list_audience"),
+  /** AI 资讯收集（阶段四）：手动刷新单个主题并返回最新快照 */
+  collectNewsTopic: (topicId: string) => invoke<NewsTopicSnapshot[]>("collect_news_topic", { topicId }),
+  /** AI 资讯收集：手动刷新全部启用主题并返回最新快照 */
+  collectNewsAll: () => invoke<NewsTopicSnapshot[]>("collect_news_all"),
+  getNewsSnapshot: () => invoke<NewsTopicSnapshot[]>("get_news_snapshot"),
+  deleteNewsEntry: (topicId: string, entryId: string) =>
+    invoke<NewsTopicSnapshot[]>("delete_news_entry", { topicId, entryId }),
   listAudiencePage: (params: { search: string; sortBy: string; sortOrder: string; page: number; pageSize: number }) =>
     invoke<AudiencePage>("list_audience_page", params),
   removeAudience: (userIds: string[]) => invoke<number>("remove_audience", { userIds }),

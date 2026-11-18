@@ -65,7 +65,7 @@ pub trait TextGenerator: Send + Sync {
 /// 协调器对外的副作用接口：Prompt 组装、历史写入、全局开关、事件发送与公屏发送。
 /// lib.rs 用真实实现（经 AppHandle 取受管状态），测试用假实现。
 pub trait InteractionIO: Send + Sync {
-    /// 组装生成请求：system = 人设 + 场景 aiPrompt + 输出契约；
+    /// 组装生成请求：system = 人设 + 直播场景 + 场景 aiPrompt + 输出契约；
     /// user = 私历史 + 公共流水 + 任务事实。
     fn build_generation(&self, task: &QueueTask) -> GenerationRequest;
     /// 正文被任务采纳后写入 (roomId,userId) 私历史与公共流水；聚合/主播/失败任务不写。

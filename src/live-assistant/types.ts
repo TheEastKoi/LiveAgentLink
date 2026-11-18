@@ -253,11 +253,54 @@ export interface HostEnqueueResult {
   position: number;
 }
 
-export interface TopicSettings {
-  enabled: string[];
-  weights: Record<string, number>;
-  custom: string[];
-  weatherCity: string;
+/** 统一主题：内置本地（builtin）/ 自定义文本（text）/ AI 资讯收集（news）同一形态 */
+export interface TopicConfig {
+  id: string;
+  /** text 主题的名称即话题内容 */
+  name: string;
+  /** 弹幕关键词命中判断（命中后回复可引用该主题条目/内容；builtin 不用） */
+  keywords: string[];
+  enabled: boolean;
+  /** 暖场话题挑选权重（0-100，0 = 不参与暖场挑选） */
+  weight: number;
+  /** builtin | text | news */
+  kind: string;
+}
+
+/** AI 资讯收集设置（阶段四）：不依赖新闻 API，用 AI 配置的统一模型检索整理条目；
+ * topics 为统一主题列表，收集只处理 kind=news 的主题 */
+export interface NewsCollectorConfig {
+  autoCollect: boolean;
+  intervalMin: number;
+  entryTtlHours: number;
+  maxEntriesPerTopic: number;
+  topics: TopicConfig[];
+}
+
+/** 收集到的资讯条目（与 Rust FactCard 对应） */
+export interface NewsFactCard {
+  id: string;
+  category: string;
+  title: string;
+  summary: string;
+  source: string;
+  sourceUrl: string;
+  publishedAt: number;
+  fetchedAt: number;
+  expiresAt: number;
+}
+
+export interface NewsTopicRunStatus {
+  lastRunAt: number;
+  lastOkAt: number;
+  lastError: string | null;
+  running: boolean;
+}
+
+export interface NewsTopicSnapshot {
+  topic: TopicConfig;
+  status: NewsTopicRunStatus;
+  entries: NewsFactCard[];
 }
 
 export interface AssistantConfig {
@@ -287,10 +330,8 @@ export interface AssistantConfig {
   warmupEnabled: boolean;
   /** 主动暖场 TTS 开关 */
   warmupTtsEnabled: boolean;
-  /** 暖场提示词：指导模型结合直播内容生成暖场话术 */
-  warmupAiPrompt: string;
-  /** 直播场景描述 */
-  warmupScenario: string;
+  /** 直播场景描述（人格/场景设定，暖场与 AI 回复统一注入 system prompt） */
+  liveScenario: string;
   warmupIdleSec: number;
   warmupLowViewerThreshold: number;
   warmupLowViewerSec: number;
@@ -300,8 +341,8 @@ export interface AssistantConfig {
   companionStyle: string;
   /** 自定义补充 Prompt */
   companionCustomPrompt: string;
-  /** 话题分类开关与权重（阶段三启用） */
-  topics: TopicSettings;
+  /** AI 资讯收集与统一主题列表（阶段四：builtin/text/news 混合） */
+  newsCollector: NewsCollectorConfig;
   /** AI 语义表演开关（阶段二启用） */
   aiPerformanceEnabled: boolean;
   songEnabled: boolean;
@@ -344,8 +385,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     readRatePerMin: 0,
     warmupEnabled: false,
     warmupTtsEnabled: false,
-    warmupAiPrompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。",
-    warmupScenario: "",
+    liveScenario: "",
     warmupIdleSec: 90,
     warmupLowViewerThreshold: 10,
     warmupLowViewerSec: 45,
@@ -353,7 +393,70 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     warmupMaxPerHour: 12,
     companionStyle: "balanced",
     companionCustomPrompt: "",
-    topics: { enabled: [], weights: {}, custom: [], weatherCity: "" },
+    newsCollector: {
+      autoCollect: false,
+      intervalMin: 30,
+      entryTtlHours: 12,
+      maxEntriesPerTopic: 10,
+      topics: [
+        {
+          id: "esports",
+          name: "英雄联盟电竞赛事",
+          keywords: ["英雄联盟", "LOL", "LPL", "全球总决赛", "BLG", "TES"],
+          enabled: true,
+          weight: 40,
+          kind: "news",
+        },
+        {
+          id: "gaming",
+          name: "游戏圈每日新闻",
+          keywords: ["游戏", "新游", "版本更新", "更新公告", "攻略"],
+          enabled: true,
+          weight: 35,
+          kind: "news",
+        },
+        {
+          id: "ent",
+          name: "娱乐热点",
+          keywords: ["明星", "综艺", "电影", "电视剧", "八卦"],
+          enabled: true,
+          weight: 30,
+          kind: "news",
+        },
+        {
+          id: "tech",
+          name: "科技数码",
+          keywords: ["手机", "数码", "AI", "人工智能", "科技"],
+          enabled: true,
+          weight: 30,
+          kind: "news",
+        },
+        {
+          id: "sports",
+          name: "体育快讯",
+          keywords: ["足球", "NBA", "篮球", "比分", "比赛"],
+          enabled: true,
+          weight: 30,
+          kind: "news",
+        },
+        {
+          id: "history",
+          name: "历史与历史上的今天",
+          keywords: ["历史", "历史上的今天", "历史故事", "人文"],
+          enabled: true,
+          weight: 25,
+          kind: "news",
+        },
+        {
+          id: "emotion",
+          name: "情感话题",
+          keywords: ["情感", "感情", "恋爱", "心事", "烦恼"],
+          enabled: true,
+          weight: 30,
+          kind: "news",
+        },
+      ],
+    },
     aiPerformanceEnabled: false,
     songEnabled: false,
     songPrefix: "点歌",
@@ -363,7 +466,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     svcSpk: "",
     svcPitch: 0,
     danmakuSource: "direct",
-    configVersion: 1,
+    configVersion: 4,
   };
 }
 

@@ -46,15 +46,40 @@ test('场景默认 AI 生成要求与优先级形状', () => {
   assert.equal('replyMode' in rule, false);
 });
 
-test('默认助手配置为迁移后形状：主动暖场与陪伴风格', () => {
+test('默认助手配置为迁移后形状：主动暖场与人格设定', () => {
   const config = createDefaultAssistantConfig();
   assert.equal(config.warmupEnabled, false);
   assert.equal(config.warmupTtsEnabled, false);
+  assert.equal(config.liveScenario, '');
   assert.equal(config.companionStyle, 'balanced');
-  assert.deepEqual(config.topics.enabled, []);
   assert.equal(config.aiPerformanceEnabled, false);
-  assert.equal(config.configVersion, 1);
+  assert.equal(config.configVersion, 4);
+  assert.equal('warmupAiPrompt' in config, false, '暖场提示词已删除，暖场与 AI 回复统一走人格设定');
+  assert.equal('warmupScenario' in config, false, '场景描述并入人格设定（liveScenario）');
   assert.equal('warmupMechanicalEnabled' in config, false, '旧机械暖场字段已删除');
   assert.equal('warmupPresets' in config, false, '固定暖场话术池已删除');
   assert.equal('mechanicalEnabled' in config, false);
+});
+
+test('默认配置包含统一主题列表（阶段四）', () => {
+  const config = createDefaultAssistantConfig();
+  assert.equal(config.newsCollector.autoCollect, false);
+  assert.equal(config.newsCollector.intervalMin, 30);
+  assert.equal(config.newsCollector.entryTtlHours, 12);
+  assert.equal(config.newsCollector.maxEntriesPerTopic, 10);
+  assert.equal('modelOverride' in config.newsCollector, false, '收集统一使用 AI 配置的模型');
+  assert.equal('topics' in config, false, '旧话题预设字段已删除，统一为主题列表');
+  // 7 个预置 AI 资讯主题（含历史、情感）
+  const topics = config.newsCollector.topics;
+  assert.equal(topics.length, 7);
+  assert.ok(topics.every((topic) => topic.kind === 'news'), '全部为 AI 收集主题');
+  for (const topic of topics) {
+    assert.ok(topic.id);
+    assert.ok(topic.name);
+    assert.ok(topic.keywords.length > 0);
+    assert.equal(topic.enabled, true);
+    assert.ok(topic.weight > 0);
+  }
+  const ids = topics.map((topic) => topic.id);
+  assert.deepEqual(ids, ['esports', 'gaming', 'ent', 'tech', 'sports', 'history', 'emotion']);
 });

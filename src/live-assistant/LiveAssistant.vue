@@ -27,9 +27,11 @@ import {
   type AudienceRecord,
   type BridgeInfo,
   type DecodedFrame,
+  type NewsTopicSnapshot,
   type PageEnvelope,
   type ReplyResult,
   type SongSnapshot,
+  type TopicConfig,
 } from "./types";
 import { defaultRule, downloadText, fmtClock, fmtNumber, normalizeRoomUrl, splitLines, toCsv, uid } from "./utils";
 import { assistantConfig } from "./config-store";
@@ -50,31 +52,81 @@ const sections = [
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = assistantConfig;
-/** 话题分类配置（阶段三开放本地分类；天气/新闻等阶段四接入外部数据源后开放） */
-const topicCategories = [
-  { key: "time", label: "时间与日常", weight: 10 },
-  { key: "history", label: "历史与历史上的今天", weight: 25 },
-  { key: "emotion", label: "情感话题", weight: 35 },
-  { key: "custom", label: "自定义话题", weight: 45 },
-  { key: "weather", label: "天气", weight: 0, phase4: true },
-  { key: "finance", label: "财经新闻", weight: 0, phase4: true },
-  { key: "entertainment", label: "娱乐新闻", weight: 0, phase4: true },
-  { key: "sports", label: "体育新闻", weight: 0, phase4: true },
-  { key: "technology", label: "科技新闻", weight: 0, phase4: true },
-];
-function toggleTopic(key: string): void {
-  const index = config.topics.enabled.indexOf(key);
-  if (index >= 0) config.topics.enabled.splice(index, 1);
-  else config.topics.enabled.push(key);
+/** 主题添加默认权重 */
+const NEW_TOPIC_WEIGHT = 40;
+const newsSnapshots = ref<NewsTopicSnapshot[]>([]);
+/** 正在收集的主题 id（单主题刷新与全部刷新互不影响，按钮各自转圈） */
+const refreshingIds = ref<Set<string>>(new Set());
+const newsById = computed(() => new Map(newsSnapshots.value.map((item) => [item.topic.id, item])));
+function isRefreshing(topicId: string): boolean {
+  return refreshingIds.value.has(topicId);
 }
-function topicWeight(key: string): number {
-  const preset = topicCategories.find((cat) => cat.key === key);
-  return config.topics.weights[key] ?? preset?.weight ?? 0;
+function markRefreshing(topicId: string, on: boolean): void {
+  const next = new Set(refreshingIds.value);
+  if (on) next.add(topicId);
+  else next.delete(topicId);
+  refreshingIds.value = next;
 }
-function setTopicWeight(key: string, value: number | undefined): void {
-  if (value === undefined) return;
-  config.topics.weights = { ...config.topics.weights, [key]: value };
+async function loadNewsSnapshot(): Promise<void> {
+  try {
+    newsSnapshots.value = await api.getNewsSnapshot();
+  } catch {
+    // 快照加载失败不阻塞界面
+  }
 }
+async function refreshNewsTopic(topicId: string): Promise<void> {
+  markRefreshing(topicId, true);
+  try {
+    newsSnapshots.value = await api.collectNewsTopic(topicId);
+  } catch (error) {
+    ElMessage.error(`资讯收集失败：${String(error)}`);
+    await loadNewsSnapshot();
+  } finally {
+    markRefreshing(topicId, false);
+  }
+}
+async function refreshAllNews(): Promise<void> {
+  const ids = config.newsCollector.topics
+    .filter((topic) => topic.kind === "news" && topic.enabled)
+    .map((topic) => topic.id);
+  refreshingIds.value = new Set(ids);
+  try {
+    newsSnapshots.value = await api.collectNewsAll();
+    ElMessage.success("资讯收集完成");
+  } catch (error) {
+    ElMessage.error(`资讯收集失败：${String(error)}`);
+  } finally {
+    refreshingIds.value = new Set();
+  }
+}
+async function removeNewsEntry(topicId: string, entryId: string): Promise<void> {
+  try {
+    newsSnapshots.value = await api.deleteNewsEntry(topicId, entryId);
+  } catch (error) {
+    ElMessage.error(`删除条目失败：${String(error)}`);
+  }
+}
+function addNewsTopic(): void {
+  config.newsCollector.topics.unshift({ id: uid(), name: "", keywords: [], enabled: true, weight: NEW_TOPIC_WEIGHT, kind: "news" });
+}
+function removeNewsTopic(topicId: string): void {
+  const index = config.newsCollector.topics.findIndex((topic) => topic.id === topicId);
+  if (index >= 0) config.newsCollector.topics.splice(index, 1);
+}
+const newsSettingsDialog = ref(false);
+function topicKeywords(topic: TopicConfig): string {
+  return topic.keywords.join("，");
+}
+function setTopicKeywords(topic: TopicConfig, value: string): void {
+  topic.keywords = value
+    .split(/[,，、\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+function fmtNewsTime(ts: number): string {
+  return ts ? new Date(ts).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
+}
+let unlistenNews: UnlistenFn | undefined;
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
@@ -738,6 +790,10 @@ onMounted(async () => {
     });
     clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
+    void loadNewsSnapshot();
+    unlistenNews = await listen("news-collector-changed", () => {
+      void loadNewsSnapshot();
+    });
   } catch (error) {
     addRecord("error", "助手初始化失败", String(error));
   }
@@ -761,6 +817,7 @@ onBeforeUnmount(() => {
   unlistenBound?.();
   unlistenSing?.();
   unlistenDanmaku?.();
+  unlistenNews?.();
 });
 </script>
 
@@ -785,9 +842,9 @@ onBeforeUnmount(() => {
 
     <template v-if="section === 'interaction'">
       <div class="interaction-stack">
-        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">人设与陪伴风格</h2><p class="panel-subtitle">回复边界、陪伴风格与语音开关；模型接口和 Key 统一在左侧“AI 配置”中管理，配置好后 AI 回复自动生效</p></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiPerformanceEnabled" active-text="语义表演" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">陪伴风格</label><el-radio-group v-model="config.companionStyle"><el-radio-button value="balanced">综合陪伴</el-radio-button><el-radio-button value="emotional">情感陪伴</el-radio-button><el-radio-button value="entertainment">娱乐搭子</el-radio-button><el-radio-button value="worker">牛马搭子</el-radio-button></el-radio-group><p class="field-help">风格只影响表达和话题倾向，不覆盖安全边界（阶段三接入生成链路）。</p><p class="field-help">「语义表演」开启后，AI 一次生成文案+表情/动作（白名单与冷却仲裁见 App.vue 的 Live2D「AI 表演允许清单」）；关闭则只生成文案。</p><div class="form-block" style="margin-top: 12px"><label class="form-label">自定义补充 Prompt</label><el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" /></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /><p class="field-help">模型连接、Key 和真实测试请在左侧“AI 配置”中完成。</p></div></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">AI 互动场景</h2><p class="panel-subtitle">规则负责匹配与限流，AI 负责生成；命中场景后由 AI 现场生成回复</p></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><p>{{ rule.scope }} · {{ rule.matchMode }} · 冷却 {{ rule.cooldownSec }} 秒{{ rule.priority ? ` · 优先级 ${rule.priority}` : "" }}</p><span>{{ rule.patterns.join(" / ") || "不限制关键词" }}</span><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">主动暖场与话题预设</h2><p class="panel-subtitle">Rust 按安静时长、在线人数、最小间隔和每小时上限调度；触发后由 AI 现场生成暖场话</p></div><div class="panel-heading-actions"><el-switch v-model="config.warmupEnabled" active-text="启用" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div></div><div class="panel-body"><div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.warmupScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">暖场提示词</label><el-input v-model="config.warmupAiPrompt" type="textarea" :rows="4" resize="none" /></div><div class="form-block"><label class="form-label">话题预设</label><div class="topic-grid"><template v-for="cat in topicCategories" :key="cat.key"><template v-if="!cat.phase4"><el-checkbox :model-value="config.topics.enabled.includes(cat.key)" @change="toggleTopic(cat.key)">{{ cat.label }}</el-checkbox><el-input-number :model-value="topicWeight(cat.key)" :min="0" :max="100" size="small" :disabled="!config.topics.enabled.includes(cat.key)" @update:model-value="setTopicWeight(cat.key, $event)" /></template><el-checkbox v-else disabled>{{ cat.label }}（阶段四接入）</el-checkbox></template></div><label class="form-label">自定义话题（每行一条）</label><el-input :model-value="config.topics.custom.join('\n')" type="textarea" :rows="3" @update:model-value="config.topics.custom = splitLines(String($event))" /><p class="field-help">开启后，主动暖场从已启用话题中按权重挑选（近期 20 分钟用过的话题不重复）；时间与日常只作辅助上下文，不会每次报时开场。</p></div></div></section>
+        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">人设设定</h2></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiPerformanceEnabled" active-text="语义表演" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">陪伴风格</label><el-radio-group v-model="config.companionStyle"><el-radio-button value="balanced">综合陪伴</el-radio-button><el-radio-button value="emotional">情感陪伴</el-radio-button><el-radio-button value="entertainment">娱乐搭子</el-radio-button><el-radio-button value="worker">牛马搭子</el-radio-button></el-radio-group><div class="form-block" style="margin-top: 12px"><label class="form-label">自定义补充 Prompt</label><el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" /></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /></div></div><div class="form-block" style="margin-top: 12px"><label class="form-label">主动暖场</label><div class="warmup-inline-head"><el-switch v-model="config.warmupEnabled" active-text="开启主动暖场" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div><div v-if="config.warmupEnabled" class="settings-form" style="margin-top: 8px"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">场景设定</h2></div><div class="panel-heading-actions"><el-button type="primary" size="small" :loading="refreshingIds.size > 0" @click="refreshAllNews">全部刷新资讯</el-button></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.liveScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">主题</label><div class="topic-toolbar"><el-button size="small" @click="addNewsTopic">新建主题</el-button><el-button size="small" @click="newsSettingsDialog = true">收集设置</el-button></div><div class="topic-list"><div v-for="topic in config.newsCollector.topics" :key="topic.id" class="topic-item"><div class="topic-item-row"><el-switch v-model="topic.enabled" /><el-input v-if="topic.kind !== 'builtin'" v-model="topic.name" :placeholder="topic.kind === 'text' ? '自定义话题' : '主题名称，如：英雄联盟电竞赛事'" class="topic-name" /><span v-else class="topic-name topic-name-text">{{ topic.name }}</span><el-input v-if="topic.kind !== 'builtin'" :model-value="topicKeywords(topic)" placeholder="弹幕命中关键词，逗号分隔" class="topic-keywords" @update:model-value="setTopicKeywords(topic, String($event))" /><span v-else class="topic-kind">本地</span><el-input-number v-model="topic.weight" :min="0" :max="100" size="small" :disabled="!topic.enabled" /><el-button v-if="topic.kind === 'news'" size="small" :loading="isRefreshing(topic.id)" @click="refreshNewsTopic(topic.id)">刷新</el-button><el-button v-if="topic.kind !== 'builtin'" size="small" text type="danger" @click="removeNewsTopic(topic.id)">删除</el-button></div><div v-if="topic.kind === 'news'" class="news-topic-status"><template v-if="newsById.get(topic.id)?.status.running">收集中…</template><template v-else-if="newsById.get(topic.id)?.status.lastError"><span class="news-topic-error">上次失败：{{ newsById.get(topic.id)?.status.lastError }}</span></template><template v-else-if="newsById.get(topic.id)?.status.lastOkAt">上次成功 {{ fmtNewsTime(newsById.get(topic.id)?.status.lastOkAt ?? 0) }} · {{ newsById.get(topic.id)?.entries.length ?? 0 }} 条可用</template><template v-else>尚未收集</template></div><div v-if="topic.kind === 'news'" v-for="entry in (newsById.get(topic.id)?.entries ?? [])" :key="entry.id" class="news-entry"><div class="news-entry-head"><strong>{{ entry.title }}</strong><small>{{ entry.source }} · 收集于 {{ fmtNewsTime(entry.fetchedAt) }}</small><el-button text type="danger" size="small" @click="removeNewsEntry(topic.id, entry.id)">删除</el-button></div><p>{{ entry.summary }}</p></div></div></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">AI 互动预设</h2></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
       </div>
     </template>
 
@@ -808,6 +865,10 @@ onBeforeUnmount(() => {
       <div class="assistant-settings-grid"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">发送风控</h2><p class="panel-subtitle">所有场景与 AI 回复共用，统一回复队列有容量与有效期控制</p></div></div><div class="panel-body"><div class="settings-form"><label>全局发送间隔<el-input-number v-model="config.replyCooldownMs" :min="3000" :step="500" /><span>毫秒</span></label><label>每分钟最多回复<el-input-number v-model="config.maxRepliesPerMin" :min="1" :max="60" /><span>条</span></label><label>同一用户每分钟<el-input-number v-model="config.maxRepliesPerUserPerMin" :min="1" :max="20" /><span>条</span></label><label>单条回复字数<el-input-number v-model="config.maxReplyChars" :min="10" :max="100" /><span>字</span></label><label>单事件最多场景<el-input-number v-model="config.maxRulesPerEvent" :min="1" :max="3" /><span>条</span></label></div><el-checkbox v-model="config.blockSelfEcho">忽略自己回复的回显</el-checkbox></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">身份与过滤</h2><p class="panel-subtitle">避免主播自问自答及不良内容触发</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">我的昵称</label><el-input v-model="config.myNickname" /></div><div class="form-block"><label class="form-label">我的用户 ID（更精确）</label><el-input v-model="config.myUserId" /></div><div class="form-block"><label class="form-label">屏蔽关键词（每行一个）</label><el-input :model-value="config.blockedKeywords.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedKeywords = splitLines(String($event))" /></div><div class="form-block"><label class="form-label">忽略用户（昵称或 ID，每行一个）</label><el-input :model-value="config.blockedUsers.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedUsers = splitLines(String($event))" /></div><el-button @click="exportConfig">导出配置（不含 Key）</el-button></div></section></div>
       <section class="panel records-panel"><div class="panel-header"><div><h2 class="panel-title">回复与运行记录</h2><p class="panel-subtitle">入队、丢弃、发送成功、限流和错误均在这里显示；顺序与归属以“回复队列”页为准</p></div><el-button text @click="records = []">清空</el-button></div><div class="assistant-records"><div v-for="record in records" :key="record.id" :class="record.kind"><time>{{ record.time }}</time><div><strong>{{ record.text }}</strong><p>{{ record.detail }}</p></div></div></div></section>
     </template>
+
+    <el-dialog v-model="newsSettingsDialog" title="资讯收集设置" width="480px" append-to-body>
+      <div class="settings-form"><label>自动收集<el-switch v-model="config.newsCollector.autoCollect" /></label><label>收集间隔<el-input-number v-model="config.newsCollector.intervalMin" :min="5" :max="720" /><span>分钟</span></label><label>条目有效期<el-input-number v-model="config.newsCollector.entryTtlHours" :min="1" :max="168" /><span>小时</span></label><label>每主题保留<el-input-number v-model="config.newsCollector.maxEntriesPerTopic" :min="1" :max="30" /><span>条</span></label></div>
+    </el-dialog>
 
     <el-dialog v-model="ruleDialog" :title="ruleForm.name || '新场景'" width="680px" append-to-body>
       <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="场景名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="AI 补充要求（生成目标说明）"><el-input v-model="ruleForm.aiPrompt" type="textarea" :rows="3" placeholder="例如：结合礼物数量表达感谢，不重复同一开头" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="场景每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="优先级"><el-select v-model="ruleForm.priority" class="full-width" clearable placeholder="跟随来源默认"><el-option :value="null" label="跟随来源默认" /><el-option value="P1" label="P1（礼物/进场/关注/点歌）" /><el-option value="P2" label="P2（弹幕/关键词/升级）" /><el-option value="P3" label="P3（点赞/朗读/系统）" /><el-option value="P4" label="P4（AI 暖场）" /></el-select></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">场景命中后由 AI 现场生成回复：匹配、限流和优先级由规则控制，正文与表演由 AI 生成。</div></el-form></div>

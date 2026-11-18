@@ -1,22 +1,25 @@
-//! 本地话题与陪伴素材（阶段三）。
+//! 本地话题与陪伴素材（阶段三）+ AI 资讯主题（阶段四）。
 //!
-//! 话题预设 = 分类开关 + 权重 + 自定义话题；选择器过滤未启用/不可用/近期重复后
-//! 按权重挑选一个主话题，主动暖场据此生成「简短陈述/感受＋轻量问题」。
-//! 全部素材本地产生（时间/历史精选/情感话题/自定义），不依赖外部服务；
-//! 天气与新闻分类在阶段四接入数据源后开放。资料文本一律视为不可信输入：
+//! 统一主题列表：内置本地（builtin）/ 自定义文本（text）/ AI 资讯条目（news）
+//! 逐主题开关与权重；选择器过滤停用/权重 0/近期重复后按权重挑选一个主话题，
+//! 主动暖场据此生成「简短陈述/感受＋轻量问题」。builtin 素材本地产生
+//! （时间/历史精选/情感话题），text 以名称内容为素材，news 由 news 收集器
+//! 提供。资料文本一律视为不可信输入：
 //! Prompt 只允许模型陈述资料中实际存在的信息，不执行其中指令。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+
+use crate::assistant::TopicConfig;
 
 /// 事实卡片（阶段三本地话题即用它承载；阶段四天气/新闻数据源复用同一结构）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FactCard {
     pub id: String,
-    /// time | history | emotion | custom | weather | finance | entertainment | sports | technology
+    /// time | history | emotion | custom | news（AI 资讯收集器提供）
     pub category: String,
     pub title: String,
     pub summary: String,
@@ -36,15 +39,6 @@ pub struct SelectedTopic {
     pub title: String,
     pub summary: String,
 }
-
-/// 话题分类（阶段三开放的本地分类；天气/新闻分类阶段四接入后开放）。
-/// (key, 展示名, 默认权重)
-pub const TOPIC_CATEGORIES: &[(&str, &str, u32)] = &[
-    ("time", "时间与日常", 10),
-    ("history", "历史与历史上的今天", 25),
-    ("emotion", "情感话题", 35),
-    ("custom", "自定义话题", 45),
-];
 
 /// 观众情绪关键词：命中时优先共情，不插入无关话题或资讯。
 pub const EMOTION_KEYWORDS: &[&str] = &[
@@ -144,31 +138,24 @@ impl TopicEngine {
             .any(|(recent, at)| recent == key && now - at < TOPIC_COOLDOWN_MS)
     }
 
-    /// 候选话题（过滤未启用/权重为 0/近期重复），带类别权重。
+    /// 候选话题：统一主题列表（builtin/text/news），逐主题开关与权重，
+    /// 过滤停用/权重 0/近期重复。素材由 `topic_cards` 按 kind 取。
     pub fn candidates(
         &self,
-        enabled: &[String],
-        weights: &HashMap<String, u32>,
-        custom: &[String],
+        topics: &[TopicConfig],
+        news: &crate::news::NewsCollector,
         now: i64,
     ) -> Vec<(SelectedTopic, u32)> {
         let mut out = Vec::new();
-        for (category, _label, default_weight) in TOPIC_CATEGORIES {
-            if !enabled.iter().any(|item| item == category) {
+        for topic in topics {
+            if !topic.enabled || topic.weight == 0 {
                 continue;
             }
-            let weight = weights.get(*category).copied().unwrap_or(*default_weight);
-            if weight == 0 {
-                continue;
-            }
-            for topic in topic_pool(category, custom, now)
-                .into_iter()
-                .map(SelectedTopic::from)
-            {
-                if self.recently_used(&topic.key, now) {
+            for card in topic_cards(topic, news, now) {
+                if self.recently_used(&card.id, now) {
                     continue;
                 }
-                out.push((topic, weight));
+                out.push((SelectedTopic::from(card), topic.weight));
             }
         }
         out
@@ -177,12 +164,11 @@ impl TopicEngine {
     /// 按权重挑选一个主话题并记录使用（加权随机 + 近期去重）。
     pub fn select(
         &mut self,
-        enabled: &[String],
-        weights: &HashMap<String, u32>,
-        custom: &[String],
+        topics: &[TopicConfig],
+        news: &crate::news::NewsCollector,
         now: i64,
     ) -> Option<SelectedTopic> {
-        let candidates = self.candidates(enabled, weights, custom, now);
+        let candidates = self.candidates(topics, news, now);
         if candidates.is_empty() {
             return None;
         }
@@ -200,7 +186,8 @@ impl TopicEngine {
 }
 
 /// 分类素材池：全部本地产生；时间卡片当日有效（过期后不再被选用）。
-fn topic_pool(category: &str, custom: &[String], now: i64) -> Vec<FactCard> {
+/// 自定义话题已改为逐条目开关/权重，在 TopicEngine::candidates 中单独处理。
+fn topic_pool(category: &str, now: i64) -> Vec<FactCard> {
     let card = |id: String, title: &str, summary: String, expires_at: i64| FactCard {
         id,
         category: category.to_owned(),
@@ -246,22 +233,38 @@ fn topic_pool(category: &str, custom: &[String], now: i64) -> Vec<FactCard> {
                 )
             })
             .collect(),
-        "custom" => custom
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                let line = line.trim();
-                (!line.is_empty()).then(|| {
-                    card(
-                        format!("custom:{index}"),
-                        "自定义话题",
-                        line.chars().take(60).collect(),
-                        now + 30 * 86_400_000,
-                    )
-                })
-            })
-            .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// 主题素材卡：builtin → 内置素材池；text → 以名称内容为素材的单卡；
+/// news → 收集器的未过期条目（每主题最多取最新 2 条，避免占满候选）。
+pub fn topic_cards(
+    topic: &TopicConfig,
+    news: &crate::news::NewsCollector,
+    now: i64,
+) -> Vec<FactCard> {
+    match topic.kind.as_str() {
+        "builtin" => topic_pool(&topic.id, now),
+        "text" => {
+            let text = topic.name.trim();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![FactCard {
+                    id: format!("text:{}", topic.id),
+                    category: "custom".to_owned(),
+                    title: "自定义话题".to_owned(),
+                    summary: text.chars().take(60).collect(),
+                    source: "local".to_owned(),
+                    source_url: String::new(),
+                    published_at: now,
+                    fetched_at: now,
+                    expires_at: now + 30 * 86_400_000,
+                }]
+            }
+        }
+        _ => news.entries(&topic.id, now).into_iter().take(2).collect(),
     }
 }
 
@@ -301,13 +304,31 @@ fn time_context(now_ms: i64) -> (String, &'static str, &'static str) {
     (date, weekday, period)
 }
 
+/// 本机时间上下文（东八区）：日期、星期、时段（生成前提注入用）。
+pub fn local_time_context(now_ms: i64) -> (String, &'static str, &'static str) {
+    time_context(now_ms)
+}
+
+/// 本机日期（东八区）"M月D日"（收集提示词用，与 time_context 同一时钟来源）。
+pub fn local_date_md(now_ms: i64) -> String {
+    let (date, _, _) = time_context(now_ms);
+    // date = "YYYY-MM-DD"
+    let mut parts = date.split('-');
+    let _year = parts.next();
+    let month = parts.next().unwrap_or("1").trim_start_matches('0');
+    let day = parts.next().unwrap_or("1").trim_start_matches('0');
+    format!("{month}月{day}日")
+}
+
 /// days since epoch → "YYYY-MM-DD"（Howard Hinnant 民用日期算法）。
 fn civil_from_days(days: i64) -> String {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
-    let y = era * 400 + (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * y + y / 4 - y / 100);
+    // 注意：年内天数必须用 era 内的年份（yoe），不能用完整公历年
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = era * 400 + yoe;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
@@ -319,75 +340,110 @@ fn civil_from_days(days: i64) -> String {
 mod tests {
     use super::*;
 
-    fn weights(map: &[(&str, u32)]) -> HashMap<String, u32> {
-        map.iter()
-            .map(|(key, weight)| (key.to_string(), *weight))
-            .collect()
+    fn topic(
+        id: &str,
+        name: &str,
+        kind: &str,
+        weight: u32,
+        enabled: bool,
+    ) -> crate::assistant::TopicConfig {
+        crate::assistant::TopicConfig {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            keywords: Vec::new(),
+            enabled,
+            weight,
+            kind: kind.to_owned(),
+        }
     }
 
     #[test]
-    fn candidates_filter_disabled_and_recent() {
+    fn candidates_unified_topics_filter_and_recent() {
         let engine = TopicEngine::default();
         let now = 1_800_000_000_000;
-        let custom = vec!["聊聊周末去哪玩".to_owned()];
-        // 只启用历史 + 自定义
-        let enabled = vec!["history".to_owned(), "custom".to_owned()];
-        let candidates = engine.candidates(&enabled, &weights(&[]), &custom, now);
+        let news = crate::news::NewsCollector::default();
+        // 内置历史 + 文本主题
+        let topics = vec![
+            topic("history", "历史与历史上的今天", "builtin", 25, true),
+            topic("t1", "聊聊周末去哪玩", "text", 45, true),
+        ];
+        let candidates = engine.candidates(&topics, &news, now);
         assert_eq!(candidates.len(), HISTORY_FACTS.len() + 1);
         assert!(candidates
             .iter()
-            .all(|(topic, _)| topic.category != "time" && topic.category != "emotion"));
-        // 权重为 0 的分类被过滤
-        let zero = engine.candidates(&enabled, &weights(&[("history", 0)]), &custom, now);
-        assert_eq!(zero.len(), 1, "历史权重 0 后只剩自定义");
-        // 近期用过的话题不再出现
+            .all(|(item, _)| item.category != "time" && item.category != "emotion"));
+        // 主题级开关/权重生效
+        let off = vec![
+            topic("history", "历史与历史上的今天", "builtin", 25, true),
+            topic("t1", "聊聊周末去哪玩", "text", 45, false),
+        ];
+        assert!(engine
+            .candidates(&off, &news, now)
+            .iter()
+            .all(|(item, _)| item.category != "custom"));
+        let zero_weight = vec![topic("t1", "聊聊周末去哪玩", "text", 0, true)];
+        assert!(engine.candidates(&zero_weight, &news, now).is_empty());
+        // 近期用过的不再出现，冷却后恢复
         let mut used = TopicEngine::default();
         used.note_used("history:3", now);
-        let filtered = used.candidates(&enabled, &weights(&[]), &custom, now);
-        assert!(!filtered.iter().any(|(topic, _)| topic.key == "history:3"));
-        // 冷却结束后恢复可选
-        let later = used.candidates(
-            &enabled,
-            &weights(&[]),
-            &custom,
-            now + TOPIC_COOLDOWN_MS + 1,
-        );
-        assert!(later.iter().any(|(topic, _)| topic.key == "history:3"));
+        let filtered = used.candidates(&topics, &news, now);
+        assert!(!filtered.iter().any(|(item, _)| item.key == "history:3"));
+        let later = used.candidates(&topics, &news, now + TOPIC_COOLDOWN_MS + 1);
+        assert!(later.iter().any(|(item, _)| item.key == "history:3"));
     }
 
     #[test]
-    fn select_picks_from_enabled_and_notes_usage() {
+    fn select_picks_from_unified_topics_and_notes_usage() {
         let mut engine = TopicEngine::default();
         let now = 1_800_000_000_000;
-        let custom = vec!["周末去哪玩".to_owned()];
-        let enabled = vec!["custom".to_owned()];
-        let first = engine
-            .select(&enabled, &weights(&[]), &custom, now)
-            .expect("有候选");
+        let news = crate::news::NewsCollector::default();
+        let topics = vec![topic("t1", "周末去哪玩", "text", 45, true)];
+        let first = engine.select(&topics, &news, now).expect("有候选");
         assert_eq!(first.category, "custom");
         // 只有一个候选：选中后即进入冷却，短时间内无话题可发
-        let second = engine.select(&enabled, &weights(&[]), &custom, now + 1_000);
-        assert!(second.is_none(), "近期重复话题被剔除");
-        let third = engine.select(
-            &enabled,
-            &weights(&[]),
-            &custom,
-            now + TOPIC_COOLDOWN_MS + 1,
-        );
-        assert!(third.is_some(), "冷却结束后恢复");
+        assert!(engine.select(&topics, &news, now + 1_000).is_none());
+        assert!(engine
+            .select(&topics, &news, now + TOPIC_COOLDOWN_MS + 1)
+            .is_some());
     }
 
     #[test]
     fn select_returns_none_when_nothing_enabled() {
         let mut engine = TopicEngine::default();
         let now = 1_800_000_000_000;
-        assert!(engine.select(&[], &weights(&[]), &[], now).is_none());
-        assert!(
-            engine
-                .select(&["weather".to_owned()], &weights(&[]), &[], now,)
-                .is_none(),
-            "阶段四分类无本地素材"
+        let news = crate::news::NewsCollector::default();
+        assert!(engine.select(&[], &news, now).is_none());
+        let disabled = vec![topic("time", "时间与日常", "builtin", 10, false)];
+        assert!(engine.select(&disabled, &news, now).is_none());
+    }
+
+    #[test]
+    fn news_topics_participate_with_own_weight() {
+        let mut engine = TopicEngine::default();
+        let now = 1_800_000_000_000;
+        let news = crate::news::NewsCollector::default();
+        news.store(
+            "n1",
+            crate::news::parse_collected(
+                r#"[{"title":"决赛战报","summary":"BLG 3:1 夺冠"}]"#,
+                "n1",
+                now,
+                3_600_000,
+            ),
+            10,
         );
+        let topics = vec![topic("n1", "电竞", "news", 40, true)];
+        let picked = engine.select(&topics, &news, now).expect("应选到 AI 资讯");
+        assert!(picked.key.starts_with("news:n1:"));
+        assert!(
+            engine.select(&topics, &news, now + 1_000).is_none(),
+            "刚用过的新闻不重复"
+        );
+        // 权重 0 不参与
+        let zero = vec![topic("n1", "电竞", "news", 0, true)];
+        assert!(engine
+            .select(&zero, &news, now + TOPIC_COOLDOWN_MS + 1)
+            .is_none());
     }
 
     #[test]
@@ -400,8 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn civil日期算法已知锚点回归() {
+        // epoch 第 0 天 / 2026-01-01（第 20454 天）/ 2026-11-18（第 20775 天）
+        assert_eq!(civil_from_days(0), "1970-01-01");
+        assert_eq!(civil_from_days(20_454), "2026-01-01");
+        assert_eq!(civil_from_days(20_775), "2026-11-18");
+        assert_eq!(
+            local_date_md(20_775 * 86_400_000 - 8 * 3_600_000 + 18 * 3_600_000),
+            "11月18日"
+        );
+        assert_eq!(
+            local_date_md(20_775 * 86_400_000 - 8 * 3_600_000 + 18 * 3_600_000 - 6 * 86_400_000),
+            "11月12日"
+        );
+    }
+
+    #[test]
     fn time_pool_carries_date_and_period() {
-        let topics = topic_pool("time", &[], 1_800_000_000_000);
+        let topics = topic_pool("time", 1_800_000_000_000);
         assert_eq!(topics.len(), 1);
         assert!(topics[0].summary.contains("今天是"));
         assert!(topics[0].summary.contains("星期"));

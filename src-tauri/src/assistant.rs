@@ -93,17 +93,186 @@ impl Default for AssistantRule {
 /// 陪伴风格预设取值（阶段三启用生成注入，随配置持久化）。
 pub const COMPANION_STYLES: &[&str] = &["balanced", "emotional", "entertainment", "worker"];
 
+/// 自定义话题条目：与 AI 资讯主题一样，逐个配置开关与权重（阶段四统一为主题列表）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomTopicEntry {
+    pub id: String,
+    pub text: String,
+    pub enabled: bool,
+    /// 暖场话题挑选权重（0-100）
+    pub weight: u32,
+}
+
+impl Default for CustomTopicEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            text: String::new(),
+            enabled: true,
+            weight: 45,
+        }
+    }
+}
+
+/// 兼容旧配置：custom 曾是 `["每行一个话题"]`，现为条目对象数组。
+fn deserialize_custom_topics<'de, D>(deserializer: D) -> Result<Vec<CustomTopicEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Legacy {
+        Line(String),
+        Entry(CustomTopicEntry),
+    }
+    let raw = Vec::<Legacy>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|item| match item {
+            Legacy::Line(text) => CustomTopicEntry {
+                id: text.clone(),
+                text,
+                ..CustomTopicEntry::default()
+            },
+            Legacy::Entry(entry) => entry,
+        })
+        .collect())
+}
+
+/// 旧版话题设置（version<3 的迁移输入；v3 起统一为主题列表，见 NewsCollectorConfig.topics）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TopicSettings {
-    /// 启用的话题分类 key 列表（阶段三前默认空 = 全关）。
+    /// 启用的话题分类 key 列表（内置本地分类 time/history/emotion；阶段三前默认空 = 全关）。
     pub enabled: Vec<String>,
     /// 分类权重（0-100）。
     pub weights: HashMap<String, u32>,
-    /// 自定义话题。
-    pub custom: Vec<String>,
+    /// 自定义话题（逐条目开关 + 权重）。
+    #[serde(deserialize_with = "deserialize_custom_topics")]
+    pub custom: Vec<CustomTopicEntry>,
     /// 天气城市（阶段四接入）。
     pub weather_city: String,
+}
+
+/// 统一主题（阶段四）：内置本地（builtin）/ 自定义文本（text）/ AI 资讯收集（news）
+/// 共用同一形态：开关 + 名称 + 弹幕命中关键词 + 暖场权重。
+/// text 主题的名称即话题内容；builtin 主题的素材由话题引擎内置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TopicConfig {
+    pub id: String,
+    pub name: String,
+    /// 弹幕关键词命中判断（命中后回复可引用该主题最新条目/内容；builtin 不用）。
+    pub keywords: Vec<String>,
+    pub enabled: bool,
+    /// 暖场话题挑选权重（0-100，0 = 不参与暖场挑选）
+    pub weight: u32,
+    /// builtin | text | news；旧配置（无 kind 字段的资讯主题）按 news 处理
+    #[serde(default = "default_topic_kind_news")]
+    pub kind: String,
+}
+
+fn default_topic_kind_news() -> String {
+    "news".to_owned()
+}
+
+impl Default for TopicConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            keywords: Vec::new(),
+            enabled: true,
+            weight: 40,
+            kind: "news".to_owned(),
+        }
+    }
+}
+
+/// AI 资讯收集设置（阶段四）：不依赖新闻 API，用 AI 配置的统一模型检索整理条目。
+/// topics 为统一主题列表（builtin/text/news 混合），收集只处理 kind=news 的主题。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NewsCollectorConfig {
+    /// 定时自动收集开关（手动「刷新」始终可用）
+    pub auto_collect: bool,
+    /// 自动收集间隔（分钟）
+    pub interval_min: u64,
+    /// 条目有效期（小时），过期后不再被暖场/回复引用
+    pub entry_ttl_hours: u64,
+    /// 每主题保留最新条数
+    pub max_entries_per_topic: usize,
+    /// 统一主题列表
+    pub topics: Vec<TopicConfig>,
+}
+
+/// 预置 AI 资讯主题（新配置默认 + 版本 2 迁移补齐共用，按 id 幂等）。
+pub fn preset_news_topics() -> Vec<TopicConfig> {
+    let topic = |id: &str, name: &str, keywords: &[&str], weight: u32| TopicConfig {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        keywords: keywords.iter().map(|keyword| keyword.to_string()).collect(),
+        enabled: true,
+        weight,
+        kind: "news".to_owned(),
+    };
+    vec![
+        topic(
+            "esports",
+            "英雄联盟电竞赛事",
+            &["英雄联盟", "LOL", "LPL", "全球总决赛", "BLG", "TES"],
+            40,
+        ),
+        topic(
+            "gaming",
+            "游戏圈每日新闻",
+            &["游戏", "新游", "版本更新", "更新公告", "攻略"],
+            35,
+        ),
+        topic(
+            "ent",
+            "娱乐热点",
+            &["明星", "综艺", "电影", "电视剧", "八卦"],
+            30,
+        ),
+        topic(
+            "tech",
+            "科技数码",
+            &["手机", "数码", "AI", "人工智能", "科技"],
+            30,
+        ),
+        topic(
+            "sports",
+            "体育快讯",
+            &["足球", "NBA", "篮球", "比分", "比赛"],
+            30,
+        ),
+        topic(
+            "history",
+            "历史与历史上的今天",
+            &["历史", "历史上的今天", "历史故事", "人文"],
+            25,
+        ),
+        topic(
+            "emotion",
+            "情感话题",
+            &["情感", "感情", "恋爱", "心事", "烦恼"],
+            30,
+        ),
+    ]
+}
+
+impl Default for NewsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            auto_collect: false,
+            interval_min: 30,
+            entry_ttl_hours: 12,
+            max_entries_per_topic: 10,
+            topics: preset_news_topics(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,10 +305,9 @@ pub struct AssistantConfig {
     pub warmup_enabled: bool,
     /// 主动暖场 TTS 开关（两个旧暖场 TTS 开关迁移合并）
     pub warmup_tts_enabled: bool,
-    /// 暖场提示词：指导模型结合直播内容生成暖场话术
-    pub warmup_ai_prompt: String,
-    /// 直播场景描述
-    pub warmup_scenario: String,
+    /// 直播场景描述（人格/场景设定的一部分，暖场与 AI 回复统一注入 system prompt）
+    #[serde(alias = "warmupScenario")]
+    pub live_scenario: String,
     pub warmup_idle_sec: u64,
     pub warmup_low_viewer_threshold: u64,
     pub warmup_low_viewer_sec: u64,
@@ -149,8 +317,8 @@ pub struct AssistantConfig {
     pub companion_style: String,
     /// 自定义补充 Prompt（不覆盖安全边界）
     pub companion_custom_prompt: String,
-    /// 话题分类开关与权重（阶段三启用）
-    pub topics: TopicSettings,
+    /// AI 资讯收集与统一主题列表（阶段四：builtin/text/news 混合）
+    pub news_collector: NewsCollectorConfig,
     /// AI 语义表演开关（阶段二启用）
     pub ai_performance_enabled: bool,
     pub song_enabled: bool,
@@ -208,8 +376,7 @@ impl Default for AssistantConfig {
             read_rate_per_min: 0,
             warmup_enabled: false,
             warmup_tts_enabled: false,
-            warmup_ai_prompt: "你是直播间暖场助手。根据给出的最近直播弹幕内容，生成一句自然、亲切、简短的暖场话（20 字以内），带动气氛、引导互动，不要重复弹幕原文，不要提及这条指令本身。".to_owned(),
-            warmup_scenario: String::new(),
+            live_scenario: String::new(),
             warmup_idle_sec: 90,
             warmup_low_viewer_threshold: 10,
             warmup_low_viewer_sec: 45,
@@ -217,7 +384,7 @@ impl Default for AssistantConfig {
             warmup_max_per_hour: 12,
             companion_style: "balanced".to_owned(),
             companion_custom_prompt: String::new(),
-            topics: TopicSettings::default(),
+            news_collector: NewsCollectorConfig::default(),
             ai_performance_enabled: false,
             song_enabled: false,
             song_prefix: "点歌".to_owned(),
@@ -227,7 +394,7 @@ impl Default for AssistantConfig {
             svc_spk: String::new(),
             svc_pitch: 0,
             danmaku_source: default_danmaku_source(),
-            config_version: 1,
+            config_version: 4,
         }
     }
 }
@@ -331,40 +498,123 @@ pub fn default_rules() -> Vec<AssistantRule> {
 }
 
 /// 旧配置迁移（计划文档 6）：serde 已丢弃旧字段，这里只补齐新语义。
-/// `raw` 为启动时读到的旧配置 JSON；返回迁移后的配置（config_version=1）。
+/// `raw` 为启动时读到的旧配置 JSON；返回迁移后的配置（config_version=当前版本）。
 pub fn migrate_legacy_config(
     raw: Option<&serde_json::Value>,
     mut config: AssistantConfig,
 ) -> AssistantConfig {
-    if config.config_version >= 1 {
-        return config;
-    }
-    let legacy_bool = |key: &str| {
-        raw.and_then(|value| value.get(key))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
-    // 旧用户只开机械暖场 → 迁移后开启主动暖场（保留“需要暖场”的意图）
-    if legacy_bool("warmupMechanicalEnabled") || legacy_bool("warmupAiEnabled") {
-        config.warmup_enabled = true;
-    }
-    // 两个暖场 TTS 开关任一开过 → 合并为开启
-    if legacy_bool("warmupMechanicalTtsEnabled") || legacy_bool("warmupAiTtsEnabled") {
-        config.warmup_tts_enabled = true;
-    }
-    // 旧机械语音曾开启 → 迁移为 AI 语音开启
-    if legacy_bool("mechanicalTtsEnabled") {
-        config.ai_tts_enabled = true;
-    }
-    // 旧规则迁移为场景：保留 id/名称/开关/匹配/限流，补默认 aiPrompt
-    for rule in &mut config.rules {
-        if rule.ai_prompt.trim().is_empty() {
-            rule.ai_prompt = default_scene_ai_prompt(&rule.id)
-                .unwrap_or("结合事件自然回应观众，简短口语化")
-                .to_owned();
+    if config.config_version < 1 {
+        let legacy_bool = |key: &str| {
+            raw.and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        // 旧用户只开机械暖场 → 迁移后开启主动暖场（保留“需要暖场”的意图）
+        if legacy_bool("warmupMechanicalEnabled") || legacy_bool("warmupAiEnabled") {
+            config.warmup_enabled = true;
         }
+        // 两个暖场 TTS 开关任一开过 → 合并为开启
+        if legacy_bool("warmupMechanicalTtsEnabled") || legacy_bool("warmupAiTtsEnabled") {
+            config.warmup_tts_enabled = true;
+        }
+        // 旧机械语音曾开启 → 迁移为 AI 语音开启
+        if legacy_bool("mechanicalTtsEnabled") {
+            config.ai_tts_enabled = true;
+        }
+        // 旧规则迁移为场景：保留 id/名称/开关/匹配/限流，补默认 aiPrompt
+        for rule in &mut config.rules {
+            if rule.ai_prompt.trim().is_empty() {
+                rule.ai_prompt = default_scene_ai_prompt(&rule.id)
+                    .unwrap_or("结合事件自然回应观众，简短口语化")
+                    .to_owned();
+            }
+        }
+        config.config_version = 1;
     }
-    config.config_version = 1;
+    if config.config_version < 2 {
+        // 阶段四：补齐预设资讯主题（按 id 幂等；已删除的主题不会被重新添加——
+        // 本步骤只对 version<2 的旧配置执行一次）
+        for preset in preset_news_topics() {
+            if !config
+                .news_collector
+                .topics
+                .iter()
+                .any(|topic| topic.id == preset.id)
+            {
+                config.news_collector.topics.push(preset);
+            }
+        }
+        config.config_version = 2;
+    }
+    if config.config_version < 3 {
+        // 阶段四：统一主题列表 —— 旧「话题预设」（内置分类开关/权重 + 自定义话题）
+        // 与资讯主题合并为一个列表（kind = builtin/text/news）。
+        // 注意：旧 topics 字段已不在 AssistantConfig 上，只能从原始 JSON 恢复。
+        let mut list: Vec<TopicConfig> = Vec::new();
+        let legacy_topics: Option<TopicSettings> = raw
+            .and_then(|value| value.get("topics"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        if let Some(legacy) = legacy_topics {
+            for (key, label, default_weight) in [
+                ("time", "时间与日常", 10u32),
+                ("history", "历史与历史上的今天", 25),
+                ("emotion", "情感话题", 35),
+            ] {
+                let enabled = legacy.enabled.iter().any(|item| item == key);
+                let weight = legacy.weights.get(key).copied().unwrap_or(default_weight);
+                list.push(TopicConfig {
+                    id: key.to_owned(),
+                    name: label.to_owned(),
+                    keywords: Vec::new(),
+                    enabled,
+                    weight,
+                    kind: "builtin".to_owned(),
+                });
+            }
+            for entry in legacy.custom {
+                let text = entry.text.trim().to_owned();
+                if text.is_empty() {
+                    continue;
+                }
+                list.push(TopicConfig {
+                    id: entry.id,
+                    name: text.chars().take(30).collect(),
+                    keywords: Vec::new(),
+                    enabled: entry.enabled,
+                    weight: entry.weight,
+                    kind: "text".to_owned(),
+                });
+            }
+        }
+        // 资讯主题：v2 配置已随 serde 解析进 news_collector.topics；更早版本没有则补预置
+        let news_topics = std::mem::take(&mut config.news_collector.topics);
+        if news_topics.is_empty() {
+            list.extend(preset_news_topics());
+        } else {
+            list.extend(news_topics);
+        }
+        config.news_collector.topics = list;
+        config.config_version = 3;
+    }
+    if config.config_version < 4 {
+        // 阶段四：移除内置本地主题（历史/情感改由 AI 收集主题承担，当前时间统一
+        // 注入生成前提，不再作为可配置话题），并按 id 补齐预置资讯主题。
+        config
+            .news_collector
+            .topics
+            .retain(|topic| topic.kind != "builtin");
+        for preset in preset_news_topics() {
+            if !config
+                .news_collector
+                .topics
+                .iter()
+                .any(|topic| topic.id == preset.id)
+            {
+                config.news_collector.topics.push(preset);
+            }
+        }
+        config.config_version = 4;
+    }
     config
 }
 
@@ -498,14 +748,32 @@ impl AssistantEngine {
         max_chars: usize,
         messages: Vec<serde_json::Value>,
     ) -> Result<(String, u64), String> {
+        self.generate_with(max_chars, 300, "", false, messages)
+            .await
+    }
+
+    /// 通用 AI 文本生成（支持 max_tokens / 模型覆盖 / 联网检索），供资讯收集等大输出场景使用。
+    /// `web_search` 仅对 DeepSeek 官方接口生效（tools 声明 deepseek_web_search，服务端执行搜索）。
+    pub async fn generate_with(
+        &self,
+        max_chars: usize,
+        max_tokens: u32,
+        model_override: &str,
+        web_search: bool,
+        messages: Vec<serde_json::Value>,
+    ) -> Result<(String, u64), String> {
         let mut config = self.config();
         config.max_reply_chars = max_chars.max(10);
+        if !model_override.trim().is_empty() {
+            config.ai_model = model_override.trim().to_owned();
+        }
         let key = self
             .api_key
             .read()
             .expect("assistant key lock poisoned")
             .clone();
-        let (text, tokens) = chat_completion(&config, &key, messages).await?;
+        let (text, tokens) =
+            chat_completion(&config, &key, max_tokens, web_search, messages).await?;
         self.tokens.fetch_add(tokens, Ordering::Relaxed);
         Ok((text, tokens))
     }
@@ -1300,9 +1568,13 @@ fn hit_source(scope: &RuleScope, event: &AssistantEvent) -> TaskSource {
 }
 
 /// OpenAI 兼容 chat/completions；正文按 config.max_reply_chars 截断。
+/// `web_search`：DeepSeek 官方接口在 tools 里声明 deepseek_web_search（服务端执行搜索并附引用），
+/// 其他接口忽略该参数。
 pub async fn chat_completion(
     config: &AssistantConfig,
     api_key: &str,
+    max_tokens: u32,
+    web_search: bool,
     messages: Vec<serde_json::Value>,
 ) -> Result<(String, u64), String> {
     let base_url = config.ai_base_url.trim().trim_end_matches('/');
@@ -1315,19 +1587,29 @@ pub async fn chat_completion(
         return Err("请填写 AI API Key".to_owned());
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(if web_search {
+            45
+        } else {
+            20
+        }))
         .build()
         .map_err(|error| error.to_string())?;
-    let mut request =
-        client
-            .post(format!("{base_url}/chat/completions"))
-            .json(&serde_json::json!({
-                "model": config.ai_model,
-                "messages": messages,
-                "stream": false,
-                "temperature": 0.7,
-                "max_tokens": 300
-            }));
+    let mut body = serde_json::json!({
+        "model": config.ai_model,
+        "messages": messages,
+        "stream": false,
+        "temperature": 0.7,
+        "max_tokens": max_tokens.max(16)
+    });
+    if web_search && base_url.contains("deepseek") {
+        body["tools"] = serde_json::json!([{ "type": "deepseek_web_search" }]);
+        // 联网工具目前仅 deepseek-flash（V4.1-Flash）支持；deepseek-chat 会退回记忆作答，
+        // 时效无保障，因此收集请求统一走 deepseek-flash（回复生成仍用配置模型）。
+        body["model"] = serde_json::json!("deepseek-flash");
+    }
+    let mut request = client
+        .post(format!("{base_url}/chat/completions"))
+        .json(&body);
     if !api_key.trim().is_empty() {
         request = request.bearer_auth(api_key.trim());
     }
@@ -1573,7 +1855,7 @@ mod tests {
         let parsed: AssistantConfig = serde_json::from_value(raw.clone()).unwrap_or_default();
         assert_eq!(parsed.config_version, 0, "旧配置无版本标记");
         let migrated = migrate_legacy_config(Some(&raw), parsed);
-        assert_eq!(migrated.config_version, 1);
+        assert_eq!(migrated.config_version, 4);
         assert!(migrated.warmup_enabled, "机械暖场迁移为主动暖场");
         assert!(migrated.warmup_tts_enabled, "任一暖场 TTS 迁移为开");
         assert!(migrated.ai_tts_enabled, "机械 TTS 迁移为 AI TTS");
@@ -1582,10 +1864,86 @@ mod tests {
             migrated.rules[0].ai_prompt.contains("礼物"),
             "补默认 aiPrompt"
         );
+        // 阶段四：统一主题列表（v4 起全部为 AI 收集主题，无内置本地主题）
+        let topics = &migrated.news_collector.topics;
+        assert!(
+            topics
+                .iter()
+                .any(|topic| topic.id == "esports" && topic.kind == "news"),
+            "迁移后应包含预设资讯主题"
+        );
+        assert!(
+            topics
+                .iter()
+                .any(|topic| topic.id == "history" && topic.kind == "news"),
+            "v4 历史改为 AI 收集主题"
+        );
+        assert!(
+            topics
+                .iter()
+                .any(|topic| topic.id == "emotion" && topic.kind == "news"),
+            "v4 情感改为 AI 收集主题"
+        );
+        assert!(
+            !topics.iter().any(|topic| topic.kind == "builtin"),
+            "v4 起不再保留内置本地主题"
+        );
         // 幂等：再迁移一次不变
         let again = migrate_legacy_config(Some(&raw), migrated.clone());
         assert_eq!(again.warmup_enabled, migrated.warmup_enabled);
         assert_eq!(again.rules[0].ai_prompt, migrated.rules[0].ai_prompt);
+        assert_eq!(
+            again.news_collector.topics.len(),
+            migrated.news_collector.topics.len(),
+            "主题迁移幂等"
+        );
+    }
+
+    #[test]
+    fn v3_migration_merges_legacy_topics_into_unified_list() {
+        // v2 形状：topics.enabled/weights/custom（对象行）+ 资讯主题
+        let raw = serde_json::json!({
+            "configVersion": 2,
+            "topics": {
+                "enabled": ["time", "history"],
+                "weights": { "time": 15, "history": 25 },
+                "custom": [
+                    { "id": "c1", "text": "周末去哪玩", "enabled": true, "weight": 45 },
+                    { "id": "c2", "text": "删掉我", "enabled": false, "weight": 10 }
+                ]
+            },
+            "newsCollector": {
+                "topics": [
+                    { "id": "esports", "name": "英雄联盟电竞赛事", "keywords": ["LOL"], "enabled": true, "weight": 40 }
+                ]
+            }
+        });
+        let parsed: AssistantConfig = serde_json::from_value(raw.clone()).unwrap_or_default();
+        assert_eq!(parsed.config_version, 2);
+        let migrated = migrate_legacy_config(Some(&raw), parsed);
+        assert_eq!(migrated.config_version, 4);
+        let topics = &migrated.news_collector.topics;
+        assert!(
+            !topics.iter().any(|t| t.kind == "builtin"),
+            "v4 移除内置本地主题（时间/历史/情感）"
+        );
+        let text_topics: Vec<_> = topics.iter().filter(|t| t.kind == "text").collect();
+        assert_eq!(text_topics.len(), 2, "自定义文本话题保留（带开关）");
+        let c2 = topics.iter().find(|t| t.id == "c2").unwrap();
+        assert!(!c2.enabled);
+        assert_eq!(c2.name, "删掉我");
+        assert!(
+            topics.iter().any(|t| t.kind == "news" && t.id == "esports"),
+            "v2 资讯主题并入统一列表"
+        );
+        assert!(
+            topics.iter().any(|t| t.kind == "news" && t.id == "history"),
+            "v4 补齐历史 AI 收集主题（与旧内置历史同名同 id）"
+        );
+        assert!(
+            topics.iter().any(|t| t.kind == "news" && t.id == "emotion"),
+            "v4 补齐情感 AI 收集主题"
+        );
     }
 
     #[test]

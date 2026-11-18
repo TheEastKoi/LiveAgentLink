@@ -11,6 +11,8 @@ const ready = ref(false);
 const testing = ref(false);
 const preview = ref("");
 const tokenUsed = ref(0);
+const probing = ref(false);
+const modelOptions = ref<string[]>([]);
 let saveTimer = 0;
 let keySaveTimer = 0;
 
@@ -45,6 +47,20 @@ async function test(): Promise<void> {
   }
 }
 
+async function probeModels(): Promise<void> {
+  probing.value = true;
+  try {
+    // 先保存 Key，探索用当前输入框里的最新值
+    await api.setAssistantApiKey(apiKey.value);
+    modelOptions.value = await api.listAiModels();
+    ElMessage.success(`发现 ${modelOptions.value.length} 个可用模型`);
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    probing.value = false;
+  }
+}
+
 watch(config, save, { deep: true });
 watch(apiKey, (key) => { saveKey(key); });
 
@@ -68,7 +84,7 @@ onBeforeUnmount(() => {
       <div class="panel-body">
         <div class="form-block"><label class="form-label">后端类型</label><el-input model-value="OpenAI 兼容接口" disabled /></div>
         <div class="form-block"><label class="form-label">Base URL</label><el-input v-model="config.aiBaseUrl" placeholder="https://api.deepseek.com/v1" /><p class="field-help">支持 DeepSeek、Ollama、LM Studio 等。本机回环地址的模型可不留 Key。</p></div>
-        <div class="form-block"><label class="form-label">模型名称</label><el-input v-model="config.aiModel" placeholder="deepseek-chat" /></div>
+        <div class="form-block"><label class="form-label">模型名称</label><div class="model-probe"><el-select v-model="config.aiModel" placeholder="点「探索模型」拉取，或直接输入模型名" clearable filterable allow-create default-first-option class="model-probe-select"><el-option v-for="name in modelOptions" :key="name" :value="name" :label="name" /></el-select><el-button size="small" :loading="probing" @click="probeModels">探索模型</el-button></div></div>
         <div class="form-block"><label class="form-label">API Key</label><el-input v-model="apiKey" type="password" show-password placeholder="保存到本机长期记忆，重启后自动恢复" /><p class="field-help">用户系统上线前按本机保存：写入本地数据库，重启软件自动恢复；不会上传或随配置导出。</p></div>
         <el-button class="test-ai" type="primary" :loading="testing" @click="test">真实测试 AI</el-button>
         <div v-if="preview" class="ai-preview"><strong>接口返回</strong><p>{{ preview }}</p></div>
