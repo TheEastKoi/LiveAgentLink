@@ -17,6 +17,8 @@ import { fmtClock } from "./utils";
 
 const snapshot = ref<ReplyQueueSnapshot | null>(null);
 const loading = ref(false);
+/** 简易日志抽屉 */
+const logDrawer = ref(false);
 let unlistenChanged: UnlistenFn | undefined;
 /** 变更事件节流：洪泛时合并刷新，不每个事件都拉快照 */
 let refreshTimer = 0;
@@ -288,6 +290,7 @@ function logKindLabel(kind: string): string {
             </p>
           </div>
           <div class="panel-heading-actions">
+            <el-button size="small" plain @click="logDrawer = true">日志{{ logEntries.length ? `（${logEntries.length}）` : "" }}</el-button>
             <el-button size="small" :type="paused ? 'success' : 'warning'" plain @click="togglePaused">{{ paused ? "恢复队列" : "暂停队列" }}</el-button>
             <el-button size="small" plain :disabled="!waiting.length" @click="clearPending">清空等待</el-button>
           </div>
@@ -318,34 +321,25 @@ function logKindLabel(kind: string): string {
       </section>
     </div>
 
-    <aside class="queue-side">
-      <section class="panel log-panel">
-        <div class="panel-header">
-          <div>
-            <h2 class="panel-title">简易日志</h2>
-            <p class="panel-subtitle">完成 / 丢弃即删，只留一行结果</p>
-          </div>
-          <span class="soft-badge">{{ logEntries.length }} 条</span>
+    <el-drawer v-model="logDrawer" title="简易日志" direction="rtl" size="420px" class="queue-log-drawer">
+      <p class="drawer-sub">完成 / 丢弃即删，只留一行结果</p>
+      <div class="queue-log">
+        <div v-for="(entry, index) in logEntries" :key="`${entry.at}-${index}`" class="queue-log-row" :class="`log-${entry.kind}`">
+          <span class="queue-time">{{ fmtClock(entry.at) }}</span>
+          <span class="log-kind">{{ logKindLabel(entry.kind) }}</span>
+          <span class="queue-log-line">{{ entry.line }}</span>
         </div>
-        <div class="queue-log">
-          <div v-for="(entry, index) in logEntries" :key="`${entry.at}-${index}`" class="queue-log-row" :class="`log-${entry.kind}`">
-            <span class="queue-time">{{ fmtClock(entry.at) }}</span>
-            <span class="log-kind">{{ logKindLabel(entry.kind) }}</span>
-            <span class="queue-log-line">{{ entry.line }}</span>
-          </div>
-          <div v-if="!logEntries.length" class="assistant-empty compact">暂无日志</div>
-        </div>
-      </section>
-    </aside>
+        <div v-if="!logEntries.length" class="assistant-empty compact">暂无日志</div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
 <style scoped>
 .queue-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  display: flex;
+  flex-direction: column;
   gap: 14px;
-  align-items: start;
 }
 .queue-main {
   display: flex;
@@ -446,16 +440,15 @@ function logKindLabel(kind: string): string {
   max-height: 380px;
   overflow-y: auto;
 }
-.queue-side {
-  position: sticky;
-  top: 0;
-}
 .queue-log {
-  height: 560px;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.drawer-sub {
+  margin: -6px 0 10px;
+  color: #909399;
+  font-size: 12px;
 }
 .queue-log-row {
   display: flex;
