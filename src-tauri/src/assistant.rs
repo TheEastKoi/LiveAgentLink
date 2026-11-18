@@ -303,6 +303,15 @@ pub struct AssistantConfig {
     /// 各陪伴风格独立的主播人设与回复边界提示词（key=风格；缺省回落 ai_system_prompt）
     #[serde(default)]
     pub persona_prompts: HashMap<String, String>,
+    /// 各陪伴风格的开场白/口头禅（每行一条；暖场开场可化用，口头禅自然穿插）
+    #[serde(default)]
+    pub persona_catchphrases: HashMap<String, Vec<String>>,
+    /// 各陪伴风格的回复字数上限（0 = 跟随全局 max_reply_chars）
+    #[serde(default)]
+    pub persona_max_chars: HashMap<String, u32>,
+    /// 各陪伴风格的 TTS 音色（Edge TTS voice 名；空 = 跟随全局设置）
+    #[serde(default)]
+    pub persona_tts_voices: HashMap<String, String>,
     /// 观众称呼方式（如「家人们」「宝子们」），注入人设；留空则不固定称呼
     #[serde(default)]
     pub audience_address: String,
@@ -389,6 +398,9 @@ impl Default for AssistantConfig {
             ai_model: "deepseek-chat".to_owned(),
             ai_system_prompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。".to_owned(),
             persona_prompts: HashMap::new(),
+            persona_catchphrases: HashMap::new(),
+            persona_max_chars: HashMap::new(),
+            persona_tts_voices: HashMap::new(),
             audience_address: String::new(),
             avoid_topics: String::new(),
             tts_enabled: true,
@@ -562,6 +574,40 @@ pub fn persona_prompt(
     default_persona_prompts()
         .remove("balanced")
         .unwrap_or_default()
+}
+
+impl AssistantConfig {
+    /// 生效的回复字数上限：当前陪伴风格的独立设定（10~500 内）优先，0 或未配置跟随全局。
+    pub fn effective_max_chars(&self) -> usize {
+        self.persona_max_chars
+            .get(&self.companion_style)
+            .copied()
+            .filter(|value| *value > 0)
+            .map(|value| value.clamp(10, 500) as usize)
+            .unwrap_or(self.max_reply_chars)
+    }
+
+    /// 当前风格的开场白/口头禅（去空白、去空行）。
+    pub fn persona_catchphrases(&self, style: &str) -> Vec<String> {
+        self.persona_catchphrases
+            .get(style)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|line| line.trim().to_owned())
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 当前风格的 TTS 音色覆盖（未配置或空串返回 None = 跟随全局）。
+    pub fn persona_tts_voice(&self, style: &str) -> Option<String> {
+        self.persona_tts_voices
+            .get(style)
+            .map(|voice| voice.trim().to_owned())
+            .filter(|voice| !voice.is_empty())
+    }
 }
 
 /// 旧配置迁移（计划文档 6）：serde 已丢弃旧字段，这里只补齐新语义。
@@ -2038,6 +2084,61 @@ mod tests {
             default_persona_prompts().contains_key("entertainment")
                 && default_persona_prompts().contains_key("worker"),
             "四种风格都有默认人设"
+        );
+    }
+
+    #[test]
+    fn effective_max_chars_prefers_style_then_global() {
+        let mut config = AssistantConfig {
+            max_reply_chars: 60,
+            ..AssistantConfig::default()
+        };
+        assert_eq!(config.effective_max_chars(), 60, "未配置跟随全局");
+        config.persona_max_chars.insert("worker".to_owned(), 25);
+        config.companion_style = "worker".to_owned();
+        assert_eq!(config.effective_max_chars(), 25, "风格独立字数生效");
+        config.companion_style = "balanced".to_owned();
+        assert_eq!(config.effective_max_chars(), 60, "其他风格仍跟随全局");
+        config.companion_style = "worker".to_owned();
+        config.persona_max_chars.insert("worker".to_owned(), 0);
+        assert_eq!(config.effective_max_chars(), 60, "0 表示跟随全局");
+        config.persona_max_chars.insert("worker".to_owned(), 9999);
+        assert_eq!(config.effective_max_chars(), 500, "越界收敛到 500");
+    }
+
+    #[test]
+    fn persona_catchphrases_and_tts_voice_helpers() {
+        let mut config = AssistantConfig::default();
+        assert!(config.persona_catchphrases("balanced").is_empty());
+        assert_eq!(config.persona_tts_voice("balanced"), None);
+        config.persona_catchphrases.insert(
+            "entertainment".to_owned(),
+            vec![
+                "来了老弟".to_owned(),
+                "  ".to_owned(),
+                "这波不亏".to_owned(),
+            ],
+        );
+        assert_eq!(
+            config.persona_catchphrases("entertainment"),
+            vec!["来了老弟".to_owned(), "这波不亏".to_owned()],
+            "去空白去空行"
+        );
+        config
+            .persona_tts_voices
+            .insert("emotional".to_owned(), " zh-CN-XiaoyiNeural ".to_owned());
+        assert_eq!(
+            config.persona_tts_voice("emotional"),
+            Some("zh-CN-XiaoyiNeural".to_owned()),
+            "音色覆盖去空白"
+        );
+        config
+            .persona_tts_voices
+            .insert("emotional".to_owned(), "  ".to_owned());
+        assert_eq!(
+            config.persona_tts_voice("emotional"),
+            None,
+            "空白视为未配置"
         );
     }
 

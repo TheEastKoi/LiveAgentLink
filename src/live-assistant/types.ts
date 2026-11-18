@@ -325,6 +325,12 @@ export interface AssistantConfig {
   interactionEnabled: boolean;
   /** 各陪伴风格独立的主播人设与回复边界提示词（key=风格；缺省回落 aiSystemPrompt） */
   personaPrompts: Record<string, string>;
+  /** 各陪伴风格的开场白/口头禅（每行一条） */
+  personaCatchphrases: Record<string, string[]>;
+  /** 各陪伴风格的回复字数上限（0 = 跟随全局 maxReplyChars） */
+  personaMaxChars: Record<string, number>;
+  /** 各陪伴风格的 TTS 音色（Edge TTS voice 名；空 = 跟随全局设置） */
+  personaTtsVoices: Record<string, string>;
   /** 观众称呼方式（如「家人们」），注入人设；留空则不固定称呼 */
   audienceAddress: string;
   /** 不主动聊的话题/禁区，观众提到时委婉带过 */
@@ -389,6 +395,9 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     aiSystemPrompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。",
     interactionEnabled: true,
     personaPrompts: {},
+    personaCatchphrases: {},
+    personaMaxChars: {},
+    personaTtsVoices: {},
     audienceAddress: "",
     avoidTopics: "",
     ttsEnabled: true,

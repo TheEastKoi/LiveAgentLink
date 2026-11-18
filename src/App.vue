@@ -83,14 +83,7 @@ const eventTypeOptions = Object.entries(eventTypeLabels.value).map(([value, labe
   value: value as EventType,
   label,
 }));
-const voices = [
-  { value: "zh-CN-XiaoxiaoNeural", label: "晓晓 · 温暖女声" },
-  { value: "zh-CN-XiaoyiNeural", label: "晓伊 · 清甜女声" },
-  { value: "zh-CN-YunjianNeural", label: "云健 · 沉稳男声" },
-  { value: "zh-CN-YunxiNeural", label: "云希 · 阳光男声" },
-  { value: "zh-CN-liaoning-XiaobeiNeural", label: "晓北 · 东北方言" },
-  { value: "zh-CN-shaanxi-XiaoniNeural", label: "小妮 · 陕西方言" },
-];
+import { VOICES as voices } from "./voices";
 
 const settings = ref<AppSettings>({
   enabled: true,

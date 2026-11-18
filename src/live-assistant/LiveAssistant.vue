@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { emit as emitTauri, listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { api } from "../api";
+import { VOICES } from "../voices";
 import { SpeechQueue } from "../speech";
 import {
   handleAssistantPerformance,
@@ -85,6 +86,30 @@ function selectCompanionStyle(key: string): void {
 function resetPersonaPrompt(): void {
   personaDraft.value = DEFAULT_PERSONAS[config.companionStyle] ?? DEFAULT_PERSONAS.balanced;
 }
+/** 当前风格的开场白/口头禅（每行一条） */
+const catchphraseDraft = computed<string>({
+  get: () => (config.personaCatchphrases[config.companionStyle] ?? []).join("\n"),
+  set: (value: string) => {
+    config.personaCatchphrases = {
+      ...config.personaCatchphrases,
+      [config.companionStyle]: splitLines(value),
+    };
+  },
+});
+/** 当前风格的回复字数上限（0 = 跟随全局） */
+const styleMaxChars = computed<number>({
+  get: () => config.personaMaxChars[config.companionStyle] ?? 0,
+  set: (value: number | undefined) => {
+    config.personaMaxChars = { ...config.personaMaxChars, [config.companionStyle]: value ?? 0 };
+  },
+});
+/** 当前风格的 TTS 音色（空 = 跟随全局） */
+const styleVoice = computed<string>({
+  get: () => config.personaTtsVoices[config.companionStyle] ?? "",
+  set: (value: string) => {
+    config.personaTtsVoices = { ...config.personaTtsVoices, [config.companionStyle]: value };
+  },
+});
 /** 主题添加默认权重 */
 const NEW_TOPIC_WEIGHT = 40;
 const newsSnapshots = ref<NewsTopicSnapshot[]>([]);
@@ -762,9 +787,9 @@ onMounted(async () => {
       if (event.payload.ok) addRecord("sent", "公屏回复 · 已发送", event.payload.warning || "页面已执行发送");
       else addRecord("error", "公屏回复 · 发送失败", event.payload.error || "未知错误");
     });
-    // 统一回复队列的 TTS：{taskId, text}
-    unlistenTts = await listen<{ taskId: string; text: string }>("assistant-tts", (event) => {
-      speechQueue.enqueue({ taskId: event.payload.taskId, text: event.payload.text });
+    // 统一回复队列的 TTS：{taskId, text, voice}（voice 为陪伴风格独立音色，空跟随全局）
+    unlistenTts = await listen<{ taskId: string; text: string; voice?: string }>("assistant-tts", (event) => {
+      speechQueue.enqueue({ taskId: event.payload.taskId, text: event.payload.text, voice: event.payload.voice || undefined });
     });
     // 字幕：正文进字幕插件，收到即回执（ack 表示展示链路已接收）
     unlistenSubtitle = await listen<{ taskId: string; text: string; source: string }>(
@@ -932,6 +957,20 @@ onBeforeUnmount(() => {
                 <div class="persona-extra-item">
                   <label class="form-label">不主动聊（禁区）</label>
                   <el-input v-model="config.avoidTopics" placeholder="例如：政治、争议八卦（观众提到时委婉带过）" :disabled="!config.interactionEnabled" />
+                </div>
+                <div class="persona-extra-item">
+                  <label class="form-label">开场白 / 口头禅</label>
+                  <el-input v-model="catchphraseDraft" type="textarea" :rows="3" placeholder="每行一条，例如：来了老弟 / 这波不亏（暖场开场可化用，口头禅自然穿插）" :disabled="!config.interactionEnabled" />
+                </div>
+                <div class="persona-extra-item">
+                  <label class="form-label">回复字数（0 = 跟随全局）</label>
+                  <el-input-number v-model="styleMaxChars" :min="0" :max="500" :step="5" style="width: 100%" :disabled="!config.interactionEnabled" />
+                </div>
+                <div class="persona-extra-item">
+                  <label class="form-label">TTS 音色（跟随全局 = 用软件语音设置）</label>
+                  <el-select v-model="styleVoice" clearable placeholder="跟随全局" style="width: 100%" :disabled="!config.interactionEnabled">
+                    <el-option v-for="voice in VOICES" :key="voice.value" :value="voice.value" :label="voice.label" />
+                  </el-select>
                 </div>
               </div>
             </div>

@@ -27,10 +27,12 @@ impl TtsService {
         Ok(Self { client })
     }
 
+    /// 合成语音；voice_override 非空时覆盖全局音色（陪伴风格的独立 TTS 音色）
     pub async fn synthesize(
         &self,
         text: String,
         settings: AppSettings,
+        voice_override: Option<String>,
     ) -> Result<SpeechAudio, String> {
         let text = text.trim().to_owned();
         if text.is_empty() {
@@ -39,8 +41,12 @@ impl TtsService {
         if text.chars().count() > 500 {
             return Err("单次播报内容不能超过 500 个字符".to_owned());
         }
+        let voice = voice_override
+            .map(|voice| voice.trim().to_owned())
+            .filter(|voice| !voice.is_empty())
+            .unwrap_or_else(|| settings.voice.clone());
         let options = SpeakOptions {
-            voice: settings.voice,
+            voice,
             rate: format!("{:+}%", settings.rate),
             volume: format!("{:+}%", settings.volume),
             output_format: "audio-24khz-48kbitrate-mono-mp3".to_owned(),

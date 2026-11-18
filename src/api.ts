@@ -42,7 +42,9 @@ export const api = {
     invoke<void>("update_settings", { settings }),
   simulateEvent: (event: LiveEvent) =>
     invoke<ProcessResult>("simulate_event", { event }),
-  speakText: (text: string) => invoke<SpeechAudio>("speak_text", { text }),
+  /** TTS 合成；voice 非空时覆盖全局音色（陪伴风格独立音色） */
+  speakText: (text: string, voice?: string) =>
+    invoke<SpeechAudio>("speak_text", { text, voice: voice ?? null }),
   getAssistantConfig: () => invoke<unknown>("get_assistant_config"),
   saveAssistantConfig: (config: unknown) =>
     invoke<void>("save_assistant_config", { config }),

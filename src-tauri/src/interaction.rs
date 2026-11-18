@@ -88,6 +88,10 @@ pub trait InteractionIO: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
     /// 任务到达终态后的收尾（写回运行统计等）。
     fn on_task_finished(&self, task: &QueueTask);
+    /// 当前激活陪伴风格的 TTS 音色覆盖（None = 跟随全局设置）。
+    fn tts_voice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 表演仲裁：相同动作/表情短冷却，避免复读式表演。
@@ -575,7 +579,11 @@ impl Interaction {
                 OutputKind::Tts if record.status == OutputStatus::Pending => {
                     self.io.emit(
                         "assistant-tts",
-                        json!({ "taskId": task.task_id, "text": text }),
+                        json!({
+                            "taskId": task.task_id,
+                            "text": text,
+                            "voice": self.io.tts_voice(),
+                        }),
                     );
                 }
                 OutputKind::Avatar if record.status == OutputStatus::Pending => {

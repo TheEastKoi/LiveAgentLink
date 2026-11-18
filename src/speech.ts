@@ -4,6 +4,8 @@ import { api } from "./api";
 export interface SpeechItem {
   taskId: string;
   text: string;
+  /** 陪伴风格独立音色覆盖；空则跟随全局设置 */
+  voice?: string;
 }
 
 interface SpeechCallbacks {
@@ -109,7 +111,7 @@ export class SpeechQueue {
       try {
         // 先合成、后开播：onItemStart 会驱动皮套口型，必须在音频就绪后触发，
         // 否则 Edge-TTS 网络合成的几秒里嘴巴空动，音画不同步
-        const result = await api.speakText(item.text);
+        const result = await api.speakText(item.text, item.voice);
         if (this.stopped || generation !== this.generation) break;
         this.callbacks.onItemStart?.(item.taskId, item.text);
         await this.play(result.audioBase64);

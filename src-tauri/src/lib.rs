@@ -171,14 +171,18 @@ fn simulate_event(
 }
 
 #[tauri::command]
-async fn speak_text(text: String, state: State<'_, AppState>) -> Result<SpeechAudio, String> {
+async fn speak_text(
+    text: String,
+    voice: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SpeechAudio, String> {
     let settings = state
         .settings
         .read()
         .expect("settings lock poisoned")
         .clone();
     let tts = state.tts.clone();
-    tts.synthesize(text, settings).await
+    tts.synthesize(text, settings, voice).await
 }
 
 #[tauri::command]
@@ -2051,6 +2055,16 @@ impl InteractionIO for LiveInteractionIO {
                 config.avoid_topics.trim()
             ));
         }
+        // 阶段三+：开场白/口头禅（暖场开场可化用，口头禅自然穿插、不要每句都带）
+        let catchphrases = config.persona_catchphrases(&config.companion_style);
+        if !catchphrases.is_empty() {
+            system.push_str(
+                "\n开场白与口头禅（暖场开场可化用这些句式；口头禅自然穿插，不要每句都用）：",
+            );
+            for line in catchphrases.iter().take(8) {
+                system.push_str(&format!("\n- {line}"));
+            }
+        }
         // 阶段四：当前时间作为所有生成的场景前提：AI 据此判断时事与「最近」的口径，
         // 保证时效性；不主动向观众报日期/时间，除非观众问到或话题确实需要。
         let (date, weekday, period) = topics::local_time_context(now_ms());
@@ -2060,7 +2074,7 @@ impl InteractionIO for LiveInteractionIO {
         if !performance_only {
             system.push_str(&format!(
                 "每次只输出一句自然、口语化的中文回复，不超过 {} 字。",
-                config.max_reply_chars
+                config.effective_max_chars()
             ));
         }
         if let Some(scene_prompt) = context.scene_ai_prompt.as_deref() {
@@ -2302,6 +2316,12 @@ impl InteractionIO for LiveInteractionIO {
             .read()
             .map(|settings| settings.enabled)
             .unwrap_or(false)
+    }
+
+    fn tts_voice(&self) -> Option<String> {
+        let state = self.app.state::<AppState>();
+        let config = state.assistant.config();
+        config.persona_tts_voice(&config.companion_style)
     }
 
     fn rehearsal(&self) -> bool {
