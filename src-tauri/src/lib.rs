@@ -1162,7 +1162,7 @@ async fn tick_assistant(
         });
     }
     // 暖场只负责调度：触发即入队，正文由统一生成器产出；失败不回退固定话术
-    if config.warmup_enabled {
+    if config.warmup_enabled && config.interaction_enabled {
         if let Some(trigger) = state.warmup.tick(&config, online, now_ms()) {
             match state.assistant.reserve_external("warmup") {
                 Ok(()) => {
@@ -1598,9 +1598,10 @@ async fn process_assistant_event(
             }
         }
     }
-    // 场景匹配：命中场景由 AI 现场生成；未命中场景的弹幕走内置 general-chat
+    // 场景匹配：命中场景由 AI 现场生成；未命中场景的弹幕走内置 general-chat。
+    // 「AI 互动总开关」关闭时不生成任何 AI 回复（弹幕播报/点歌/游戏不受影响）。
     let scene_hits: Vec<SceneHit>;
-    if !has_reply {
+    if !has_reply && config.interaction_enabled {
         let planned = state.assistant.plan_event(&event, now_ms());
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
             task_id: None,
@@ -2028,10 +2029,28 @@ impl InteractionIO for LiveInteractionIO {
         let context = &task.generation_context;
         let performance_only = context.performance_only;
         let json = config.ai_performance_enabled || performance_only;
+        // 阶段三+：每个陪伴风格可有独立人设与回复边界，缺省回落全局人设
+        let persona = assistant::persona_prompt(
+            &config.companion_style,
+            &config.persona_prompts,
+            &config.ai_system_prompt,
+        );
         let mut system = format!(
             "{}\n你是正在直播的主播。不要客服腔；不要加引号或解释；不要 @ 任何人；只能称呼当前指定观众的昵称，或不点名。",
-            config.ai_system_prompt
+            persona
         );
+        if !config.audience_address.trim().is_empty() {
+            system.push_str(&format!(
+                "\n称呼观众用「{}」，自然不生硬；语境不合适时可以不称呼。",
+                config.audience_address.trim()
+            ));
+        }
+        if !config.avoid_topics.trim().is_empty() {
+            system.push_str(&format!(
+                "\n不主动聊：{}；观众提到时委婉带过，不展开。",
+                config.avoid_topics.trim()
+            ));
+        }
         // 阶段四：当前时间作为所有生成的场景前提：AI 据此判断时事与「最近」的口径，
         // 保证时效性；不主动向观众报日期/时间，除非观众问到或话题确实需要。
         let (date, weekday, period) = topics::local_time_context(now_ms());

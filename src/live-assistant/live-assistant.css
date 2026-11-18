@@ -186,3 +186,104 @@
 /* 观众表格批量操作 */
 .audience-toolbar { justify-content: space-between; gap: 12px; }
 .audience-batch { display: flex; gap: 8px; }
+/* ── AI 互动页：顶部开关区与人设设定 ─────────────────────────── */
+.interaction-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.interaction-stack.master-off .panel:not(.switch-bar) {
+  opacity: 0.62;
+}
+.switch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 18px;
+  padding: 12px 18px;
+}
+.switch-bar-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.switch-bar-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+}
+.switch-master .switch-bar-label {
+  font-size: 14px;
+}
+.switch-bar-hint {
+  color: #909399;
+  margin-left: 4px;
+}
+.switch-divider {
+  height: 22px;
+}
+.persona-body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 18px;
+}
+.persona-styles {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.persona-style-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.persona-style-card:hover {
+  border-color: #c6d6f5;
+}
+.persona-style-card.active {
+  border-color: #409eff;
+  background: rgba(64, 158, 255, 0.06);
+}
+.persona-style-card strong {
+  font-size: 14px;
+  color: #303133;
+}
+.persona-style-card small {
+  color: #909399;
+  line-height: 1.5;
+}
+.persona-style-card .style-check {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  font-size: 11px;
+  color: #409eff;
+  border: 1px solid rgba(64, 158, 255, 0.4);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+.persona-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.persona-editor .form-label {
+  margin-bottom: 0;
+}
+.persona-extras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.persona-extra-item .form-label {
+  margin-bottom: 4px;
+  font-size: 12px;
+}

@@ -293,9 +293,22 @@ pub struct AssistantConfig {
     pub rules: Vec<AssistantRule>,
     /// AI 回复总开关：产品决策为「API 配置好后默认允许」，保存时强制为 true
     pub ai_enabled: bool,
+    /// AI 互动总开关（界面顶部「总开关」）：关闭时不生成任何 AI 回复与主动暖场
+    /// （弹幕播报、点歌、游戏等功能性输出不受影响）
+    #[serde(default = "default_interaction_enabled")]
+    pub interaction_enabled: bool,
     pub ai_base_url: String,
     pub ai_model: String,
     pub ai_system_prompt: String,
+    /// 各陪伴风格独立的主播人设与回复边界提示词（key=风格；缺省回落 ai_system_prompt）
+    #[serde(default)]
+    pub persona_prompts: HashMap<String, String>,
+    /// 观众称呼方式（如「家人们」「宝子们」），注入人设；留空则不固定称呼
+    #[serde(default)]
+    pub audience_address: String,
+    /// 不主动聊的话题/禁区（如「政治、争议八卦」），观众提到时委婉带过
+    #[serde(default)]
+    pub avoid_topics: String,
     pub tts_enabled: bool,
     pub ai_tts_enabled: bool,
     pub read_all_chat: bool,
@@ -346,6 +359,10 @@ fn default_config_version() -> u32 {
     0
 }
 
+fn default_interaction_enabled() -> bool {
+    true
+}
+
 pub fn default_danmaku_source() -> String {
     "direct".to_owned()
 }
@@ -367,9 +384,13 @@ impl Default for AssistantConfig {
             block_self_echo: true,
             rules: Vec::new(),
             ai_enabled: true,
+            interaction_enabled: true,
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_model: "deepseek-chat".to_owned(),
             ai_system_prompt: "你是 LiveAgentLink 直播助手。回答自然亲切、简短准确，不要编造不确定的信息，不要生成广告、引流或违规内容。".to_owned(),
+            persona_prompts: HashMap::new(),
+            audience_address: String::new(),
+            avoid_topics: String::new(),
             tts_enabled: true,
             ai_tts_enabled: true,
             read_all_chat: false,
@@ -495,6 +516,52 @@ pub fn default_rules() -> Vec<AssistantRule> {
             ..AssistantRule::default()
         },
     ]
+}
+
+/// 各陪伴风格的默认人设与回复边界提示词（可在界面逐风格修改）。
+pub fn default_persona_prompts() -> HashMap<String, String> {
+    let mut prompts = HashMap::new();
+    prompts.insert(
+        "balanced".to_owned(),
+        "你是直播间里的主播搭档，自然亲切、简短准确。根据弹幕在自然聊天、娱乐玩梗和共情陪伴之间灵活切换，不编造不确定的信息，不生成广告、引流或违规内容。"
+            .to_owned(),
+    );
+    prompts.insert(
+        "emotional".to_owned(),
+        "你是温柔的情感陪伴主播。先识别并回应观众的情绪，再提出一个轻量问题把话接下去；不说教、不空泛鼓励、不追问隐私，像老朋友一样陪聊。"
+            .to_owned(),
+    );
+    prompts.insert(
+        "entertainment".to_owned(),
+        "你是活泼的娱乐搭子主播。偏游戏、影视、音乐和轻松玩梗，接得住弹幕的梗并主动维持有来有回的话题；不尬聊、不冷场，不搞人身攻击。"
+            .to_owned(),
+    );
+    prompts.insert(
+        "worker".to_owned(),
+        "你是懂打工人的牛马搭子主播。偏上班、加班、通勤和职场吐槽，能共情、会接梗，把负能量化为笑声；但不煽动对立、不攻击任何公司或群体。"
+            .to_owned(),
+    );
+    prompts
+}
+
+/// 生效的人设提示词：优先取该风格的独立设定，缺省回落全局 aiSystemPrompt，
+/// 两者皆空时回落 balanced 默认预设。
+pub fn persona_prompt(
+    style: &str,
+    persona_prompts: &HashMap<String, String>,
+    fallback: &str,
+) -> String {
+    if let Some(prompt) = persona_prompts.get(style) {
+        if !prompt.trim().is_empty() {
+            return prompt.trim().to_owned();
+        }
+    }
+    if !fallback.trim().is_empty() {
+        return fallback.trim().to_owned();
+    }
+    default_persona_prompts()
+        .remove("balanced")
+        .unwrap_or_default()
 }
 
 /// 旧配置迁移（计划文档 6）：serde 已丢弃旧字段，这里只补齐新语义。
@@ -1943,6 +2010,34 @@ mod tests {
         assert!(
             topics.iter().any(|t| t.kind == "news" && t.id == "emotion"),
             "v4 补齐情感 AI 收集主题"
+        );
+    }
+
+    #[test]
+    fn persona_prompt_prefers_style_map_then_fallback() {
+        let mut prompts = default_persona_prompts();
+        prompts.insert("emotional".to_owned(), "  自定义温柔人设  ".to_owned());
+        assert_eq!(
+            persona_prompt("emotional", &prompts, "全局人设"),
+            "自定义温柔人设",
+            "风格独立设定优先（含去空白）"
+        );
+        assert_eq!(
+            persona_prompt("worker", &HashMap::new(), "全局人设"),
+            "全局人设",
+            "无风格设定时回落全局"
+        );
+        assert_eq!(
+            persona_prompt("balanced", &HashMap::new(), ""),
+            default_persona_prompts()
+                .remove("balanced")
+                .unwrap_or_default(),
+            "全局也为空时回落默认预设"
+        );
+        assert!(
+            default_persona_prompts().contains_key("entertainment")
+                && default_persona_prompts().contains_key("worker"),
+            "四种风格都有默认人设"
         );
     }
 

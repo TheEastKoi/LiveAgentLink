@@ -52,6 +52,39 @@ const sections = [
   { id: "settings" as const, label: "风控与设置" },
 ];
 const config = assistantConfig;
+/** 陪伴风格卡片：每种风格一套独立人设与回复边界 */
+const companionStyles = [
+  { key: "balanced", label: "综合陪伴", desc: "在自然、娱乐、共情之间灵活切换" },
+  { key: "emotional", label: "情感陪伴", desc: "先回应情绪，再轻轻抛个问题" },
+  { key: "entertainment", label: "娱乐搭子", desc: "游戏影视音乐梗，维持有来有回" },
+  { key: "worker", label: "牛马搭子", desc: "接得住职场吐槽，不煽动对立" },
+];
+/** 各风格默认人设（与 Rust default_persona_prompts 保持一致；「恢复默认」写回这些值） */
+const DEFAULT_PERSONAS: Record<string, string> = {
+  balanced: "你是直播间里的主播搭档，自然亲切、简短准确。根据弹幕在自然聊天、娱乐玩梗和共情陪伴之间灵活切换，不编造不确定的信息，不生成广告、引流或违规内容。",
+  emotional: "你是温柔的情感陪伴主播。先识别并回应观众的情绪，再提出一个轻量问题把话接下去；不说教、不空泛鼓励、不追问隐私，像老朋友一样陪聊。",
+  entertainment: "你是活泼的娱乐搭子主播。偏游戏、影视、音乐和轻松玩梗，接得住弹幕的梗并主动维持有来有回的话题；不尬聊、不冷场，不搞人身攻击。",
+  worker: "你是懂打工人的牛马搭子主播。偏上班、加班、通勤和职场吐槽，能共情、会接梗，把负能量化为笑声；但不煽动对立、不攻击任何公司或群体。",
+};
+const currentStyleLabel = computed(
+  () => companionStyles.find((style) => style.key === config.companionStyle)?.label ?? "综合陪伴",
+);
+/** 当前风格的人设草稿：直接读写 config.personaPrompts[companionStyle] */
+const personaDraft = computed<string>({
+  get: () => config.personaPrompts[config.companionStyle] ?? "",
+  set: (value: string) => {
+    config.personaPrompts = { ...config.personaPrompts, [config.companionStyle]: value };
+  },
+});
+const defaultPersonaPlaceholder = computed(
+  () => DEFAULT_PERSONAS[config.companionStyle] ?? DEFAULT_PERSONAS.balanced,
+);
+function selectCompanionStyle(key: string): void {
+  config.companionStyle = key;
+}
+function resetPersonaPrompt(): void {
+  personaDraft.value = DEFAULT_PERSONAS[config.companionStyle] ?? DEFAULT_PERSONAS.balanced;
+}
 /** 主题添加默认权重 */
 const NEW_TOPIC_WEIGHT = 40;
 const newsSnapshots = ref<NewsTopicSnapshot[]>([]);
@@ -841,13 +874,92 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-if="section === 'interaction'">
-      <div class="interaction-stack">
-        <section class="panel ai-reply-module"><div class="panel-header"><div><h2 class="panel-title">人设设定</h2></div><div class="panel-heading-actions"><span class="ai-badge">AI</span><el-switch v-model="config.aiPerformanceEnabled" active-text="语义表演" /><el-switch v-model="config.aiTtsEnabled" active-text="语音" /></div></div><div class="panel-body"><div class="ai-reply-grid"><div><label class="form-label">陪伴风格</label><el-radio-group v-model="config.companionStyle"><el-radio-button value="balanced">综合陪伴</el-radio-button><el-radio-button value="emotional">情感陪伴</el-radio-button><el-radio-button value="entertainment">娱乐搭子</el-radio-button><el-radio-button value="worker">牛马搭子</el-radio-button></el-radio-group><div class="form-block" style="margin-top: 12px"><label class="form-label">自定义补充 Prompt</label><el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" /></div><div class="token-usage"><span>本次 Token 消耗</span><strong>{{ tokenUsed }}</strong></div></div><div><label class="form-label">主播人设与回复边界</label><el-input v-model="config.aiSystemPrompt" type="textarea" :rows="6" resize="none" /></div></div><div class="form-block" style="margin-top: 12px"><label class="form-label">主动暖场</label><div class="warmup-inline-head"><el-switch v-model="config.warmupEnabled" active-text="开启主动暖场" /><el-switch v-model="config.warmupTtsEnabled" active-text="语音" :disabled="!config.warmupEnabled" /></div><div v-if="config.warmupEnabled" class="settings-form" style="margin-top: 8px"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" /><span>条</span></label></div></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">场景设定</h2></div><div class="panel-heading-actions"><el-button type="primary" size="small" :loading="refreshingIds.size > 0" @click="refreshAllNews">全部刷新资讯</el-button></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.liveScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">主题</label><div class="topic-toolbar"><el-button size="small" @click="addNewsTopic">新建主题</el-button><el-button size="small" @click="newsSettingsDialog = true">收集设置</el-button></div><div class="topic-list"><div v-for="topic in config.newsCollector.topics" :key="topic.id" class="topic-item"><div class="topic-item-row"><el-switch v-model="topic.enabled" /><el-input v-if="topic.kind !== 'builtin'" v-model="topic.name" :placeholder="topic.kind === 'text' ? '自定义话题' : '主题名称，如：英雄联盟电竞赛事'" class="topic-name" /><span v-else class="topic-name topic-name-text">{{ topic.name }}</span><el-input v-if="topic.kind !== 'builtin'" :model-value="topicKeywords(topic)" placeholder="弹幕命中关键词，逗号分隔" class="topic-keywords" @update:model-value="setTopicKeywords(topic, String($event))" /><span v-else class="topic-kind">本地</span><el-input-number v-model="topic.weight" :min="0" :max="100" size="small" :disabled="!topic.enabled" /><el-button v-if="topic.kind === 'news'" size="small" :loading="isRefreshing(topic.id)" @click="refreshNewsTopic(topic.id)">刷新</el-button><el-button v-if="topic.kind !== 'builtin'" size="small" text type="danger" @click="removeNewsTopic(topic.id)">删除</el-button></div><div v-if="topic.kind === 'news'" class="news-topic-status"><template v-if="newsById.get(topic.id)?.status.running">收集中…</template><template v-else-if="newsById.get(topic.id)?.status.lastError"><span class="news-topic-error">上次失败：{{ newsById.get(topic.id)?.status.lastError }}</span></template><template v-else-if="newsById.get(topic.id)?.status.lastOkAt">上次成功 {{ fmtNewsTime(newsById.get(topic.id)?.status.lastOkAt ?? 0) }} · {{ newsById.get(topic.id)?.entries.length ?? 0 }} 条可用</template><template v-else>尚未收集</template></div><div v-if="topic.kind === 'news'" v-for="entry in (newsById.get(topic.id)?.entries ?? [])" :key="entry.id" class="news-entry"><div class="news-entry-head"><strong>{{ entry.title }}</strong><small>{{ entry.source }} · 收集于 {{ fmtNewsTime(entry.fetchedAt) }}</small><el-button text type="danger" size="small" @click="removeNewsEntry(topic.id, entry.id)">删除</el-button></div><p>{{ entry.summary }}</p></div></div></div></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">AI 互动预设</h2></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
+      <div class="interaction-stack" :class="{ 'master-off': !config.interactionEnabled }">
+        <div class="panel switch-bar">
+          <div class="switch-bar-item switch-master">
+            <span class="switch-bar-label">总开关</span>
+            <el-switch v-model="config.interactionEnabled" />
+            <small class="switch-bar-hint">{{ config.interactionEnabled ? "AI 回复与主动暖场运行中" : "已关闭：不生成任何 AI 回复与主动暖场" }}</small>
+          </div>
+          <el-divider direction="vertical" class="switch-divider" />
+          <div class="switch-bar-item"><span class="switch-bar-label">AI 语音</span><el-switch v-model="config.aiTtsEnabled" :disabled="!config.interactionEnabled" /></div>
+          <div class="switch-bar-item"><span class="switch-bar-label">语义表演</span><el-switch v-model="config.aiPerformanceEnabled" :disabled="!config.interactionEnabled" /></div>
+          <el-divider direction="vertical" class="switch-divider" />
+          <div class="switch-bar-item"><span class="switch-bar-label">主动暖场</span><el-switch v-model="config.warmupEnabled" :disabled="!config.interactionEnabled" /></div>
+          <div class="switch-bar-item"><span class="switch-bar-label">暖场语音</span><el-switch v-model="config.warmupTtsEnabled" :disabled="!config.interactionEnabled || !config.warmupEnabled" /></div>
+        </div>
+
+        <section class="panel persona-panel">
+          <div class="panel-header">
+            <div><h2 class="panel-title">人设设定</h2><p class="panel-subtitle">每种陪伴风格一套独立人设与回复边界，随生成实时切换</p></div>
+          </div>
+          <div class="panel-body persona-body">
+            <div class="persona-styles">
+              <div
+                v-for="style in companionStyles"
+                :key="style.key"
+                class="persona-style-card"
+                :class="{ active: config.companionStyle === style.key }"
+                @click="selectCompanionStyle(style.key)"
+              >
+                <strong>{{ style.label }}</strong>
+                <small>{{ style.desc }}</small>
+                <span v-if="config.companionStyle === style.key" class="style-check">使用中</span>
+              </div>
+            </div>
+            <div class="persona-editor">
+              <div class="persona-editor-head">
+                <label class="form-label">{{ currentStyleLabel }} · 主播人设与回复边界</label>
+                <el-button text size="small" type="primary" :disabled="!config.interactionEnabled" @click="resetPersonaPrompt">恢复默认</el-button>
+              </div>
+              <el-input
+                v-model="personaDraft"
+                type="textarea"
+                :rows="6"
+                resize="none"
+                :placeholder="defaultPersonaPlaceholder"
+                :disabled="!config.interactionEnabled"
+              />
+              <div class="persona-extras">
+                <div class="persona-extra-item">
+                  <label class="form-label">自定义补充 Prompt</label>
+                  <el-input v-model="config.companionCustomPrompt" placeholder="例如：多用弹幕梗，语速轻快…" :disabled="!config.interactionEnabled" />
+                </div>
+                <div class="persona-extra-item">
+                  <label class="form-label">观众称呼</label>
+                  <el-input v-model="config.audienceAddress" placeholder="例如：家人们 / 宝子们（留空则不固定称呼）" :disabled="!config.interactionEnabled" />
+                </div>
+                <div class="persona-extra-item">
+                  <label class="form-label">不主动聊（禁区）</label>
+                  <el-input v-model="config.avoidTopics" placeholder="例如：政治、争议八卦（观众提到时委婉带过）" :disabled="!config.interactionEnabled" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div><h2 class="panel-title">主动暖场设定</h2><p class="panel-subtitle">安静时按直播话题预设与最近弹幕生成暖场话；开关与语音在顶部开关区</p></div>
+          </div>
+          <div class="panel-body">
+            <div class="settings-form">
+              <label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
+              <label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>人</span></label>
+              <label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
+              <label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
+              <label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>条</span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel scene-panel">
+          <div class="panel-header"><div><h2 class="panel-title">场景设定</h2></div><div class="panel-heading-actions"><el-button type="primary" size="small" :loading="refreshingIds.size > 0" @click="refreshAllNews">全部刷新资讯</el-button></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.liveScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">直播话题预设</label><div class="topic-toolbar"><el-button size="small" @click="addNewsTopic">新建话题</el-button><el-button size="small" @click="newsSettingsDialog = true">收集设置</el-button></div><div class="topic-list"><div v-for="topic in config.newsCollector.topics" :key="topic.id" class="topic-item"><div class="topic-item-row"><el-switch v-model="topic.enabled" /><el-input v-if="topic.kind !== 'builtin'" v-model="topic.name" :placeholder="topic.kind === 'text' ? '自定义话题' : '主题名称，如：英雄联盟电竞赛事'" class="topic-name" /><span v-else class="topic-name topic-name-text">{{ topic.name }}</span><el-input v-if="topic.kind !== 'builtin'" :model-value="topicKeywords(topic)" placeholder="弹幕命中关键词，逗号分隔" class="topic-keywords" @update:model-value="setTopicKeywords(topic, String($event))" /><span v-else class="topic-kind">本地</span><el-input-number v-model="topic.weight" :min="0" :max="100" size="small" :disabled="!topic.enabled" /><el-button v-if="topic.kind === 'news'" size="small" :loading="isRefreshing(topic.id)" @click="refreshNewsTopic(topic.id)">刷新</el-button><el-button v-if="topic.kind !== 'builtin'" size="small" text type="danger" @click="removeNewsTopic(topic.id)">删除</el-button></div><div v-if="topic.kind === 'news'" class="news-topic-status"><template v-if="newsById.get(topic.id)?.status.running">收集中…</template><template v-else-if="newsById.get(topic.id)?.status.lastError"><span class="news-topic-error">上次失败：{{ newsById.get(topic.id)?.status.lastError }}</span></template><template v-else-if="newsById.get(topic.id)?.status.lastOkAt">上次成功 {{ fmtNewsTime(newsById.get(topic.id)?.status.lastOkAt ?? 0) }} · {{ newsById.get(topic.id)?.entries.length ?? 0 }} 条可用</template><template v-else>尚未收集</template></div><div v-if="topic.kind === 'news'" v-for="entry in (newsById.get(topic.id)?.entries ?? [])" :key="entry.id" class="news-entry"><div class="news-entry-head"><strong>{{ entry.title }}</strong><small>{{ entry.source }} · 收集于 {{ fmtNewsTime(entry.fetchedAt) }}</small><el-button text type="danger" size="small" @click="removeNewsEntry(topic.id, entry.id)">删除</el-button></div><p>{{ entry.summary }}</p></div></div></div></div></div></section>
+
+        <section class="panel scene-panel">
+          <div class="panel-header"><div><h2 class="panel-title">AI 互动预设</h2></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" :disabled="!config.interactionEnabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
       </div>
     </template>
-
     <ReplyQueuePanel v-if="section === 'queue'" />
 
     <template v-if="section === 'songs'">
