@@ -103,7 +103,8 @@ const styleMaxChars = computed<number>({
     config.personaMaxChars = { ...config.personaMaxChars, [config.companionStyle]: value ?? 0 };
   },
 });
-/** 当前风格的 TTS 音色（空 = 跟随全局） */
+/** 当前风格的 TTS 音色（空 = 跟随全局；breeze 供应商下为音色描述） */
+const ttsProvider = ref("edge");
 const styleVoice = computed<string>({
   get: () => config.personaTtsVoices[config.companionStyle] ?? "",
   set: (value: string) => {
@@ -172,6 +173,7 @@ function removeNewsTopic(topicId: string): void {
   if (index >= 0) config.newsCollector.topics.splice(index, 1);
 }
 const newsSettingsDialog = ref(false);
+const warmupSettingsDialog = ref(false);
 function topicKeywords(topic: TopicConfig): string {
   return topic.keywords.join("，");
 }
@@ -188,7 +190,6 @@ let unlistenNews: UnlistenFn | undefined;
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
-const records = ref<{ id: string; time: string; kind: string; text: string; detail: string }[]>([]);
 /** 观众表：后端整体过滤 + 排序后分页取数，前端只渲染当前页（最多 50 行） */
 const audienceRows = ref<AudienceRecord[]>([]);
 const audienceTotal = ref(0);
@@ -348,7 +349,6 @@ let speechActive = false;
 /** 统一回复队列的 TTS 播放：按 taskId 回报 started/ended/failed */
 const speechQueue = new SpeechQueue({
   onItemStart: (taskId, text) => {
-    addRecord("info", "TTS 播报", text);
     void api.ackReplyOutput(taskId, "tts", "started");
     if (!speechActive) {
       speechActive = true;
@@ -369,16 +369,11 @@ const speechQueue = new SpeechQueue({
   },
 });
 
-function addRecord(kind: string, text: string, detail = ""): void {
-  records.value.unshift({ id: uid("record"), time: fmtClock(Date.now()), kind, text, detail });
-  if (records.value.length > 200) records.value.length = 200;
-}
 
 function saveConfig(): void {
   if (!ready.value) return;
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
-    void api.saveAssistantConfig(config).catch((error) => addRecord("error", "助手配置保存失败", String(error)));
   }, 250);
 }
 
@@ -419,10 +414,7 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
   try {
     const result = await api.processAssistantEvent(event, tabId, simulated);
     tokenUsed.value = result.tokenUsed;
-    for (const record of result.records) {
-      addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (record.status === "queued") replied.value += 1;
-    }
+    replied.value += result.records.filter((record) => record.status === "queued").length;
     // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排（即时展示，不经回复队列）
     if (event.type === "chat" && event.content) {
       void pushDanmaku(event.user?.nickname ?? "观众", event.content);
@@ -432,7 +424,6 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
     }
     void refreshAudienceThrottled();
   } catch (error) {
-    addRecord("error", "事件处理失败", String(error));
   }
 }
 
@@ -467,7 +458,6 @@ async function drainFrames(): Promise<void> {
       if (batch.length > FRAME_BACKLOG_LIMIT) {
         const dropped = batch.length - 2;
         batch = batch.slice(-2);
-        addRecord("warning", "事件洪泛保护", `直播间事件过多，已丢弃 ${dropped} 个积压帧，仅处理最新`);
       }
       try {
         // 看门狗：后端偶尔会很慢（点歌搜索等），串行等待会把后续弹幕全部堵住，
@@ -475,7 +465,6 @@ async function drainFrames(): Promise<void> {
         let watchdog = 0;
         const guard = new Promise<void>((resolve) => {
           watchdog = window.setTimeout(() => {
-            addRecord("warning", "事件处理超时", "单批事件处理超过 20 秒仍未返回，已跳过等待，后续事件继续处理");
             resolve();
           }, 20_000);
         });
@@ -485,7 +474,6 @@ async function drainFrames(): Promise<void> {
           window.clearTimeout(watchdog);
         }
       } catch (error) {
-        addRecord("error", "帧处理失败", String(error));
       }
     }
   } finally {
@@ -499,7 +487,6 @@ async function processFrame(frame: DecodedFrame): Promise<void> {
   // 任何帧（含抖音心跳帧）都说明弹幕 socket 还活着；只在有事件时刷新会让安静直播间
   // 15 秒无弹幕就误报「未连接」，状态来回跳动
   lastFrameAt.value = Date.now();
-  for (const method of frame.unknown) addRecord("warning", "未知协议消息已跳过", method);
   // 超过 20 秒的过期事件直接丢弃：后端反正也会按过期拒绝，没必要再花 IPC 往返
   const fresh = frame.events.filter((event) => event.ts > 0 && Date.now() - event.ts <= 20_000);
   if (!fresh.length) return;
@@ -511,7 +498,6 @@ async function processFrame(frame: DecodedFrame): Promise<void> {
     cumulative.value = statsEvent.stats.cumulative || cumulative.value;
   }
   if (fresh.some((event) => event.controlStatus === 0)) {
-    addRecord("event", "直播控制", "检测到直播结束状态");
   }
   for (const event of fresh) {
     await processEvent(event, frame.tabId);
@@ -553,7 +539,6 @@ async function requestSong(): Promise<void> {
   songBusy.value = true;
   try {
     songState.value = await api.requestSong(songQuery.value, "local-host", "主播测试");
-    addRecord("sent", "点歌成功", `${songState.value.current?.title || songQuery.value} 已提交播放器`);
   } catch (error) {
     ElMessage.error(String(error));
   } finally {
@@ -661,13 +646,6 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
       : payload.raw
         ? "原唱播放中（未检测到 QQ 音乐客户端，软件内播放）"
         : "原唱播放中（未配置演唱引擎）";
-    addRecord(
-      "info",
-      "Live2D 演唱",
-      `${payload.title} - ${payload.artist} · ${
-        prepared.converted ? "SVC 转换" : payload.raw ? "原唱（QQ 音乐缺失回退）" : "原唱对口型"
-      }`,
-    );
     const done = new Promise<void>((resolve) => {
       audio.onended = () => resolve();
       audio.onerror = () => resolve();
@@ -677,7 +655,6 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
     await done;
   } catch (error) {
     if (generation === singGeneration) {
-      addRecord("error", "演唱播放失败", String(error));
       // 播不了就切下一首，避免队列卡死
       void skipSong();
     }
@@ -694,12 +671,8 @@ async function runAssistantTick(): Promise<void> {
     ]);
     songState.value = songs;
     tokenUsed.value = result.tokenUsed;
-    for (const record of result.records) {
-      addRecord(record.status, record.ruleName, record.text || record.detail);
-      if (record.status === "queued") replied.value += 1;
-    }
+    replied.value += result.records.filter((record) => record.status === "queued").length;
   } catch (error) {
-    addRecord("error", "暖场调度失败", String(error));
   }
 }
 
@@ -784,8 +757,6 @@ onMounted(async () => {
       currentTabId.value = event.payload.tabId;
     });
     unlistenResult = await listen<ReplyResult>("assistant-reply-result", (event) => {
-      if (event.payload.ok) addRecord("sent", "公屏回复 · 已发送", event.payload.warning || "页面已执行发送");
-      else addRecord("error", "公屏回复 · 发送失败", event.payload.error || "未知错误");
     });
     // 统一回复队列的 TTS：{taskId, text, voice}（voice 为陪伴风格独立音色，空跟随全局）
     unlistenTts = await listen<{ taskId: string; text: string; voice?: string }>("assistant-tts", (event) => {
@@ -821,7 +792,6 @@ onMounted(async () => {
       // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
       config.roomUrl = `https://live.douyin.com/${roomId}`;
       bindGraceUntil.value = Date.now() + 15000;
-      addRecord("info", "已自动识别真实房间号", `绑定已切换到 ${roomId}，无需手动换算`);
       ElMessage.success(`已自动识别真实房间号并更新绑定：${roomId}`);
     });
     unlistenBound = await listen<{ roomUrl: string }>("assistant-room-bound", (event) => {
@@ -830,7 +800,6 @@ onMounted(async () => {
       // 扩展「链接直播间」：桥接已更新绑定并持久化，这里只同步绑定框（deep watch 会再次保存，值一致）
       config.roomUrl = roomUrl;
       bindGraceUntil.value = Date.now() + 15000;
-      addRecord("info", "已从扩展链接直播间", `绑定已更新为 ${roomUrl}`);
       ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
     });
     unlistenDanmaku = await listen<{ state: string; detail: string }>(
@@ -849,11 +818,11 @@ onMounted(async () => {
     clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
     void loadNewsSnapshot();
+    api.getSettings().then((appSettings) => { ttsProvider.value = appSettings.ttsProvider; }).catch(() => undefined);
     unlistenNews = await listen("news-collector-changed", () => {
       void loadNewsSnapshot();
     });
   } catch (error) {
-    addRecord("error", "助手初始化失败", String(error));
   }
 });
 
@@ -909,7 +878,7 @@ onBeforeUnmount(() => {
           <div class="switch-bar-item"><span class="switch-bar-label">AI 语音</span><el-switch v-model="config.aiTtsEnabled" :disabled="!config.interactionEnabled" /></div>
           <div class="switch-bar-item"><span class="switch-bar-label">语义表演</span><el-switch v-model="config.aiPerformanceEnabled" :disabled="!config.interactionEnabled" /></div>
           <el-divider direction="vertical" class="switch-divider" />
-          <div class="switch-bar-item"><span class="switch-bar-label">主动暖场</span><el-switch v-model="config.warmupEnabled" :disabled="!config.interactionEnabled" /></div>
+          <div class="switch-bar-item"><span class="switch-bar-label">主动暖场</span><el-button text size="small" class="warmup-gear" :disabled="!config.interactionEnabled" title="暖场调度设置" @click="warmupSettingsDialog = true"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></el-button><el-switch v-model="config.warmupEnabled" :disabled="!config.interactionEnabled" /></div>
           <div class="switch-bar-item"><span class="switch-bar-label">暖场语音</span><el-switch v-model="config.warmupTtsEnabled" :disabled="!config.interactionEnabled || !config.warmupEnabled" /></div>
           <el-divider direction="vertical" class="switch-divider" />
           <div class="switch-bar-item">
@@ -971,27 +940,13 @@ onBeforeUnmount(() => {
                   <el-input-number v-model="styleMaxChars" :min="0" :max="500" :step="5" style="width: 100%" :disabled="!config.interactionEnabled" />
                 </div>
                 <div class="persona-extra-item">
-                  <label class="form-label">TTS 音色（跟随全局 = 用软件语音设置）</label>
-                  <el-select v-model="styleVoice" clearable placeholder="跟随全局" style="width: 100%" :disabled="!config.interactionEnabled">
+                  <label class="form-label">{{ ttsProvider === "breeze" ? "音色描述（Breeze，留空 = 跟随全局描述）" : "TTS 音色（跟随全局 = 用软件语音设置）" }}</label>
+                  <el-input v-if="ttsProvider === 'breeze'" v-model="styleVoice" type="textarea" :rows="2" placeholder="例如：活泼甜美的少女音，语速轻快带笑" :disabled="!config.interactionEnabled" />
+                  <el-select v-else v-model="styleVoice" clearable placeholder="跟随全局" style="width: 100%" :disabled="!config.interactionEnabled">
                     <el-option v-for="voice in VOICES" :key="voice.value" :value="voice.value" :label="voice.label" />
                   </el-select>
                 </div>
               </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-header">
-            <div><h2 class="panel-title">主动暖场设定</h2></div>
-          </div>
-          <div class="panel-body">
-            <div class="settings-form">
-              <label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
-              <label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>人</span></label>
-              <label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
-              <label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label>
-              <label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>条</span></label>
             </div>
           </div>
         </section>
@@ -1018,8 +973,11 @@ onBeforeUnmount(() => {
 
     <template v-if="section === 'settings'">
       <div class="assistant-settings-grid"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">发送风控</h2><p class="panel-subtitle">所有场景与 AI 回复共用，统一回复队列有容量与有效期控制</p></div></div><div class="panel-body"><div class="settings-form"><label>全局发送间隔<el-input-number v-model="config.replyCooldownMs" :min="3000" :step="500" /><span>毫秒</span></label><label>每分钟最多回复<el-input-number v-model="config.maxRepliesPerMin" :min="1" :max="60" /><span>条</span></label><label>同一用户每分钟<el-input-number v-model="config.maxRepliesPerUserPerMin" :min="1" :max="20" /><span>条</span></label><label>单条回复字数<el-input-number v-model="config.maxReplyChars" :min="10" :max="100" /><span>字</span></label><label>单事件最多场景<el-input-number v-model="config.maxRulesPerEvent" :min="1" :max="3" /><span>条</span></label></div><el-checkbox v-model="config.blockSelfEcho">忽略自己回复的回显</el-checkbox></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">身份与过滤</h2><p class="panel-subtitle">避免主播自问自答及不良内容触发</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">我的昵称</label><el-input v-model="config.myNickname" /></div><div class="form-block"><label class="form-label">我的用户 ID（更精确）</label><el-input v-model="config.myUserId" /></div><div class="form-block"><label class="form-label">屏蔽关键词（每行一个）</label><el-input :model-value="config.blockedKeywords.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedKeywords = splitLines(String($event))" /></div><div class="form-block"><label class="form-label">忽略用户（昵称或 ID，每行一个）</label><el-input :model-value="config.blockedUsers.join('\n')" type="textarea" :rows="3" @update:model-value="config.blockedUsers = splitLines(String($event))" /></div><el-button @click="exportConfig">导出配置（不含 Key）</el-button></div></section></div>
-      <section class="panel records-panel"><div class="panel-header"><div><h2 class="panel-title">回复与运行记录</h2><p class="panel-subtitle">入队、丢弃、发送成功、限流和错误均在这里显示；顺序与归属以“回复队列”页为准</p></div><el-button text @click="records = []">清空</el-button></div><div class="assistant-records"><div v-for="record in records" :key="record.id" :class="record.kind"><time>{{ record.time }}</time><div><strong>{{ record.text }}</strong><p>{{ record.detail }}</p></div></div></div></section>
     </template>
+
+    <el-dialog v-model="warmupSettingsDialog" title="主动暖场设定" width="480px" append-to-body>
+      <div class="settings-form"><label>无人说话等待<el-input-number v-model="config.warmupIdleSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label><label>人少阈值<el-input-number v-model="config.warmupLowViewerThreshold" :min="0" :max="100" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>人</span></label><label>人少时等待<el-input-number v-model="config.warmupLowViewerSec" :min="10" :max="600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label><label>两次暖场间隔<el-input-number v-model="config.warmupMinIntervalSec" :min="30" :max="3600" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>秒</span></label><label>每小时最多<el-input-number v-model="config.warmupMaxPerHour" :min="1" :max="60" :disabled="!config.interactionEnabled || !config.warmupEnabled" /><span>条</span></label></div>
+    </el-dialog>
 
     <el-dialog v-model="newsSettingsDialog" title="资讯收集设置" width="480px" append-to-body>
       <div class="settings-form"><label>自动收集<el-switch v-model="config.newsCollector.autoCollect" /></label><label>收集间隔<el-input-number v-model="config.newsCollector.intervalMin" :min="5" :max="720" /><span>分钟</span></label><label>条目有效期<el-input-number v-model="config.newsCollector.entryTtlHours" :min="1" :max="168" /><span>小时</span></label><label>每主题保留<el-input-number v-model="config.newsCollector.maxEntriesPerTopic" :min="1" :max="30" /><span>条</span></label></div>

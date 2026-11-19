@@ -435,7 +435,7 @@ async function syncEffects(): Promise<void> {
     const canvas = root.querySelector<HTMLCanvasElement>(
       `canvas[data-decor-id="${decor.id}"]`,
     );
-    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect));
+    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect, () => decor.effectScale ?? 1));
   }
 }
 

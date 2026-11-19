@@ -141,6 +141,8 @@ export interface AvatarDecoration {
   src: string;
   /** effect 类型的动效预设 id（见 effects.ts），其余类型为空串 */
   effect: string;
+  /** effect 类型：粒子大小倍率（0.4-2.5，缺省 1=原始大小），只影响飘落物/星星等粒子尺寸 */
+  effectScale?: number;
   /** text 类型的文字内容，其余类型为空串 */
   text: string;
   /** text 类型：文字颜色（#rrggbb） */
@@ -205,6 +207,7 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
         name: typeof item.name === "string" && item.name ? item.name : `图层 ${index + 1}`,
         src: item.src as string,
         effect: typeof item.effect === "string" ? item.effect : "",
+        effectScale: clampNum(item.effectScale, 0.4, 2.5, 1),
         text: typeof item.text === "string" ? item.text : "",
         color,
         fontSize: clampNum(item.fontSize, 1, 40, 8),

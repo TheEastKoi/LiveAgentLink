@@ -42,12 +42,32 @@ export interface AppSettings {
   voice: string;
   rate: number;
   volume: number;
+  /** TTS 供应商：edge=Edge-TTS / breeze=Breeze TTS 2 */
+  ttsProvider: string;
+  /** Breeze 部署方式：false=本地服务 / true=托管 API（音色库） */
+  breezeHosted: boolean;
+  /** 托管 API 音色库选中的 voice_id */
+  breezeVoiceId: string;
+  breezeBaseUrl: string;
+  breezeApiKey: string;
+  /** 音色模式：design=描述生成 / clone=声音克隆 / direction=克隆+指令 */
+  breezeMode: string;
+  breezeInstruction: string;
+  breezeRefText: string;
+  breezeRefAudio: string;
+  breezeCfgScale: number;
 }
 
 export interface SpeechAudio {
   text: string;
   audioBase64: string;
   mimeType: string;
+}
+
+/** Breeze 托管 API 音色库条目 */
+export interface BreezeVoiceInfo {
+  voiceId: string;
+  name: string;
 }
 
 export interface Live2dModelInfo {

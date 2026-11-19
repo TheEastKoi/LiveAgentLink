@@ -322,7 +322,6 @@ function logKindLabel(kind: string): string {
     </div>
 
     <el-drawer v-model="logDrawer" title="简易日志" direction="rtl" size="420px" class="queue-log-drawer">
-      <p class="drawer-sub">完成 / 丢弃即删，只留一行结果</p>
       <div class="queue-log">
         <div v-for="(entry, index) in logEntries" :key="`${entry.at}-${index}`" class="queue-log-row" :class="`log-${entry.kind}`">
           <span class="queue-time">{{ fmtClock(entry.at) }}</span>
@@ -444,11 +443,6 @@ function logKindLabel(kind: string): string {
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-.drawer-sub {
-  margin: -6px 0 10px;
-  color: #909399;
-  font-size: 12px;
 }
 .queue-log-row {
   display: flex;

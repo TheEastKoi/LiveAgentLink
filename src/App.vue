@@ -47,7 +47,7 @@ import GamesPanel from "./live-assistant/GamesPanel.vue";
 import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
-import type { AppSettings, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
+import type { AppSettings, BreezeVoiceInfo, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
 
 type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "rules" | "logs";
 
@@ -91,6 +91,16 @@ const settings = ref<AppSettings>({
   voice: "zh-CN-XiaoxiaoNeural",
   rate: 0,
   volume: 0,
+  ttsProvider: "edge",
+  breezeHosted: false,
+  breezeVoiceId: "",
+  breezeBaseUrl: "http://127.0.0.1:7860",
+  breezeApiKey: "",
+  breezeMode: "design",
+  breezeInstruction: "",
+  breezeRefText: "",
+  breezeRefAudio: "",
+  breezeCfgScale: 4,
 });
 const rules = ref<TriggerRule[]>([]);
 const totalEvents = ref(0);
@@ -203,9 +213,22 @@ const filteredLogs = computed(() =>
   logFilter.value === "all" ? logs.value : logs.value.filter((entry) => entry.kind === logFilter.value),
 );
 const speaking = computed(() => currentSpeech.value.length > 0);
-const currentVoiceLabel = computed(
-  () => voices.find((voice) => voice.value === settings.value.voice)?.label ?? settings.value.voice,
-);
+const currentVoiceLabel = computed(() => {
+  if (settings.value.ttsProvider === "breeze") {
+    if (settings.value.breezeHosted) {
+      const picked = breezeVoices.value.find((voice) => voice.voiceId === settings.value.breezeVoiceId);
+      return `Breeze · ${picked?.name ?? (settings.value.breezeVoiceId || "未选音色")}`;
+    }
+    const modeLabel =
+      settings.value.breezeMode === "clone"
+        ? "声音克隆"
+        : settings.value.breezeMode === "direction"
+          ? "克隆 + 指令"
+          : "描述生成";
+    return `Breeze · ${modeLabel}`;
+  }
+  return voices.find((voice) => voice.value === settings.value.voice)?.label ?? settings.value.voice;
+});
 let speechActive = false;
 const speechQueue = new SpeechQueue({
   onItemStart: (_taskId, text) => {
@@ -385,6 +408,66 @@ async function persistSettings(showMessage = false): Promise<void> {
   } finally {
     savingSettings.value = false;
   }
+}
+
+/* ---------- Breeze 参考音频选择 ---------- */
+
+const breezeRefFileInput = ref<HTMLInputElement>();
+const breezeRefAudioName = computed(() => {
+  const path = settings.value.breezeRefAudio;
+  if (!path) return "";
+  const segments = path.split(/[\\/]/);
+  return segments[segments.length - 1] || path;
+});
+
+async function onBreezeRefFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    settings.value.breezeRefAudio = await api.saveBreezeRefAudio(bytes);
+    await persistSettings();
+    ElMessage.success("参考音频已保存");
+  } catch (error) {
+    ElMessage.error(`参考音频保存失败：${String(error)}`);
+  }
+}
+
+/* ---------- Breeze 托管音色库 ---------- */
+
+const breezeVoices = ref<BreezeVoiceInfo[]>([]);
+const breezeVoicesLoading = ref(false);
+
+const breezeUrlPlaceholder = computed(() =>
+  settings.value.breezeHosted ? "https://api.breeze.blue" : "http://127.0.0.1:7860",
+);
+
+async function refreshBreezeVoices(): Promise<void> {
+  breezeVoicesLoading.value = true;
+  try {
+    await persistSettings();
+    breezeVoices.value = await api.listBreezeVoices();
+    if (breezeVoices.value.length && !breezeVoices.value.some((voice) => voice.voiceId === settings.value.breezeVoiceId)) {
+      settings.value.breezeVoiceId = breezeVoices.value[0].voiceId;
+      await persistSettings();
+    }
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    breezeVoicesLoading.value = false;
+  }
+}
+
+async function onBreezeHostedChange(): Promise<void> {
+  await persistSettings();
+  if (settings.value.breezeHosted) void refreshBreezeVoices();
+}
+
+async function clearBreezeRefAudio(): Promise<void> {
+  settings.value.breezeRefAudio = "";
+  await persistSettings();
 }
 
 async function testSpeech(): Promise<void> {
@@ -811,6 +894,7 @@ function toggleEffect(effectId: string): void {
       name: `动效 · ${preset.label}`,
       src: "",
       effect: preset.id,
+      effectScale: 1,
       text: "",
       color: "#ffffff",
       fontSize: 8,
@@ -1002,6 +1086,12 @@ function applyCustomSize(): void {
 function setDecorSize(decor: AvatarDecoration, value: number): void {
   decor.width = value;
   decor.height = value;
+  saveLinkage();
+}
+
+/** 动效粒子大小倍率（只改飘落物/星星等粒子尺寸，不改图层面积） */
+function setDecorEffectScale(decor: AvatarDecoration, value: number): void {
+  decor.effectScale = value;
   saveLinkage();
 }
 
@@ -1589,6 +1679,83 @@ onBeforeUnmount(() => {
             </div>
             <div class="panel-body">
               <div class="form-block">
+                <label class="form-label">TTS 供应商</label>
+                <el-radio-group v-model="settings.ttsProvider" @change="persistSettings()">
+                  <el-radio-button value="edge">Edge-TTS（免费·联网）</el-radio-button>
+                  <el-radio-button value="breeze">Breeze TTS 2</el-radio-button>
+                </el-radio-group>
+              </div>
+              <template v-if="settings.ttsProvider === 'breeze'">
+                <div class="form-block">
+                  <label class="form-label">部署方式</label>
+                  <el-radio-group v-model="settings.breezeHosted" @change="onBreezeHostedChange()">
+                    <el-radio-button :value="false">本地服务</el-radio-button>
+                    <el-radio-button :value="true">托管 API（官方音色库）</el-radio-button>
+                  </el-radio-group>
+                </div>
+                <div class="form-block">
+                  <label class="form-label">Breeze 接口地址</label>
+                  <el-input v-model="settings.breezeBaseUrl" :placeholder="breezeUrlPlaceholder" @change="persistSettings()" />
+                </div>
+                <div class="form-block">
+                  <label class="form-label">API Key（托管 API 需要，本地留空）</label>
+                  <el-input v-model="settings.breezeApiKey" type="password" show-password @change="persistSettings()" />
+                </div>
+                <template v-if="settings.breezeHosted">
+                  <div class="form-block">
+                    <label class="form-label">音色库（官方预设音色）</label>
+                    <div class="room-input">
+                      <el-select v-model="settings.breezeVoiceId" placeholder="点右侧「刷新音色库」拉取" clearable filterable style="flex: 1" @change="persistSettings()">
+                        <el-option v-for="voice in breezeVoices" :key="voice.voiceId" :value="voice.voiceId" :label="voice.name" />
+                      </el-select>
+                      <el-button :loading="breezeVoicesLoading" @click="refreshBreezeVoices()">刷新音色库</el-button>
+                    </div>
+                  </div>
+                  <div class="form-block">
+                    <label class="form-label">语气指令（可选，控制情绪/语速/演绎）</label>
+                    <el-input v-model="settings.breezeInstruction" type="textarea" :rows="2" placeholder="留空直接用预设音色；填写则每次按指令演绎（人设页可分风格覆盖）" @change="persistSettings()" />
+                  </div>
+                  <div v-if="settings.breezeInstruction.trim()" class="form-block">
+                    <label class="form-label">指令强度 cfg（1-10）</label>
+                    <el-input-number v-model="settings.breezeCfgScale" :min="1" :max="10" :step="0.5" style="width: 100%" @change="persistSettings()" />
+                  </div>
+                </template>
+                <template v-else>
+                <div class="form-block">
+                  <label class="form-label">音色模式</label>
+                  <el-radio-group v-model="settings.breezeMode" @change="persistSettings()">
+                    <el-radio-button value="design">描述生成</el-radio-button>
+                    <el-radio-button value="clone">声音克隆</el-radio-button>
+                    <el-radio-button value="direction">克隆+指令</el-radio-button>
+                  </el-radio-group>
+                </div>
+                <div v-if="settings.breezeMode !== 'clone'" class="form-block">
+                  <label class="form-label">音色描述（自然语言；人设页可分风格覆盖）</label>
+                  <el-input v-model="settings.breezeInstruction" type="textarea" :rows="3" placeholder="例如：一位温柔自信的年轻女性，声音清晰，语气亲切，表达轻快而富有感染力" @change="persistSettings()" />
+                </div>
+                <template v-if="settings.breezeMode !== 'design'">
+                  <div class="form-block">
+                    <label class="form-label">参考音频（干净人声、无背景音、无循环）</label>
+                    <div class="room-input">
+                      <el-input :model-value="breezeRefAudioName" readonly placeholder="未选择" />
+                      <el-button @click="breezeRefFileInput?.click()">选择</el-button>
+                      <el-button v-if="settings.breezeRefAudio" text type="danger" @click="clearBreezeRefAudio()">清除</el-button>
+                    </div>
+                    <input ref="breezeRefFileInput" type="file" accept="audio/*" hidden @change="onBreezeRefFileChange" />
+                  </div>
+                  <div class="form-block">
+                    <label class="form-label">参考音频文字稿（逐字准确，含重复）</label>
+                    <el-input v-model="settings.breezeRefText" type="textarea" :rows="3" placeholder="参考音频里说的每一句话，逐字写出" @change="persistSettings()" />
+                  </div>
+                </template>
+                <div class="form-block">
+                  <label class="form-label">指令强度 cfg（1-10，越大越贴合描述）</label>
+                  <el-input-number v-model="settings.breezeCfgScale" :min="1" :max="10" :step="0.5" style="width: 100%" @change="persistSettings()" />
+                </div>
+                </template>
+              </template>
+              <template v-else>
+              <div class="form-block">
                 <label class="form-label">默认音色</label
                 ><el-select
                   v-model="settings.voice"
@@ -1634,11 +1801,16 @@ onBeforeUnmount(() => {
                   @change="persistSettings()"
                 />
                 <div class="slider-range">
-                  <span>轻柔</span><span>默认</span><span>响亮</span>
+                  <span>舒缓</span><span>默认</span><span>快速</span>
                 </div>
               </div>
+              </template>
               <div class="settings-note">
-                Edge-TTS 需要网络连接，合成后在本地顺序播放。
+                {{ settings.ttsProvider === "breeze"
+                  ? settings.breezeHosted
+                    ? "托管 API 使用官方音色库；也可填语气指令逐条演绎，文本里的 [笑] [叹气] 等会被演绎。"
+                    : "本地模式支持音色描述生成、声音克隆与指令控制；文本里的 [笑] [叹气] 等会被演绎。需另起 breeze_infer 服务。"
+                  : "Edge-TTS 需要网络连接，合成后在本地顺序播放。" }}
               </div>
             </div>
           </section>
@@ -2482,6 +2654,28 @@ onBeforeUnmount(() => {
                             :max="100"
                             :controls="false"
                             @update:model-value="setDecorSize(selectedDecor, $event)"
+                            @change="saveLinkage"
+                          />
+                        </div>
+                        <div v-if="selectedDecor.kind === 'effect'" class="decor-prop-row">
+                          <span class="decor-label">粒子大小</span>
+                          <el-slider
+                            :model-value="selectedDecor.effectScale ?? 1"
+                            size="small"
+                            :min="0.4"
+                            :max="2.5"
+                            :step="0.1"
+                            @update:model-value="setDecorEffectScale(selectedDecor, $event)"
+                            @change="saveLinkage"
+                          />
+                          <el-input-number
+                            :model-value="selectedDecor.effectScale ?? 1"
+                            size="small"
+                            :min="0.4"
+                            :max="2.5"
+                            :step="0.1"
+                            :controls="false"
+                            @update:model-value="setDecorEffectScale(selectedDecor, $event)"
                             @change="saveLinkage"
                           />
                         </div>

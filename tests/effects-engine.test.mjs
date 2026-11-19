@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startAvatarEffect, AVATAR_EFFECTS } from "../src/avatar/effects.ts";
 
-function makeCanvasStub() {
+function makeCanvasStub(onArc) {
   const calls = { draw: 0, clear: 0 };
   const ctx = new Proxy(
     { canvas: null },
@@ -11,7 +11,8 @@ function makeCanvasStub() {
       get(target, prop) {
         if (prop === "canvas") return target.canvas;
         if (prop === "clearRect") return () => calls.clear++;
-        if (prop === "fill" || prop === "stroke" || prop === "arc" || prop === "moveTo" || prop === "lineTo" || prop === "fillRect" || prop === "ellipse" || prop === "bezierCurveTo") {
+        if (prop === "arc") return (x, y, r) => { calls.draw++; onArc?.(r); };
+        if (prop === "fill" || prop === "stroke" || prop === "moveTo" || prop === "lineTo" || prop === "fillRect" || prop === "ellipse" || prop === "bezierCurveTo") {
           return () => calls.draw++;
         }
         return () => {};
@@ -71,4 +72,23 @@ test("未知动效 id 回退到飘雪且不抛异常", () => {
   assert.ok(calls.draw > 0);
   stop();
   rafQueue = [];
+});
+
+test("粒子大小倍率放大绘制半径且每次绘制读取", () => {
+  // 飘雪粒子原始半径 1.2-3.4；倍率 2 后应出现 >3.4 的半径
+  const radii = [];
+  const { canvas } = makeCanvasStub((radius) => radii.push(radius));
+  let reads = 0;
+  const stop = startAvatarEffect(canvas, "snow", () => {
+    reads += 1;
+    return 2;
+  });
+  pumpFrames(40);
+  stop();
+  rafQueue = [];
+  assert.ok(reads > 0, "每帧应读取倍率");
+  assert.ok(
+    radii.some((radius) => radius > 3.4),
+    `倍率 2 时应出现大于原始上限 3.4 的粒子半径，实际最大 ${Math.max(...radii)}`,
+  );
 });

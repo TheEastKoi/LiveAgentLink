@@ -444,10 +444,12 @@ const EFFECT_DEFS: Record<string, EffectDef> = {
   },
 };
 
-/** 在画布上启动动效循环；返回停止函数（cancel 动画帧） */
+/** 在画布上启动动效循环；返回停止函数（cancel 动画帧）。
+ * `getScale` 可选：粒子大小倍率（0.4-2.5，1=原始），每次绘制时读取，改动即时生效。 */
 export function startAvatarEffect(
   canvas: HTMLCanvasElement,
   effectId: string,
+  getScale?: () => number,
 ): () => void {
   const def = EFFECT_DEFS[effectId] ?? EFFECT_DEFS.snow;
   const ctx = canvas.getContext("2d");
@@ -484,7 +486,9 @@ export function startAvatarEffect(
       }
       for (const p of particles) {
         def.step(p, w, h, dt);
-        def.draw(ctx, p);
+        // 粒子大小倍率：绘制时套用，配置变化无需重建循环即生效
+        const scale = getScale ? Math.max(0.2, getScale()) : 1;
+        def.draw(ctx, scale === 1 ? p : { ...p, size: p.size * scale });
       }
       ctx.globalAlpha = 1;
     }

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type {
   AppSettings,
+  BreezeVoiceInfo,
   Live2dUiState,
   LiveEvent,
   ProcessResult,
@@ -38,6 +39,11 @@ export const api = {
   saveRule: (rule: TriggerRule) => invoke<TriggerRule>("save_rule", { rule }),
   deleteRule: (ruleId: string) => invoke<void>("delete_rule", { ruleId }),
   getSettings: () => invoke<AppSettings>("get_settings"),
+  /** Breeze 参考音频上传：返回应用数据目录内路径 */
+  saveBreezeRefAudio: (bytes: Uint8Array) =>
+    invoke<string>("save_breeze_ref_audio", { bytes: Array.from(bytes) }),
+  /** 拉取 Breeze 托管 API 音色库 */
+  listBreezeVoices: () => invoke<BreezeVoiceInfo[]>("list_breeze_voices"),
   updateSettings: (settings: AppSettings) =>
     invoke<void>("update_settings", { settings }),
   simulateEvent: (event: LiveEvent) =>

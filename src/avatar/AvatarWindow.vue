@@ -92,7 +92,7 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
     const canvas = host.querySelector<HTMLCanvasElement>(
       `canvas[data-decor-id="${decor.id}"]`,
     );
-    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect));
+    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect, () => decor.effectScale ?? 1));
     else pending = true;
   }
   if (pending && !retried) {

@@ -58,6 +58,26 @@ pub struct AppSettings {
     pub voice: String,
     pub rate: i32,
     pub volume: i32,
+    /// TTS 供应商：edge=Edge-TTS（默认）/ breeze=Breeze TTS 2（本地或托管 API）
+    pub tts_provider: String,
+    /// Breeze 部署方式：false=本地 breeze_infer 服务 / true=托管 API（api.breeze.blue，ElevenLabs 兼容协议）
+    pub breeze_hosted: bool,
+    /// 托管 API 音色库选中的 voice_id（本地模式不用）
+    pub breeze_voice_id: String,
+    /// Breeze 接口地址：本地 http://127.0.0.1:7860 或托管 API
+    pub breeze_base_url: String,
+    /// Breeze 托管 API Key（本地部署留空）
+    pub breeze_api_key: String,
+    /// 音色模式：design=描述生成 / clone=声音克隆 / direction=克隆+指令
+    pub breeze_mode: String,
+    /// 全局音色描述（自然语言）；分风格音色字段在 breeze 下同样作描述用
+    pub breeze_instruction: String,
+    /// 参考音频文字稿（clone/direction 必填，逐字准确）
+    pub breeze_ref_text: String,
+    /// 参考音频文件路径（app_data 内，经 save_breeze_ref_audio 写入）
+    pub breeze_ref_audio: String,
+    /// 指令强度（1-10，design/direction 生效）
+    pub breeze_cfg_scale: f64,
 }
 
 impl Default for AppSettings {
@@ -68,12 +88,46 @@ impl Default for AppSettings {
             voice: "zh-CN-XiaoxiaoNeural".to_owned(),
             rate: 0,
             volume: 0,
+            tts_provider: "edge".to_owned(),
+            breeze_hosted: false,
+            breeze_voice_id: String::new(),
+            breeze_base_url: "http://127.0.0.1:7860".to_owned(),
+            breeze_api_key: String::new(),
+            breeze_mode: "design".to_owned(),
+            breeze_instruction: String::new(),
+            breeze_ref_text: String::new(),
+            breeze_ref_audio: String::new(),
+            breeze_cfg_scale: 4.0,
         }
     }
 }
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
+        if self.tts_provider == "breeze" {
+            if self.breeze_base_url.trim().is_empty() {
+                return Err("请填写 Breeze 接口地址".to_owned());
+            }
+            if self.breeze_hosted {
+                if self.breeze_api_key.trim().is_empty() {
+                    return Err("托管 API 需要 API Key".to_owned());
+                }
+                return Ok(());
+            }
+            if self.breeze_mode != "design" && self.breeze_ref_text.trim().is_empty() {
+                return Err("声音克隆模式需要参考音频的文字稿".to_owned());
+            }
+            if self.breeze_mode == "clone" && self.breeze_ref_audio.trim().is_empty() {
+                return Err("声音克隆模式需要参考音频".to_owned());
+            }
+            if self.breeze_mode != "clone" && self.breeze_instruction.trim().is_empty() {
+                return Err("请在语音设置中填写音色描述（或选择克隆模式）".to_owned());
+            }
+            if !(1.0..=10.0).contains(&self.breeze_cfg_scale) {
+                return Err("cfg 强度必须在 1 到 10 之间".to_owned());
+            }
+            return Ok(());
+        }
         if self.voice.trim().is_empty() || self.voice.len() > 100 {
             return Err("请选择有效的 TTS 音色".to_owned());
         }

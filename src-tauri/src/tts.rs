@@ -27,7 +27,8 @@ impl TtsService {
         Ok(Self { client })
     }
 
-    /// 合成语音；voice_override 非空时覆盖全局音色（陪伴风格的独立 TTS 音色）
+    /// 合成语音；voice_override 非空时覆盖全局音色
+    /// （edge 供应商 = 音色名；breeze 供应商 = 该风格的音色描述/指令）
     pub async fn synthesize(
         &self,
         text: String,
@@ -40,6 +41,12 @@ impl TtsService {
         }
         if text.chars().count() > 500 {
             return Err("单次播报内容不能超过 500 个字符".to_owned());
+        }
+        if settings.tts_provider == "breeze" {
+            if settings.breeze_hosted {
+                return hosted_synthesize(text, &settings, voice_override).await;
+            }
+            return breeze_synthesize(text, &settings, voice_override).await;
         }
         let voice = voice_override
             .map(|voice| voice.trim().to_owned())
@@ -65,5 +72,284 @@ impl TtsService {
             audio_base64: STANDARD.encode(result.audio),
             mime_type: "audio/mpeg".to_owned(),
         })
+    }
+}
+
+/// Breeze TTS 2（本地或托管 API）合成：
+/// POST {base}/v1/audio/speech（multipart），响应为 24kHz s16le 单声道 PCM 流，
+/// 包 WAV 头后走统一 SpeechAudio 契约。支持三种音色模式（design/clone/direction）。
+async fn breeze_synthesize(
+    text: String,
+    settings: &AppSettings,
+    voice_override: Option<String>,
+) -> Result<SpeechAudio, String> {
+    let base = settings.breeze_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请填写 Breeze 接口地址".to_owned());
+    }
+    let mode = settings.breeze_mode.trim();
+    let instruction = voice_override
+        .map(|voice| voice.trim().to_owned())
+        .filter(|voice| !voice.is_empty())
+        .unwrap_or_else(|| settings.breeze_instruction.trim().to_owned());
+    let mut form = reqwest::multipart::Form::new().text("text", text.clone());
+    match mode {
+        "clone" | "direction" => {
+            let path = settings.breeze_ref_audio.trim();
+            if path.is_empty() {
+                return Err("该音色模式需要参考音频（语音设置里选择）".to_owned());
+            }
+            if settings.breeze_ref_text.trim().is_empty() {
+                return Err("该音色模式需要参考音频的文字稿".to_owned());
+            }
+            let audio =
+                std::fs::read(path).map_err(|error| format!("读取参考音频失败：{error}"))?;
+            let part = reqwest::multipart::Part::bytes(audio)
+                .file_name("reference.wav")
+                .mime_str("audio/wav")
+                .map_err(|error| error.to_string())?;
+            form = form
+                .part("ref_audio", part)
+                .text("ref_text", settings.breeze_ref_text.trim().to_owned());
+        }
+        _ => {}
+    }
+    if mode != "clone" {
+        if instruction.is_empty() {
+            return Err("请在语音设置中填写音色描述（或改用克隆模式）".to_owned());
+        }
+        form = form
+            .text("instruction", instruction)
+            .text("cfg_scale", settings.breeze_cfg_scale.to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut request = client
+        .post(format!("{base}/v1/audio/speech"))
+        .multipart(form);
+    if !settings.breeze_api_key.trim().is_empty() {
+        request = request.bearer_auth(settings.breeze_api_key.trim());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("Breeze 请求失败：{error}"))?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Breeze 返回 {status}:{}",
+            String::from_utf8_lossy(&body)
+                .chars()
+                .take(180)
+                .collect::<String>()
+        ));
+    }
+    if body.len() < 1000 {
+        return Err("Breeze 返回的音频为空或过小".to_owned());
+    }
+    Ok(SpeechAudio {
+        text,
+        audio_base64: STANDARD.encode(pcm_to_wav(&body, 24_000, 1)),
+        mime_type: "audio/wav".to_owned(),
+    })
+}
+
+/// Breeze 托管 API（api.breeze.blue，ElevenLabs 兼容协议）：
+/// POST /v1/text-to-speech/{voice_id}，JSON body，xi-api-key 头，直接返回 mp3。
+async fn hosted_synthesize(
+    text: String,
+    settings: &AppSettings,
+    voice_override: Option<String>,
+) -> Result<SpeechAudio, String> {
+    let base = settings.breeze_base_url.trim().trim_end_matches('/');
+    let voice_id = settings.breeze_voice_id.trim();
+    if voice_id.is_empty() {
+        return Err("请先在音色库里选择音色".to_owned());
+    }
+    let api_key = settings.breeze_api_key.trim();
+    if api_key.is_empty() {
+        return Err("托管 API 需要 API Key".to_owned());
+    }
+    // 分风格音色字段在托管模式下作为语气指令（可选）
+    let instruction = voice_override
+        .map(|voice| voice.trim().to_owned())
+        .filter(|voice| !voice.is_empty())
+        .unwrap_or_else(|| settings.breeze_instruction.trim().to_owned());
+    let mut body = serde_json::json!({
+        "text": text,
+        "model_id": "breeze-tts-2",
+        "output_format": "mp3_24000_128",
+    });
+    if !instruction.is_empty() {
+        body["instructions"] = serde_json::json!(instruction);
+        body["voice_settings"] = serde_json::json!({
+            "guidance_scale": settings.breeze_cfg_scale,
+        });
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(format!("{base}/v1/text-to-speech/{voice_id}"))
+        .header("xi-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("Breeze 托管 API 请求失败：{error}"))?;
+    let status = response.status();
+    let audio = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Breeze 托管 API 返回 {status}:{}",
+            String::from_utf8_lossy(&audio)
+                .chars()
+                .take(180)
+                .collect::<String>()
+        ));
+    }
+    if audio.len() < 200 {
+        return Err("Breeze 托管 API 返回的音频为空或过小".to_owned());
+    }
+    Ok(SpeechAudio {
+        text,
+        audio_base64: STANDARD.encode(&audio),
+        mime_type: "audio/mpeg".to_owned(),
+    })
+}
+
+/// 查询托管 API 音色库（ElevenLabs 兼容 GET /v1/voices）。
+pub async fn list_hosted_voices(settings: &AppSettings) -> Result<Vec<(String, String)>, String> {
+    let base = settings.breeze_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请填写 Breeze 接口地址".to_owned());
+    }
+    let api_key = settings.breeze_api_key.trim();
+    if api_key.is_empty() {
+        return Err("托管 API 需要 API Key".to_owned());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{base}/v1/voices"))
+        .header("xi-api-key", api_key)
+        .send()
+        .await
+        .map_err(|error| format!("请求音色库失败：{error}"))?;
+    let status = response.status();
+    let data: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("音色库返回不是 JSON：{error}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Breeze 返回 {status}:{}",
+            data.to_string().chars().take(180).collect::<String>()
+        ));
+    }
+    let voices: Vec<(String, String)> = data["voices"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item["voice_id"].as_str()?.to_owned();
+                    let name = item["name"].as_str().unwrap_or(&id).to_owned();
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if voices.is_empty() {
+        return Err("音色库为空（检查 API Key 与账户）".to_owned());
+    }
+    Ok(voices)
+}
+
+/// s16le PCM → WAV 头封装（浏览器/前端按 dataURL 直接播放）
+fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm封装wav头字段正确() {
+        let pcm = vec![0i16; 240]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let wav = pcm_to_wav(&pcm, 24_000, 1);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(
+            u16::from_le_bytes(wav[20..22].try_into().unwrap()),
+            1,
+            "PCM 格式"
+        );
+        assert_eq!(
+            u16::from_le_bytes(wav[22..24].try_into().unwrap()),
+            1,
+            "单声道"
+        );
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(
+            u32::from_le_bytes(wav[28..32].try_into().unwrap()),
+            48_000,
+            "字节率"
+        );
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize,
+            pcm.len()
+        );
+        assert_eq!(wav.len(), 44 + pcm.len());
+    }
+
+    #[test]
+    fn 设置校验按供应商分支() {
+        let mut settings = AppSettings::default();
+        assert!(settings.validate().is_ok());
+        settings.tts_provider = "breeze".to_owned();
+        assert!(settings.validate().is_err(), "design 模式缺音色描述应报错");
+        settings.breeze_instruction = "温柔清晰的女声".to_owned();
+        assert!(settings.validate().is_ok());
+        settings.breeze_mode = "clone".to_owned();
+        assert!(settings.validate().is_err(), "clone 缺参考音频应报错");
+        settings.breeze_ref_audio = "/tmp/ref.wav".to_owned();
+        settings.breeze_ref_text = "这是参考音频的逐字稿。".to_owned();
+        assert!(settings.validate().is_ok());
+        settings.breeze_cfg_scale = 20.0;
+        assert!(settings.validate().is_err(), "cfg 超界应报错");
     }
 }

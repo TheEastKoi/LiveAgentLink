@@ -70,6 +70,13 @@ struct AppState {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BreezeVoiceInfo {
+    voice_id: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AssistantDispatch {
     task_id: Option<String>,
     rule_name: String,
@@ -188,6 +195,40 @@ async fn speak_text(
 #[tauri::command]
 fn get_assistant_config(state: State<'_, AppState>) -> AssistantConfig {
     state.assistant.config()
+}
+
+/// Breeze 参考音频：前端选择文件后整体上传，写入应用数据目录并返回路径（settings 里存路径）。
+#[tauri::command]
+async fn save_breeze_ref_audio(bytes: Vec<u8>, app: tauri::AppHandle) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("音频内容为空".to_owned());
+    }
+    if bytes.len() > 30 * 1024 * 1024 {
+        return Err("参考音频不能超过 30MB".to_owned());
+    }
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join("breeze_ref_audio.wav");
+    std::fs::write(&path, &bytes).map_err(|error| format!("保存参考音频失败：{error}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// 拉取 Breeze 托管 API 音色库（voiceId + 名称）。
+#[tauri::command]
+async fn list_breeze_voices(state: State<'_, AppState>) -> Result<Vec<BreezeVoiceInfo>, String> {
+    let settings = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .clone();
+    let voices = tts::list_hosted_voices(&settings).await?;
+    Ok(voices
+        .into_iter()
+        .map(|(voice_id, name)| BreezeVoiceInfo { voice_id, name })
+        .collect())
 }
 
 #[tauri::command]
@@ -2591,6 +2632,8 @@ pub fn run() {
             save_rule,
             delete_rule,
             get_settings,
+            save_breeze_ref_audio,
+            list_breeze_voices,
             update_settings,
             simulate_event,
             speak_text,
