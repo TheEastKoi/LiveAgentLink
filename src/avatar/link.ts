@@ -3,7 +3,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
-import { DEFAULT_ACTING_SETTINGS, type ActingSettings } from "./acting/types";
+import { DEFAULT_ACTING_SETTINGS, type ActingPlan, type ActingSettings } from "./acting/types";
 
 export interface Live2dLinkage {
   /** TTS 播报时同步口型 */
@@ -468,6 +468,8 @@ export interface SemanticPerformance {
   expression?: string | null;
   motion?: string | null;
   intensity: number;
+  /** 阶段二：AI 语义表演计划（gaze/gesture/beats） */
+  acting?: ActingPlan | null;
 }
 
 /** 统一回复队列分发的表演事件负载（assistant-performance） */
@@ -557,6 +559,10 @@ export async function handleAssistantPerformance(payload: AssistantPerformancePa
   const performance = payload.performance ?? null;
   const expression = performance?.expression?.trim() || "";
   const motion = performance?.motion?.trim() || "";
+  const acting = performance?.acting ?? null;
+  if (acting) {
+    await emit("avatar-acting-plan", { taskId: payload.taskId, acting });
+  }
   if (!expression && !motion) {
     // AI 未提供表演：机械模式回落映射表情；AI 全接管模式保持待机
     if (currentLinkage().dispatchMode === "mechanical") {

@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::reply_queue::{
-    GenerationOutput, OutputKind, OutputRecord, OutputStatus, Performance, QueueTask, ReplyQueue,
-    TaskStatus,
+    ActingBeat, ActingPlan, GenerationOutput, OutputKind, OutputRecord, OutputStatus, Performance,
+    QueueTask, ReplyQueue, TaskStatus,
 };
 
 fn now_ms() -> i64 {
@@ -40,6 +40,17 @@ pub const EMOTIONS: &[&str] = &[
     "moved",
     "surprised",
     "calm",
+];
+
+/// AI 语义表演允许值（与前端 ActingChannel 解耦：AI 只输出语义）。
+pub const GAZE_INTENTS: &[&str] = &[
+    "audience", "center", "left", "right", "up", "down", "away",
+];
+pub const GESTURE_INTENTS: &[&str] = &[
+    "none", "nod", "shake", "tiltLeft", "tiltRight", "lowerHead", "lookThinking",
+];
+pub const BEAT_ACTIONS: &[&str] = &[
+    "nod", "glanceLeft", "glanceRight", "blink", "emphasize",
 ];
 
 /// 组装好的生成请求：system/user 之外，携带输出契约（纯文本或 JSON）与是否只生成表演。
@@ -102,10 +113,11 @@ const PERFORMANCE_COOLDOWN_MS: i64 = 8_000;
 struct PerformanceArbiter {
     last_motion: Option<(String, i64)>,
     last_expression: Option<(String, i64)>,
+    last_gesture: Option<(String, i64)>,
 }
 
 impl PerformanceArbiter {
-    /// 冷却过滤：冷却期内的相同动作/表情被剔除。
+    /// 冷却过滤：冷却期内的相同动作/表情/语义动作被剔除。
     fn filter(&self, performance: &Performance, now: i64) -> Performance {
         let motion = performance.motion.clone().filter(|name| {
             self.last_motion
@@ -117,9 +129,22 @@ impl PerformanceArbiter {
                 .as_ref()
                 .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
         });
+        let acting = performance.acting.clone().map(|mut plan| {
+            if self
+                .last_gesture
+                .as_ref()
+                .is_some_and(|(last, at)| last == &plan.gesture && now - at < PERFORMANCE_COOLDOWN_MS)
+                && !plan.gesture.is_empty()
+                && plan.gesture != "none"
+            {
+                plan.gesture = "none".to_owned();
+            }
+            plan
+        });
         Performance {
             motion,
             expression,
+            acting,
             ..performance.clone()
         }
     }
@@ -130,6 +155,11 @@ impl PerformanceArbiter {
         }
         if let Some(name) = &performance.expression {
             self.last_expression = Some((name.clone(), now));
+        }
+        if let Some(plan) = &performance.acting {
+            if !plan.gesture.is_empty() && plan.gesture != "none" {
+                self.last_gesture = Some((plan.gesture.clone(), now));
+            }
         }
     }
 }
@@ -202,6 +232,7 @@ fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
         .and_then(Value::as_f64)
         .unwrap_or(0.6)
         .clamp(0.0, 1.0);
+    let acting = value.get("acting").and_then(parse_acting_plan);
     Some((
         text,
         Performance {
@@ -209,8 +240,75 @@ fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
             expression: name_of("expression"),
             motion: name_of("motion"),
             intensity,
+            acting,
         },
     ))
+}
+
+fn parse_acting_plan(value: &Value) -> Option<ActingPlan> {
+    let gaze = value
+        .get("gaze")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "audience".to_owned());
+    let gaze = if GAZE_INTENTS.contains(&gaze.as_str()) {
+        gaze
+    } else {
+        "audience".to_owned()
+    };
+    let gesture = value
+        .get("gesture")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "none".to_owned());
+    let gesture = if GESTURE_INTENTS.contains(&gesture.as_str()) {
+        gesture
+    } else {
+        "none".to_owned()
+    };
+    let beats = value
+        .get("beats")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let action = item
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    if !BEAT_ACTIONS.contains(&action.as_str()) {
+                        return None;
+                    }
+                    let at = item
+                        .get("at")
+                        .and_then(Value::as_f64)
+                        .unwrap_or_default()
+                        .clamp(0.0, 1.0);
+                    let strength = item
+                        .get("strength")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.5)
+                        .clamp(0.0, 1.0);
+                    Some(ActingBeat {
+                        at,
+                        action,
+                        strength,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(ActingPlan {
+        gaze,
+        gesture,
+        beats,
+    })
 }
 
 pub struct Interaction {
@@ -1082,6 +1180,7 @@ mod tests {
             expression: Some("微笑".to_owned()),
             motion: Some("招手".to_owned()),
             intensity: 0.6,
+            acting: None,
         };
         let first = arbiter.filter(&perf, base);
         assert!(first.expression.is_some() && first.motion.is_some());
@@ -1091,6 +1190,7 @@ mod tests {
         let different = arbiter.filter(
             &Performance {
                 motion: Some("点头".to_owned()),
+                acting: None,
                 ..perf.clone()
             },
             base + 3_000,

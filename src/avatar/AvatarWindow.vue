@@ -504,6 +504,16 @@ onMounted(async () => {
       const { plan, emotion, intensity } = event.payload;
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
     }),
+    await listen<{ taskId: string; acting: ActingPlan }>("avatar-acting-plan", (event) => {
+      const { taskId, acting } = event.payload;
+      actingController.applyPlan(taskId, acting, "neutral", 0.6);
+    }),
+    await listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
+      actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
+    }),
+    await listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
+      actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
+    }),
     await currentWindow.onCloseRequested(async () => {
       // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
       await emit("avatar-window-visibility", { visible: false });

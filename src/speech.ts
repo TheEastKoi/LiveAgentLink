@@ -20,6 +20,10 @@ interface SpeechCallbacks {
    * 来自 Web Audio 时域 RMS，与出声严格同源——杜绝「嘴先动/声先停」的假口型不同步。
    */
   onMouth?: (value: number) => void;
+  /** 音频解码完成，通知本次语音实际时长（毫秒），用于 AI 节拍映射 */
+  onItemDuration?: (taskId: string, durationMs: number) => void;
+  /** 播放进度 0~1，低频回调（约 100ms 一次），用于触发语义 beats */
+  onItemProgress?: (taskId: string, progress: number) => void;
 }
 
 /** 两个播报队列（弹幕 + 助手回复）共用一路输出，单例避免多 AudioContext 抢设备 */
@@ -159,6 +163,9 @@ export class SpeechQueue {
       bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
     );
 
+    const durationMs = audioBuffer.duration * 1000;
+    this.callbacks.onItemDuration?.(this.current!.taskId, durationMs);
+
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
     const analyser = ctx.createAnalyser();
@@ -169,10 +176,18 @@ export class SpeechQueue {
     const wave = new Float32Array(analyser.fftSize);
     let pumping = true;
     let raf = 0;
+    let lastProgress = -1;
+    const startTime = ctx.currentTime;
     const pump = (): void => {
       if (!pumping) return;
       raf = window.requestAnimationFrame(pump);
       analyser.getFloatTimeDomainData(wave);
+      const elapsed = ctx.currentTime - startTime;
+      const progress = Math.min(1, Math.max(0, elapsed / audioBuffer.duration));
+      if (Math.abs(progress - lastProgress) >= 0.05 || progress === 1) {
+        lastProgress = progress;
+        this.callbacks.onItemProgress?.(this.current!.taskId, progress);
+      }
       let sum = 0;
       for (let i = 0; i < wave.length; i += 1) sum += wave[i] * wave[i];
       const rms = Math.sqrt(sum / wave.length);

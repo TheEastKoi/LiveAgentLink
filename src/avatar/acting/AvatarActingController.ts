@@ -72,6 +72,21 @@ export class AvatarActingController implements ActingController {
     this.gestures.trigger(plan.gesture, intensity, this.planStartMs);
   }
 
+  setSpeechDuration(taskId: string, durationMs: number): void {
+    if (taskId !== this.currentTaskId || !this.currentPlan) return;
+    this.planDurationMs = Math.max(durationMs, STATIC_PLAN_DURATION_MS);
+  }
+
+  setSpeechProgress(taskId: string, progress: number): void {
+    if (taskId !== this.currentTaskId || !this.currentPlan) return;
+    this.gestures.syncBeats(
+      this.currentPlan.beats,
+      progress,
+      performance.now(),
+      this.firedBeats,
+    );
+  }
+
   setSpeechState(
     taskId: string | null,
     state: "idle" | "speaking" | "singing",

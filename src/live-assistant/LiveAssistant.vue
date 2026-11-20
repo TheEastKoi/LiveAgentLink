@@ -369,6 +369,12 @@ const speechQueue = new SpeechQueue({
   onMouth: (value) => {
     void emitTauri("avatar-tts-mouth", value);
   },
+  onItemDuration: (taskId, durationMs) => {
+    void emitTauri("avatar-speech-duration", { taskId, durationMs });
+  },
+  onItemProgress: (taskId, progress) => {
+    void emitTauri("avatar-speech-progress", { taskId, progress });
+  },
 });
 
 

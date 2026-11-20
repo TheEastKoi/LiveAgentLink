@@ -117,6 +117,8 @@ export interface ActingController {
   setModel(model: AvatarLive2DModel, profile: ActingModelProfile): void;
   applyPlan(taskId: string, plan: ActingPlan, emotion: string, intensity: number): void;
   setSpeechState(taskId: string | null, state: "idle" | "speaking" | "singing", progress?: number): void;
+  setSpeechDuration(taskId: string, durationMs: number): void;
+  setSpeechProgress(taskId: string, progress: number): void;
   update(input: ActingFrameInput): void;
   reset(): void;
   dispose(): void;

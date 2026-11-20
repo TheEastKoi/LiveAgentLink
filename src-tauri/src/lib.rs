@@ -2146,13 +2146,19 @@ impl InteractionIO for LiveInteractionIO {
                 );
             }
             system.push_str(&format!(
-                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）。",
+                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）、\\\"acting\\\"（可选对象，包含 gaze/gesture/beats）。",
                 if performance_only {
                     String::new()
                 } else {
                     "\"text\"（回复正文）、".to_owned()
                 },
                 interaction::EMOTIONS.join("/")
+            ));
+            system.push_str(&format!(
+                "\\nacting.gaze 取值 {}；acting.gesture 取值 {}；acting.beats 为数组，元素 {{\\\"at\\\":0~1, \\\"action\\\":\\\"{}\\\", \\\"strength\\\":0~1}}，at 是相对本轮语音时长的触发位置。",
+                interaction::GAZE_INTENTS.join("/"),
+                interaction::GESTURE_INTENTS.join("/"),
+                interaction::BEAT_ACTIONS.join("/")
             ));
             match self.performance_whitelist() {
                 Some((motions, expressions)) if !motions.is_empty() || !expressions.is_empty() => {

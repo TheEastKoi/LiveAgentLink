@@ -147,6 +147,22 @@ async function bindPreviewEvents(): Promise<void> {
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
     }),
   );
+  unlistenFns.push(
+    await listen<{ taskId: string; acting: ActingPlan }>("avatar-acting-plan", (event) => {
+      const { taskId, acting } = event.payload;
+      actingController.applyPlan(taskId, acting, "neutral", 0.6);
+    }),
+  );
+  unlistenFns.push(
+    await listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
+      actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
+    }),
+  );
+  unlistenFns.push(
+    await listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
+      actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
+    }),
+  );
 }
 
 function destroyModel(): void {

@@ -270,6 +270,12 @@ const speechQueue = new SpeechQueue({
   onMouth: (value) => {
     void emit("avatar-tts-mouth", value);
   },
+  onItemDuration: (taskId, durationMs) => {
+    void emit("avatar-speech-duration", { taskId, durationMs });
+  },
+  onItemProgress: (taskId, progress) => {
+    void emit("avatar-speech-progress", { taskId, progress });
+  },
 });
 
 const ruleDialogVisible = ref(false);

@@ -170,6 +170,25 @@ pub struct OutputPolicy {
     pub avatar: bool,
 }
 
+/// AI 语义表演计划：AI 只输出语义枚举，参数映射由前端本地每皮肤完成。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActingPlan {
+    pub gaze: String,
+    pub gesture: String,
+    pub beats: Vec<ActingBeat>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActingBeat {
+    /// 0.0 ~ 1.0：相对本次语音实际时长的位置。
+    pub at: f64,
+    pub action: String,
+    /// 0.0 ~ 1.0
+    pub strength: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Performance {
@@ -178,13 +197,16 @@ pub struct Performance {
     pub motion: Option<String>,
     /// 0.0 ~ 1.0，越界由协调器在阶段二校验时收敛。
     pub intensity: f64,
+    /// 阶段二：AI 语义表演计划（gaze/gesture/beats）。
+    pub acting: Option<ActingPlan>,
 }
 
 impl Performance {
-    /// 没有任何可执行的表情/动作。
+    /// 没有任何可执行的表情/动作/语义表演。
     pub fn is_empty(&self) -> bool {
         self.expression.as_deref().is_none_or(str::is_empty)
             && self.motion.as_deref().is_none_or(str::is_empty)
+            && self.acting.is_none()
     }
 }
 
