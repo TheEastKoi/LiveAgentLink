@@ -466,7 +466,7 @@ export function startAvatarEffect(
       return;
     }
     lastDraw = now;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
     if (w > 0 && h > 0) {
