@@ -608,7 +608,7 @@ async function selectSkin(id: string): Promise<void> {
   try {
     await persistLive2d(id, currentLinkage());
     await loadAvatarModel(id);
-    if (!avatarWindowVisible.value) await openAvatarWindow();
+    // 换装只更新皮套窗口的模型；窗口是否打开由「打开直播窗口」按钮决定，不在这里自动唤起
   } catch (error) {
     ElMessage.error(`皮肤加载失败：${String(error)}`);
   } finally {
