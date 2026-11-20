@@ -206,7 +206,7 @@ function fitModel(): void {
   const el = host.value;
   if (!l2d || !modelCanvas || !el) return;
   // 画布后援分辨率按 devicePixelRatio 放大，否则系统缩放（125%/150%）下浏览器强行拉伸，角色发虚
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
   const width = Math.round(el.clientWidth * dpr);
   const height = Math.round(el.clientHeight * dpr);
   if (width <= 0 || height <= 0) return;
@@ -282,11 +282,22 @@ async function loadModel(): Promise<void> {
     const cubismModel = next.model;
     if (cubismModel) {
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
+      // 防重入：上游 setParameter() 内部会再调 model.update()，避免递归爆栈
+      let injecting = false;
       cubismModel.update = () => {
-        actingController.update({
-          nowMs: performance.now(),
-          speech: actingSpeechState,
-        });
+        if (injecting) {
+          baseModelUpdate();
+          return;
+        }
+        injecting = true;
+        try {
+          actingController.update({
+            nowMs: performance.now(),
+            speech: actingSpeechState,
+          });
+        } finally {
+          injecting = false;
+        }
         baseModelUpdate();
       };
     }

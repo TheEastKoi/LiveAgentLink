@@ -53,6 +53,22 @@ export class AvatarLive2DModel extends Live2DCubismModel {
     this.source = source;
   }
 
+  /**
+   * 直接写模型参数，不触发 core 的 update。
+   *
+   * 上游 `setParameter()` 内部会调用 `this.model.update()`；而 acting 注入依赖包装
+   * `cubismModel.update`，一旦走 `setParameter()` 就会递归回调包装层，帧循环直接爆栈。
+   * 这里只做参数写入，由外层统一提交一帧。
+   */
+  public setParameterRaw = (parameter: string, value: number): void => {
+    const parameters = (this as unknown as { parameters?: { ids: string[] } }).parameters;
+    const core = this.model as unknown as {
+      setParameterValueByIndex?: (index: number, value: number) => void;
+    };
+    const index = parameters?.ids.indexOf(parameter) ?? -1;
+    if (index >= 0) core.setParameterValueByIndex?.(index, value);
+  };
+
   public loadBuffers = async (): Promise<Live2DBuffers> => {
     const { settings, fileUrl } = this.source;
     const settingsBytes = new TextEncoder().encode(JSON.stringify(settings));

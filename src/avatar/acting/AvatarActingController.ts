@@ -131,10 +131,16 @@ export class AvatarActingController implements ActingController {
       ? GAZE_DIRECTIONS[this.currentPlan.gaze] ?? GAZE_DIRECTIONS.audience
       : GAZE_DIRECTIONS.audience;
 
-    // 5. 按通道合并
+    // 5. 按通道合并（只计算被开启且有来源的通道）
     const target: ChannelValues = {};
     for (const channel of allChannels()) {
       if (!this.isChannelEnabled(channel)) continue;
+      const hasActing = this.settings.enabled;
+      const hasIdle = this.settings.idleLifeEnabled && idleValues[channel] !== undefined;
+      const hasGaze =
+        (channel === "gazeX" || channel === "gazeY") && this.currentPlan;
+      if (!hasActing && !hasIdle && !hasGaze) continue;
+
       const base = baseline[channel] ?? 0;
       const gesture = gestureValues[channel] ?? 0;
       const idle = idleValues[channel] ?? 0;
@@ -150,10 +156,10 @@ export class AvatarActingController implements ActingController {
       target[channel] = value;
     }
 
-    // 6. 平滑并写入模型
+    // 6. 平滑并写入模型（未激活的通道不覆盖，避免把 motion/expression 刷回默认值）
     for (const channel of allChannels()) {
       const binding = this.profile.bindings[channel];
-      if (!binding) continue;
+      if (!binding || !(channel in target)) continue;
       const desired = target[channel] ?? 0;
       const current = this.smoothed[channel] ?? 0;
       const next = current + (desired - current) * SMOOTH_FACTOR;
@@ -163,7 +169,7 @@ export class AvatarActingController implements ActingController {
         binding.mode === "additive"
           ? readParameter(this.model, binding.parameterId) + toModelOffset(binding, next)
           : denormalize(binding, next);
-      this.model.setParameter(binding.parameterId, targetValue);
+      this.model.setParameterRaw(binding.parameterId, targetValue);
     }
 
     // 7. 计划过期后自然淡出（回中立由 baseline=neutral + intensity 衰减完成）

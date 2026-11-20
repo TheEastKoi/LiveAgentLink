@@ -131,15 +131,15 @@ function driveMouth(model: AvatarLive2DModel): void {
   if (now - singMouthAt < 400) {
     // 演唱优先：真实音频能量，覆盖 TTS 口型
     target = singMouthValue;
-  } else if (speaking.value && now - ttsMouthAt < 250) {
-    // TTS：真实音频 RMS 能量（主窗口播放链路逐帧采样），不再是随机假开合
+  } else if (now - ttsMouthAt < 250 && (speaking.value || ttsMouthValue > 0)) {
+    // 新鲜的真实音频能量可直接驱动口型，避免 speaking 状态事件漏发时全程闭嘴
     target = ttsMouthValue;
   }
   // 快开慢合：开口跟能量迅速到位，收尾缓慢回落，接近真实发音的松弛感
   const ease = target > mouthValue ? 0.55 : 0.22;
   mouthValue += (target - mouthValue) * ease;
   if (mouthValue < 0.01) mouthValue = 0;
-  model.setParameter("ParamMouthOpenY", mouthValue);
+  model.setParameterRaw("ParamMouthOpenY", mouthValue);
 }
 
 /** 让模型按窗口尺寸适配：scale=1 时角色高度正好铺满画布，据此按宽高比收放 */
@@ -164,7 +164,7 @@ function fitModel(): void {
   const host = stageHost.value;
   if (!l2d || !canvasEl || !host) return;
   // 画布后援分辨率按 devicePixelRatio 放大，否则系统缩放（125%/150%）下浏览器强行拉伸，角色发虚
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
   const width = Math.round(host.clientWidth * dpr);
   const height = Math.round(host.clientHeight * dpr);
   if (width <= 0 || height <= 0) return;
@@ -286,16 +286,27 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     const cubismModel = next.model;
     if (cubismModel) {
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
+      // 防重入：上游 setParameter() 内部会再调 model.update()，若控制器误走该接口会递归爆栈
+      let injecting = false;
       cubismModel.update = () => {
+        if (injecting) {
+          baseModelUpdate();
+          return;
+        }
         const now = performance.now();
         // 演唱状态 400ms 无新包则回落
         if (actingSpeechState === "singing" && now - singingAt > 400) {
           actingSpeechState = speaking.value ? "speaking" : "idle";
         }
-        actingController.update({
-          nowMs: now,
-          speech: actingSpeechState,
-        });
+        injecting = true;
+        try {
+          actingController.update({
+            nowMs: now,
+            speech: actingSpeechState,
+          });
+        } finally {
+          injecting = false;
+        }
         baseModelUpdate();
       };
     }

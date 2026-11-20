@@ -130,5 +130,6 @@ export function toModelOffset(
 
 /** 读取模型当前参数值 */
 export function readParameter(model: AvatarLive2DModel, parameterId: string): number {
-  return (model as unknown as { getParameter?: (id: string) => number }).getParameter?.(parameterId) ?? 0;
+  const getter = (model as unknown as { getParameterValue?: (id: string) => number }).getParameterValue;
+  return getter ? getter.call(model, parameterId) : 0;
 }
