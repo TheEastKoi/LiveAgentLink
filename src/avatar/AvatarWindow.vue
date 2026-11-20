@@ -21,6 +21,8 @@ import type {
   ModelView,
   WindowRatioId,
 } from "./link";
+import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
+import type { ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 
@@ -42,6 +44,10 @@ const modelView = ref<ModelView | null>(null);
  * 只有「自定义」才允许自由改宽高（模式由主窗口经 avatar-window-ratio 事件下发）
  */
 const ratioMode = ref<WindowRatioId>("16:9");
+const actingSettings = ref<ActingSettings>(defaultActingSettings());
+const actingController = new AvatarActingController(actingSettings.value);
+let actingSpeechState: ActingFrameInput["speech"] = "idle";
+let singingAt = 0;
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
 const effectRuns = new Map<string, () => void>();
 /** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
@@ -218,6 +224,7 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
 
 function destroyModel(): void {
   playback.clear();
+  actingController.dispose();
   centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
   if (l2d) {
     try {
@@ -273,6 +280,25 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     // 关键：高精度遮罩。默认经典路径不会把遮罩画进缓冲，口腔/额头等裁剪全失效
     enableHighPrecisionMask(next);
     preserveHiDpiBacking(next);
+    // 微表情控制器在 motion/expression/physics/pose 求值后、model.update 提交前注入参数
+    actingController.rebuildProfile(info.id, next);
+    actingController.updateSettings(actingSettings.value);
+    const cubismModel = next.model;
+    if (cubismModel) {
+      const baseModelUpdate = cubismModel.update.bind(cubismModel);
+      cubismModel.update = () => {
+        const now = performance.now();
+        // 演唱状态 400ms 无新包则回落
+        if (actingSpeechState === "singing" && now - singingAt > 400) {
+          actingSpeechState = speaking.value ? "speaking" : "idle";
+        }
+        actingController.update({
+          nowMs: now,
+          speech: actingSpeechState,
+        });
+        baseModelUpdate();
+      };
+    }
     const baseUpdate = next.update.bind(next);
     next.update = () => {
       driveMouth(next);
@@ -448,14 +474,20 @@ onMounted(async () => {
     }),
     await listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
+      actingSpeechState = event.payload ? "speaking" : "idle";
     }),
     await listen<number>("avatar-sing-mouth", (event) => {
       singMouthValue = Math.min(1, Math.max(0, event.payload));
       singMouthAt = performance.now();
+      actingSpeechState = "singing";
+      singingAt = performance.now();
     }),
     await listen<number>("avatar-tts-mouth", (event) => {
       ttsMouthValue = Math.min(1, Math.max(0, event.payload));
       ttsMouthAt = performance.now();
+      if (actingSpeechState !== "singing") {
+        actingSpeechState = "speaking";
+      }
     }),
     await listen<{ channel: FeedChannel; item: unknown }>("avatar-plugin-data", (event) => {
       applyRemoteItem(feed, event.payload.channel, event.payload.item);
@@ -464,6 +496,14 @@ onMounted(async () => {
       ratioMode.value = normalizeWindowRatio(event.payload);
     }),
     await listen("avatar-reset", resetPose),
+    await listen<ActingSettings>("avatar-acting-settings", (event) => {
+      actingSettings.value = event.payload;
+      actingController.updateSettings(event.payload);
+    }),
+    await listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
+      const { plan, emotion, intensity } = event.payload;
+      actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
+    }),
     await currentWindow.onCloseRequested(async () => {
       // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
       await emit("avatar-window-visibility", { visible: false });

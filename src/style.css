@@ -1309,6 +1309,22 @@ button {
   margin-top: 2px;
 }
 
+.channel-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  justify-content: flex-end;
+  max-width: 220px;
+}
+
+.demo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  max-width: 240px;
+}
+
 .linkage-select {
   width: 200px;
   flex-shrink: 0;

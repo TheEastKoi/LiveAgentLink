@@ -104,7 +104,7 @@ export class AvatarPlayback {
       const current = this.getModel();
       if (!current) return;
       const defaultName = DEFAULT_EXPRESSIONS.find(
-        (candidate) => current.expressions.getValue(candidate) !== null,
+        (candidate) => (current.expressions as unknown as { getValue?: (key: string) => unknown }).getValue?.(candidate) !== null,
       );
       if (!defaultName) {
         stopAllExpressions(current);
@@ -114,7 +114,7 @@ export class AvatarPlayback {
       // 平滑恢复：直接播默认表情（与手动点「默认体型」同一效果），
       // 旧表情不用 stopAllMotions 硬停——硬停会先跳回中立脸再渐变，正是「僵硬」的来源；
       // 新表情 fadeIn 权重 0→1 的过程中自然盖过旧表情
-      const motion = current.expressions.getValue(defaultName) as unknown as {
+      const motion = (current.expressions as unknown as { getValue?: (key: string) => unknown }).getValue?.(defaultName) as unknown as {
         setFadeInTime?: (seconds: number) => void;
       } | null;
       motion?.setFadeInTime?.(EXPRESSION_FADE_IN_MS / 1000);

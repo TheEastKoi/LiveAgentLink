@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { startAvatarEffect } from "./effects";
 import { pluginStageComponent } from "./plugins/registry";
@@ -8,6 +9,8 @@ import type { AvatarDecoration, ModelView } from "./link";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type { AvatarLive2DModel } from "./live2d";
 import { AvatarPlayback } from "./playback";
+import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
+import type { ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
 
 /**
  * 装扮预览画布：按皮套窗口相同的图层栈等比渲染（含真实 Live2D 角色），并支持拖拽编辑。
@@ -40,6 +43,10 @@ const effectRuns = new Map<string, () => void>();
 let stageVisible = true;
 let visibilityObserver: IntersectionObserver | null = null;
 let live2dApi: typeof import("./live2d") | null = null;
+let actingSettings: ActingSettings = defaultActingSettings();
+const actingController = new AvatarActingController(actingSettings);
+let actingSpeechState: ActingFrameInput["speech"] = "idle";
+let unlistenFns: UnlistenFn[] = [];
 
 /** 拖动时的居中对齐参考线：show=是否显示，v/h=对应参考线是否吸附高亮 */
 const guides = ref({ show: false, v: false, h: false });
@@ -128,10 +135,23 @@ async function bindPreviewEvents(): Promise<void> {
     const group = typeof event.payload === "string" ? event.payload : event.payload.group;
     if (group) void playback.applyMotion(group);
   });
+  unlistenFns.push(
+    await listen<ActingSettings>("avatar-acting-settings", (event) => {
+      actingSettings = event.payload;
+      actingController.updateSettings(event.payload);
+    }),
+  );
+  unlistenFns.push(
+    await listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
+      const { plan, emotion, intensity } = event.payload;
+      actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
+    }),
+  );
 }
 
 function destroyModel(): void {
   playback.clear();
+  actingController.dispose();
   centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
   if (l2d) {
     try {
@@ -240,6 +260,20 @@ async function loadModel(): Promise<void> {
     }
     live2d.enableHighPrecisionMask(next);
     live2d.preserveHiDpiBacking(next);
+    // 预览窗口也接入微表情控制器
+    actingController.rebuildProfile(info.id, next);
+    actingController.updateSettings(actingSettings);
+    const cubismModel = next.model;
+    if (cubismModel) {
+      const baseModelUpdate = cubismModel.update.bind(cubismModel);
+      cubismModel.update = () => {
+        actingController.update({
+          nowMs: performance.now(),
+          speech: actingSpeechState,
+        });
+        baseModelUpdate();
+      };
+    }
     live2d.limitFrameRate(next, 30);
     l2d = next;
     if (!stageVisible) live2d.setAnimating(next, false);
@@ -477,6 +511,8 @@ onBeforeUnmount(() => {
   unlistenExpression = null;
   unlistenMotion?.();
   unlistenMotion = null;
+  unlistenFns.forEach((unlisten) => unlisten());
+  unlistenFns = [];
   for (const stop of effectRuns.values()) stop();
   effectRuns.clear();
 });

@@ -34,6 +34,7 @@ import {
   type Live2dLinkage,
   type WindowRatioId,
 } from "./avatar/link";
+import type { ActingSettings } from "./avatar/acting/types";
 import StagePreview from "./avatar/StagePreview.vue";
 // 功能插件注册：import 即完成全部插件注册（pluginRegistry）
 import "./avatar/plugins";
@@ -134,6 +135,20 @@ const linkageDraft = reactive<Live2dLinkage>({
   modelView: null,
   windowSize: null,
   windowRatio: "16:9",
+  acting: {
+    enabled: false,
+    idleLifeEnabled: true,
+    intensity: 0.5,
+    channels: {
+      blink: true,
+      gaze: true,
+      brows: true,
+      mouthForm: true,
+      head: true,
+      body: true,
+      breath: true,
+    },
+  },
 });
 const eventExpressionRows: { key: string; label: string }[] = [
   { key: "member", label: "观众进场" },
@@ -511,6 +526,7 @@ async function hideAvatarWindow(): Promise<void> {
 
 function syncLinkageDraft(): void {
   Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage));
+  void emit("avatar-acting-settings", linkageDraft.acting);
 }
 
 /** 切换装扮场景：当前装扮改为指向目标场景的数组（共享引用），后续编辑直接落在该场景里 */
@@ -603,6 +619,27 @@ function saveLinkage(): void {
       .then(() => pushStageConfig(currentStageConfig()))
       .catch((error) => ElMessage.error(`联动设置保存失败：${String(error)}`));
   }, 300);
+  // acting 设置实时广播给两个渲染窗口
+  void emit("avatar-acting-settings", linkageDraft.acting);
+}
+
+function updateActingSettings(partial: Partial<ActingSettings>): void {
+  Object.assign(linkageDraft.acting, partial);
+  saveLinkage();
+}
+
+function updateActingChannels(partial: Partial<ActingSettings["channels"]>): void {
+  Object.assign(linkageDraft.acting.channels, partial);
+  saveLinkage();
+}
+
+function triggerActingDemo(emotion: string, gesture: string): void {
+  const plan = {
+    gaze: "audience" as const,
+    gesture: gesture as import("./avatar/acting/types").GestureIntent,
+    beats: [{ at: 0.3, action: "emphasize" as const, strength: 0.4 }],
+  };
+  void emit("avatar-acting-demo", { plan, emotion, intensity: linkageDraft.acting.intensity });
 }
 
 /** 主窗口的唯一数据源就是 linkageDraft，预览与推送都从这里取 */
@@ -2136,6 +2173,102 @@ onBeforeUnmount(() => {
               <p class="field-help">
                 皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
               </p>
+            </div>
+          </section>
+        </div>
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">AI 拟人驱动</h2>
+                <p class="panel-subtitle">
+                  本地微表情控制器：情绪基线、眼神、眨眼、呼吸与头部小动作（阶段一，暂不依赖 AI）
+                </p>
+              </div>
+              <span class="soft-badge">阶段一</span>
+            </div>
+            <div class="panel-body">
+              <div class="linkage-row">
+                <div>
+                  <strong>启用 AI 拟人</strong>
+                  <p class="field-help">开启后情绪基线与语义动作才会生效；待机生命感可单独开启</p>
+                </div>
+                <el-switch
+                  v-model="linkageDraft.acting.enabled"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>待机生命感</strong>
+                  <p class="field-help">无 AI 计划时仍保持眨眼、扫视、呼吸和头部微漂移</p>
+                </div>
+                <el-switch
+                  v-model="linkageDraft.acting.idleLifeEnabled"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>总强度</strong>
+                  <p class="field-help">所有微表情通道的整体幅度</p>
+                </div>
+                <el-slider
+                  v-model="linkageDraft.acting.intensity"
+                  :min="0"
+                  :max="1"
+                  :step="0.05"
+                  style="width: 180px"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>通道开关</strong>
+                  <p class="field-help">独立控制眨眼、视线、眉毛、嘴形、头部、身体、呼吸</p>
+                </div>
+                <div class="channel-toggles">
+                  <el-checkbox v-model="linkageDraft.acting.channels.blink" @change="saveLinkage">眨眼</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.gaze" @change="saveLinkage">视线</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.brows" @change="saveLinkage">眉毛</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.mouthForm" @change="saveLinkage">嘴形</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.head" @change="saveLinkage">头部</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.body" @change="saveLinkage">身体</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="saveLinkage">呼吸</el-checkbox>
+                </div>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>情绪演示</strong>
+                  <p class="field-help">点击即可在预览/皮套窗口触发对应情绪基线</p>
+                </div>
+                <div class="demo-chips">
+                  <button
+                    v-for="emo in ['neutral','gentle','happy','excited','moved','surprised','calm']"
+                    :key="emo"
+                    type="button"
+                    class="action-chip"
+                    :disabled="!currentModel"
+                    @click="triggerActingDemo(emo, 'none')"
+                  >{{ emo }}</button>
+                </div>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>动作演示</strong>
+                  <p class="field-help">触发一次性语义动作</p>
+                </div>
+                <div class="demo-chips">
+                  <button
+                    v-for="gest in ['nod','shake','tiltLeft','tiltRight','lowerHead','lookThinking']"
+                    :key="gest"
+                    type="button"
+                    class="action-chip motion"
+                    :disabled="!currentModel"
+                    @click="triggerActingDemo('neutral', gest)"
+                  >{{ gest }}</button>
+                </div>
+              </div>
             </div>
           </section>
         </div>

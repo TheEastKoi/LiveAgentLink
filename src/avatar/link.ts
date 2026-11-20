@@ -3,6 +3,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
+import { DEFAULT_ACTING_SETTINGS, type ActingSettings } from "./acting/types";
 
 export interface Live2dLinkage {
   /** TTS 播报时同步口型 */
@@ -29,6 +30,8 @@ export interface Live2dLinkage {
   windowSize: WindowSize | null;
   /** 皮套窗口尺寸模式：free = 自定义（可自由改宽高）；其余为锁定的比例，拖拽只能等比缩放 */
   windowRatio: WindowRatioId;
+  /** AI 拟人驱动设置（阶段一新增，向后兼容） */
+  acting: ActingSettings;
 }
 
 /** Live2D 角色在皮套窗口内的手动视图参数 */
@@ -279,6 +282,30 @@ export function normalizeScenes(raw: unknown, legacyDecorations: unknown): Decor
   ];
 }
 
+export function normalizeActingSettings(raw: unknown): ActingSettings {
+  const value = (raw ?? {}) as Partial<ActingSettings>;
+  const channels = (value.channels ?? {}) as Partial<ActingSettings["channels"]>;
+  return {
+    enabled: value.enabled === true,
+    idleLifeEnabled: value.idleLifeEnabled !== false,
+    intensity: clamp01(Number(value.intensity) ?? DEFAULT_ACTING_SETTINGS.intensity),
+    channels: {
+      blink: channels.blink !== false,
+      gaze: channels.gaze !== false,
+      brows: channels.brows !== false,
+      mouthForm: channels.mouthForm !== false,
+      head: channels.head !== false,
+      body: channels.body !== false,
+      breath: channels.breath !== false,
+    },
+  };
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ACTING_SETTINGS.intensity;
+  return Math.min(1, Math.max(0, value));
+}
+
 export function normalizeLinkage(raw: unknown): Live2dLinkage {
   const value = (raw ?? {}) as Partial<Live2dLinkage>;
   const scenes = normalizeScenes(value.decorationScenes, value.decorations);
@@ -297,6 +324,7 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
     modelView: normalizeModelView(value.modelView),
     windowSize: normalizeWindowSize(value.windowSize),
     windowRatio: normalizeWindowRatio(value.windowRatio),
+    acting: normalizeActingSettings(value.acting),
   };
 }
 
