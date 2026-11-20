@@ -46,6 +46,14 @@ let live2dApi: typeof import("./live2d") | null = null;
 let actingSettings: ActingSettings = defaultActingSettings();
 const actingController = new AvatarActingController(actingSettings);
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
+/** TTS 口型：与皮套窗口同一套事件与平滑曲线，250ms 未更新自动失效 */
+let mouthValue = 0;
+let ttsMouthValue = 0;
+let ttsMouthAt = 0;
+/** 演唱口型：400ms 未更新自动失效 */
+let singMouthValue = 0;
+let singMouthAt = 0;
+let speakingNow = false;
 let unlistenFns: UnlistenFn[] = [];
 
 /** 拖动时的居中对齐参考线：show=是否显示，v/h=对应参考线是否吸附高亮 */
@@ -163,11 +171,37 @@ async function bindPreviewEvents(): Promise<void> {
       actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
     }),
   );
+  unlistenFns.push(
+    await listen<boolean>("avatar-speaking", (event) => {
+      speakingNow = event.payload;
+      actingSpeechState = event.payload ? "speaking" : "idle";
+    }),
+  );
+  unlistenFns.push(
+    await listen<number>("avatar-sing-mouth", (event) => {
+      singMouthValue = Math.min(1, Math.max(0, event.payload));
+      singMouthAt = performance.now();
+      actingSpeechState = "singing";
+    }),
+  );
+  unlistenFns.push(
+    await listen<number>("avatar-tts-mouth", (event) => {
+      ttsMouthValue = Math.min(1, Math.max(0, event.payload));
+      ttsMouthAt = performance.now();
+      if (actingSpeechState !== "singing") actingSpeechState = "speaking";
+    }),
+  );
 }
 
 function destroyModel(): void {
   playback.clear();
   actingController.dispose();
+  mouthValue = 0;
+  ttsMouthValue = 0;
+  ttsMouthAt = 0;
+  singMouthValue = 0;
+  singMouthAt = 0;
+  speakingNow = false;
   centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
   if (l2d) {
     try {
@@ -231,6 +265,21 @@ function fitModel(): void {
     l2d.y = 0;
     centerModelCached(l2d, width, height);
   }
+}
+
+/** 口型驱动：与皮套窗口一致，写在本帧动作/表情求值之前 */
+function driveMouth(model: AvatarLive2DModel): void {
+  const now = performance.now();
+  let target = 0;
+  if (now - singMouthAt < 400) {
+    target = singMouthValue;
+  } else if (now - ttsMouthAt < 250 && (speakingNow || ttsMouthValue > 0)) {
+    target = ttsMouthValue;
+  }
+  const ease = target > mouthValue ? 0.55 : 0.22;
+  mouthValue += (target - mouthValue) * ease;
+  if (mouthValue < 0.01) mouthValue = 0;
+  model.setParameterRaw("ParamMouthOpenY", mouthValue);
 }
 
 async function loadModel(): Promise<void> {
@@ -301,6 +350,11 @@ async function loadModel(): Promise<void> {
         baseModelUpdate();
       };
     }
+    const baseUpdate = next.update.bind(next);
+    next.update = () => {
+      driveMouth(next);
+      baseUpdate();
+    };
     live2d.limitFrameRate(next, 30);
     l2d = next;
     if (!stageVisible) live2d.setAnimating(next, false);
