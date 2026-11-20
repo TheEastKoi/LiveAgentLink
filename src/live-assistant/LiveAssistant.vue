@@ -136,6 +136,7 @@ async function loadNewsSnapshot(): Promise<void> {
 async function refreshNewsTopic(topicId: string): Promise<void> {
   markRefreshing(topicId, true);
   try {
+    await flushConfigSave();
     newsSnapshots.value = await api.collectNewsTopic(topicId);
   } catch (error) {
     ElMessage.error(`资讯收集失败：${String(error)}`);
@@ -150,6 +151,7 @@ async function refreshAllNews(): Promise<void> {
     .map((topic) => topic.id);
   refreshingIds.value = new Set(ids);
   try {
+    await flushConfigSave();
     newsSnapshots.value = await api.collectNewsAll();
     ElMessage.success("资讯收集完成");
   } catch (error) {
@@ -370,10 +372,18 @@ const speechQueue = new SpeechQueue({
 });
 
 
+async function flushConfigSave(): Promise<void> {
+  clearTimeout(saveTimer);
+  await api.saveAssistantConfig(config);
+}
+
 function saveConfig(): void {
   if (!ready.value) return;
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
+    void flushConfigSave().catch((error) => {
+      ElMessage.error(`助手配置保存失败：${String(error)}`);
+    });
   }, 250);
 }
 
