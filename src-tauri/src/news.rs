@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assistant::TopicConfig;
@@ -22,7 +22,7 @@ pub const COLLECT_MAX_TOKENS: u32 = 2000;
 pub const COLLECT_MAX_CHARS: usize = 3000;
 
 /// 单主题收集运行状态（时间戳毫秒）。
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicRunStatus {
     pub last_run_at: i64,
@@ -38,6 +38,14 @@ pub struct NewsTopicSnapshot {
     pub topic: TopicConfig,
     pub status: TopicRunStatus,
     pub entries: Vec<FactCard>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsPersistedState {
+    pub entries: HashMap<String, Vec<FactCard>>,
+    pub status: HashMap<String, TopicRunStatus>,
+    pub last_auto_collect_at: i64,
 }
 
 #[derive(Default)]
@@ -62,6 +70,38 @@ fn norm_title(title: &str) -> String {
 }
 
 impl NewsCollector {
+    pub fn persisted_state(&self) -> NewsPersistedState {
+        let mut status = self
+            .status
+            .lock()
+            .expect("news status lock poisoned")
+            .clone();
+        for state in status.values_mut() {
+            state.running = false;
+        }
+        NewsPersistedState {
+            entries: self
+                .entries
+                .lock()
+                .expect("news entries lock poisoned")
+                .clone(),
+            status,
+            last_auto_collect_at: *self
+                .last_auto_collect_at
+                .lock()
+                .expect("news auto collect lock poisoned"),
+        }
+    }
+
+    pub fn restore(&self, state: NewsPersistedState) {
+        *self.entries.lock().expect("news entries lock poisoned") = state.entries;
+        *self.status.lock().expect("news status lock poisoned") = state.status;
+        *self
+            .last_auto_collect_at
+            .lock()
+            .expect("news auto collect lock poisoned") = state.last_auto_collect_at;
+    }
+
     /// 存新条目：先按相似标题清掉会被本次刷新覆盖的旧条目（AI 每次标题略有差异，
     /// 完全相同才去重会只增不减），再按标题精确去重插入、截断保留最新 N 条。
     pub fn store(&self, topic_id: &str, mut fresh: Vec<FactCard>, max_per_topic: usize) {
@@ -706,5 +746,28 @@ mod tests {
         assert_eq!(snapshots[0].entries.len(), 1);
         assert!(snapshots[0].status.last_ok_at > 0);
         assert!(!snapshots[0].status.running);
+    }
+
+    #[test]
+    fn 资讯缓存序列化后可在重启时恢复() {
+        let collector = NewsCollector::default();
+        collector.store(
+            "t1",
+            parse_collected(
+                r#"[{"title":"保留这条资讯","summary":"重启后仍在"}]"#,
+                "t1",
+                0,
+                100_000,
+            ),
+            10,
+        );
+        collector.note_run_start("t1");
+        let saved = collector.persisted_state();
+        assert!(!saved.status["t1"].running, "运行中标记不能持久化");
+        let restored = NewsCollector::default();
+        restored.restore(serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap());
+        let entries = restored.entries("t1", 50);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "保留这条资讯");
     }
 }

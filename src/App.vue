@@ -1795,6 +1795,15 @@ onBeforeUnmount(() => {
                   <label class="form-label">指令强度 cfg（1-10，越大越贴合描述）</label>
                   <el-input-number v-model="settings.breezeCfgScale" :min="1" :max="10" :step="0.5" style="width: 100%" @change="persistSettings()" />
                 </div>
+                <div class="form-block slider-block">
+                  <div class="slider-label">
+                    <label class="form-label">播报语速</label>
+                    <span>{{ settings.rate > 0 ? "+" : "" }}{{ settings.rate }}%</span>
+                  </div>
+                  <el-slider v-model="settings.rate" :min="-50" :max="50" @change="persistSettings()" />
+                  <div class="slider-range"><span>舒缓</span><span>默认</span><span>快速</span></div>
+                  <p class="field-help">实际播放倍率为 0.5×～1.5×；较大幅度变速可能影响音高。</p>
+                </div>
                 </template>
               </template>
               <template v-else>

@@ -34,6 +34,128 @@ function getAudioContext(): AudioContext {
   return sharedAudioCtx;
 }
 
+class PcmStreamPlayback {
+  private readonly ctx = getAudioContext();
+  private readonly analyser: AnalyserNode;
+  private readonly sources = new Set<AudioBufferSourceNode>();
+  private readonly wave = new Float32Array(512);
+  private readonly donePromise: Promise<void>;
+  private resolveDone: () => void = () => {};
+  private nextStart = 0;
+  private received = false;
+  private finished = false;
+  private disposed = false;
+  private raf: number | undefined;
+  private watchdog: number | undefined;
+  private failure: Error | null = null;
+
+  constructor(private onMouth?: (value: number) => void) {
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 512;
+    this.analyser.connect(this.ctx.destination);
+    this.donePromise = new Promise((resolve) => { this.resolveDone = resolve; });
+  }
+
+  get hasAudio(): boolean {
+    return this.received;
+  }
+
+  async ready(): Promise<void> {
+    if (this.ctx.state === "suspended") {
+      await this.ctx.resume().catch(() => {
+        throw new Error("音频输出被系统阻止（AudioContext 未唤醒）");
+      });
+    }
+  }
+
+  push(audioBase64: string, playbackRate: number): void {
+    if (this.disposed) return;
+    try {
+      const binary = atob(audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      if (bytes.length === 0 || bytes.length % 2 !== 0) {
+        throw new Error("收到不完整的 PCM 音频块");
+      }
+      const view = new DataView(bytes.buffer);
+      const samples = new Float32Array(bytes.length / 2);
+      for (let index = 0; index < samples.length; index += 1) {
+        samples[index] = view.getInt16(index * 2, true) / 32768;
+      }
+      const buffer = this.ctx.createBuffer(1, samples.length, 24_000);
+      buffer.copyToChannel(samples, 0);
+      const source = this.ctx.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = playbackRate;
+      source.connect(this.analyser);
+      this.sources.add(source);
+      source.onended = () => {
+        this.sources.delete(source);
+        source.disconnect();
+        if (this.finished && this.sources.size === 0) this.dispose();
+      };
+      const startAt = this.received
+        ? Math.max(this.nextStart, this.ctx.currentTime + 0.2)
+        : this.ctx.currentTime + 0.8;
+      source.start(startAt);
+      this.nextStart = startAt + buffer.duration / playbackRate;
+      this.received = true;
+      this.startMouthPump();
+    } catch (error) {
+      this.failure = error instanceof Error ? error : new Error(String(error));
+      this.dispose();
+    }
+  }
+
+  async finish(): Promise<void> {
+    this.finished = true;
+    if (this.sources.size === 0) {
+      this.dispose();
+    } else {
+      const remainingMs = Math.max(0, (this.nextStart - this.ctx.currentTime) * 1000);
+      this.watchdog = window.setTimeout(() => this.dispose(), remainingMs + 8_000);
+    }
+    await this.donePromise;
+    if (this.failure) throw this.failure;
+  }
+
+  cancel(): void {
+    this.dispose();
+  }
+
+  private startMouthPump(): void {
+    if (this.raf !== undefined) return;
+    const pump = (): void => {
+      if (this.disposed) return;
+      this.raf = window.requestAnimationFrame(pump);
+      this.analyser.getFloatTimeDomainData(this.wave);
+      let sum = 0;
+      for (let index = 0; index < this.wave.length; index += 1) sum += this.wave[index] * this.wave[index];
+      const rms = Math.sqrt(sum / this.wave.length);
+      this.onMouth?.(Math.min(1, Math.max(0, (rms - 0.015) * 5)));
+    };
+    pump();
+  }
+
+  private dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const source of this.sources) {
+      source.onended = null;
+      try { source.stop(); } catch { /* 已结束的节点无需重复停止 */ }
+      source.disconnect();
+    }
+    this.sources.clear();
+    if (this.raf !== undefined) window.cancelAnimationFrame(this.raf);
+    if (this.watchdog !== undefined) window.clearTimeout(this.watchdog);
+    this.analyser.disconnect();
+    this.onMouth?.(0);
+    this.resolveDone();
+  }
+}
+
 /** 队列容量：与统一回复队列的 TTS 回执超时配合；满员时新条目失败回执而不是被悄悄挤掉 */
 const SPEECH_QUEUE_CAP = 10;
 
@@ -113,14 +235,35 @@ export class SpeechQueue {
       if (!item) continue;
       this.current = item;
       try {
-        // 先合成、后开播：onItemStart 会驱动皮套口型，必须在音频就绪后触发，
-        // 否则 Edge-TTS 网络合成的几秒里嘴巴空动，音画不同步
-        const result = await api.speakText(item.text, item.voice);
-        if (this.stopped || generation !== this.generation) break;
-        this.callbacks.onItemStart?.(item.taskId, item.text);
-        await this.play(result.audioBase64);
-        if (this.stopped || generation !== this.generation) break;
-        this.callbacks.onItemEnd?.(item.taskId, true);
+        // 本地 Breeze 收到首个音频块即开播；其他供应商仍在完整音频就绪后开播。
+        // onItemStart 只由真实音频触发，避免网络等待期间皮套空动。
+        const stream = new PcmStreamPlayback(this.callbacks.onMouth);
+        let streamStarted = false;
+        this.cancelPlayback = () => stream.cancel();
+        try {
+          await stream.ready();
+          const result = await api.speakTextStream(item.text, item.voice, (chunk) => {
+            if (this.stopped || generation !== this.generation) return;
+            stream.push(chunk.audioBase64, chunk.playbackRate);
+            if (stream.hasAudio && !streamStarted) {
+              streamStarted = true;
+              this.callbacks.onItemStart?.(item.taskId, item.text);
+            }
+          });
+          if (this.stopped || generation !== this.generation) break;
+          if (result === null) {
+            await stream.finish();
+          } else {
+            stream.cancel();
+            this.callbacks.onItemStart?.(item.taskId, item.text);
+            await this.play(result.audioBase64, result.playbackRate);
+          }
+          if (this.stopped || generation !== this.generation) break;
+          this.callbacks.onItemEnd?.(item.taskId, true);
+        } finally {
+          stream.cancel();
+          this.cancelPlayback = null;
+        }
       } catch (error) {
         if (!this.stopped && generation === this.generation) {
           const message = error instanceof Error ? error.message : String(error);
@@ -142,7 +285,7 @@ export class SpeechQueue {
    * 口型能量直接取自播放链路里的真实波形（RMS），与听到的声音同源同帧，
    * 比 HTMLAudioElement 的 ended 事件驱动精确，也不受元素缓冲影响。
    */
-  private async play(audioBase64: string): Promise<void> {
+  private async play(audioBase64: string, playbackRate: number): Promise<void> {
     const binary = atob(audioBase64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) {
@@ -168,6 +311,7 @@ export class SpeechQueue {
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
+    source.playbackRate.value = playbackRate;
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
@@ -199,7 +343,10 @@ export class SpeechQueue {
 
     // 看门狗：正常情况下 onended 会先到；个别环境播放完却丢事件，
     // 按音频时长兜底放行，避免队列卡死、皮套嘴一直动
-    let watchdog = window.setTimeout(() => resolveOnce(), audioBuffer.duration * 1000 + 8_000);
+    let watchdog = window.setTimeout(
+      () => resolveOnce(),
+      (audioBuffer.duration * 1000) / playbackRate + 8_000,
+    );
     let settled = false;
     let resolveOnce: () => void = () => {};
     try {

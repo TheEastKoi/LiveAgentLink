@@ -183,10 +183,43 @@ pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOu
             performance: Some(performance),
         },
         None => GenerationOutput {
-            text: raw.trim().to_owned(),
+            text: salvage_generation_text(raw).unwrap_or_else(|| raw.trim().to_owned()),
             tokens,
             performance: None,
         },
+    }
+}
+
+fn salvage_generation_text(raw: &str) -> Option<String> {
+    let key_end = raw.find("\"text\"")? + "\"text\"".len();
+    let colon = raw[key_end..].find(':')? + key_end;
+    let value_start =
+        raw[colon + 1..].find(|character: char| !character.is_whitespace())? + colon + 1;
+    if !raw[value_start..].starts_with('"') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut escaped = false;
+    for index in value_start + 1..bytes.len() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match bytes[index] {
+            b'\\' => escaped = true,
+            b'"' => {
+                let text = serde_json::from_str::<String>(&raw[value_start..=index])
+                    .unwrap_or_else(|_| raw[value_start + 1..index].to_owned());
+                return Some(text.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    let truncated = raw[value_start + 1..].trim();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated.to_owned())
     }
 }
 
@@ -1161,6 +1194,17 @@ mod tests {
         let performance = fenced.performance.expect("围栏 JSON 仍被解析");
         assert_eq!(performance.emotion, "neutral", "非法情绪回落 neutral");
         assert!(performance.is_empty());
+
+        let malformed = parse_generation(
+            r#"{"text":"GTA6 昨天真上线了，我说：\"先冲主线\"","emotion":"gentle",}"#,
+            1,
+            true,
+        );
+        assert_eq!(malformed.text, "GTA6 昨天真上线了，我说：\"先冲主线\"");
+        assert!(malformed.performance.is_none());
+
+        let truncated = parse_generation(r#"{"text":"这句话被截断了"#, 1, true);
+        assert_eq!(truncated.text, "这句话被截断了");
 
         let bad = parse_generation("这不是 JSON", 1, true);
         assert_eq!(bad.text, "这不是 JSON", "解析失败保留原文");

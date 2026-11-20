@@ -38,8 +38,8 @@ use reply_queue::{
 use serde::{Deserialize, Serialize};
 use songs::{SongManager, SongSnapshot};
 use storage::Repository;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tts::{SpeechAudio, TtsService};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
+use tts::{SpeechAudio, SpeechAudioChunk, TtsService};
 
 struct AppState {
     repository: Repository,
@@ -190,6 +190,32 @@ async fn speak_text(
         .clone();
     let tts = state.tts.clone();
     tts.synthesize(text, settings, voice).await
+}
+
+#[tauri::command]
+async fn speak_text_stream(
+    text: String,
+    voice: Option<String>,
+    on_audio: Channel<SpeechAudioChunk>,
+    state: State<'_, AppState>,
+) -> Result<Option<SpeechAudio>, String> {
+    let settings = state
+        .settings
+        .read()
+        .expect("settings lock poisoned")
+        .clone();
+    let tts = state.tts.clone();
+    if settings.tts_provider == "breeze" && !settings.breeze_hosted {
+        tts::breeze_synthesize_streaming(text, &settings, voice, |chunk| {
+            on_audio
+                .send(chunk)
+                .map_err(|error| format!("发送音频流到前端失败：{error}"))
+        })
+        .await?;
+        Ok(None)
+    } else {
+        Ok(Some(tts.synthesize(text, settings, voice).await?))
+    }
 }
 
 #[tauri::command]
@@ -1066,6 +1092,15 @@ fn scene_hit_task(
     }
 }
 
+fn persist_news_state(state: &AppState) -> Result<(), String> {
+    let value =
+        serde_json::to_value(state.news.persisted_state()).map_err(|error| error.to_string())?;
+    state
+        .repository
+        .save_json_setting("news_state", &value)
+        .map_err(|error| error.to_string())
+}
+
 /// 运行一轮 AI 资讯收集（自动到点与手动刷新共用）。
 /// `only` 限定只收集某个主题（手动单主题刷新）；None = 全部启用主题。
 async fn run_news_collection(app: AppHandle, only: Option<String>) {
@@ -1092,6 +1127,9 @@ async fn run_news_collection(app: AppHandle, only: Option<String>) {
         );
     }
     state.news.end_run();
+    if let Err(error) = persist_news_state(state.inner()) {
+        eprintln!("保存资讯缓存失败：{error}");
+    }
 }
 
 /// 单主题收集：AI 检索 → 容错解析 → 缓存为事实卡片；失败只记状态，不编造。
@@ -1172,6 +1210,7 @@ fn delete_news_entry(
     state: State<'_, AppState>,
 ) -> Result<Vec<news::NewsTopicSnapshot>, String> {
     state.news.delete_entry(&topic_id, &entry_id);
+    persist_news_state(state.inner())?;
     let config = state.assistant.config().news_collector;
     Ok(state.news.snapshot(&config.topics, now_ms()))
 }
@@ -2577,6 +2616,13 @@ pub fn run() {
             bridge.set_result_hook(Arc::new(move |ticket, ok, detail| {
                 ticket_interaction.on_ticket_result(&ticket, ok, detail);
             }));
+            let news = news::NewsCollector::default();
+            if let Some(saved) = repository
+                .load_json_setting("news_state")
+                .map_err(std::io::Error::other)?
+            {
+                news.restore(serde_json::from_value(saved).map_err(std::io::Error::other)?);
+            }
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
@@ -2593,7 +2639,7 @@ pub fn run() {
                 reply_queue,
                 avatar_catalog: RwLock::new(None),
                 topics: Mutex::new(topics::TopicEngine::default()),
-                news: news::NewsCollector::default(),
+                news,
                 interaction: Arc::clone(&interaction),
             });
             app.manage(bridge);
@@ -2643,6 +2689,7 @@ pub fn run() {
             update_settings,
             simulate_event,
             speak_text,
+            speak_text_stream,
             get_assistant_config,
             save_assistant_config,
             set_assistant_api_key,

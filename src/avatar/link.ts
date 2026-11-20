@@ -564,18 +564,17 @@ export async function handleAssistantPerformance(payload: AssistantPerformancePa
     await emit("avatar-acting-plan", { taskId: payload.taskId, acting });
   }
   if (!expression && !motion) {
-    // AI 未提供表演：机械模式回落映射表情；AI 全接管模式保持待机
-    if (currentLinkage().dispatchMode === "mechanical") {
-      const key = sourceToEventKey(payload.source);
-      const mapped = key ? currentLinkage().eventExpressions[key] : "";
-      if (mapped) {
-        await triggerExpression(mapped, false, true);
-        void api.ackReplyOutput(payload.taskId, "avatar", "started");
-        window.setTimeout(() => {
-          void api.ackReplyOutput(payload.taskId, "avatar", "ok", "映射表情完成");
-        }, 4_000);
-        return;
-      }
+    const linkage = currentLinkage();
+    const mapped = linkage.dispatchMode === "mechanical"
+      ? linkage.eventExpressions[sourceToEventKey(payload.source)]
+      : linkage.aiReplyExpression;
+    if (mapped) {
+      await triggerExpression(mapped, false, true);
+      void api.ackReplyOutput(payload.taskId, "avatar", "started");
+      window.setTimeout(() => {
+        void api.ackReplyOutput(payload.taskId, "avatar", "ok", "默认表情完成");
+      }, 4_000);
+      return;
     }
     void api.ackReplyOutput(payload.taskId, "avatar", "skipped", "无表演");
     return;

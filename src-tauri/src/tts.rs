@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use edge_tts_rust::{EdgeTtsClient, SpeakOptions};
+use futures_util::StreamExt;
 use serde::Serialize;
 
 use crate::domain::AppSettings;
@@ -14,6 +15,7 @@ pub struct TtsService {
 pub struct SpeechAudio {
     pub text: String,
     pub audio_base64: String,
+    pub playback_rate: f64,
     pub mime_type: String,
 }
 
@@ -35,7 +37,7 @@ impl TtsService {
         settings: AppSettings,
         voice_override: Option<String>,
     ) -> Result<SpeechAudio, String> {
-        let text = text.trim().to_owned();
+        let text = crate::interaction::parse_generation(text.trim(), 0, true).text;
         if text.is_empty() {
             return Err("播报内容不能为空".to_owned());
         }
@@ -70,19 +72,28 @@ impl TtsService {
         Ok(SpeechAudio {
             text,
             audio_base64: STANDARD.encode(result.audio),
+            playback_rate: 1.0,
             mime_type: "audio/mpeg".to_owned(),
         })
     }
 }
 
-/// Breeze TTS 2（本地或托管 API）合成：
-/// POST {base}/v1/audio/speech（multipart），响应为 24kHz s16le 单声道 PCM 流，
-/// 包 WAV 头后走统一 SpeechAudio 契约。支持三种音色模式（design/clone/direction）。
-async fn breeze_synthesize(
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechAudioChunk {
+    pub audio_base64: String,
+    pub playback_rate: f64,
+}
+
+fn breeze_playback_rate(rate: i32) -> f64 {
+    (1.0 + f64::from(rate) / 100.0).clamp(0.5, 1.5)
+}
+
+async fn breeze_response(
     text: String,
     settings: &AppSettings,
     voice_override: Option<String>,
-) -> Result<SpeechAudio, String> {
+) -> Result<reqwest::Response, String> {
     let base = settings.breeze_base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("请填写 Breeze 接口地址".to_owned());
@@ -92,7 +103,7 @@ async fn breeze_synthesize(
         .map(|voice| voice.trim().to_owned())
         .filter(|voice| !voice.is_empty())
         .unwrap_or_else(|| settings.breeze_instruction.trim().to_owned());
-    let mut form = reqwest::multipart::Form::new().text("text", text.clone());
+    let mut form = reqwest::multipart::Form::new().text("text", text);
     match mode {
         "clone" | "direction" => {
             let path = settings.breeze_ref_audio.trim();
@@ -114,10 +125,10 @@ async fn breeze_synthesize(
         }
         _ => {}
     }
-    if mode != "clone" {
-        if instruction.is_empty() {
-            return Err("请在语音设置中填写音色描述（或改用克隆模式）".to_owned());
-        }
+    if mode != "clone" && instruction.is_empty() {
+        return Err("请在语音设置中填写音色描述（或改用克隆模式）".to_owned());
+    }
+    if !instruction.is_empty() {
         form = form
             .text("instruction", instruction)
             .text("cfg_scale", settings.breeze_cfg_scale.to_string());
@@ -137,11 +148,11 @@ async fn breeze_synthesize(
         .await
         .map_err(|error| format!("Breeze 请求失败：{error}"))?;
     let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
     if !status.is_success() {
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
         return Err(format!(
             "Breeze 返回 {status}:{}",
             String::from_utf8_lossy(&body)
@@ -150,14 +161,74 @@ async fn breeze_synthesize(
                 .collect::<String>()
         ));
     }
+    Ok(response)
+}
+
+/// Breeze TTS 2（本地或托管 API）合成：
+/// POST {base}/v1/audio/speech（multipart），响应为 24kHz s16le 单声道 PCM 流，
+/// 包 WAV 头后走统一 SpeechAudio 契约。支持三种音色模式（design/clone/direction）。
+async fn breeze_synthesize(
+    text: String,
+    settings: &AppSettings,
+    voice_override: Option<String>,
+) -> Result<SpeechAudio, String> {
+    let response = breeze_response(text.clone(), settings, voice_override).await?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
     if body.len() < 1000 {
         return Err("Breeze 返回的音频为空或过小".to_owned());
     }
     Ok(SpeechAudio {
         text,
         audio_base64: STANDARD.encode(pcm_to_wav(&body, 24_000, 1)),
+        playback_rate: breeze_playback_rate(settings.rate),
         mime_type: "audio/wav".to_owned(),
     })
+}
+
+pub async fn breeze_synthesize_streaming<F>(
+    text: String,
+    settings: &AppSettings,
+    voice_override: Option<String>,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(SpeechAudioChunk) -> Result<(), String>,
+{
+    let text = crate::interaction::parse_generation(text.trim(), 0, true).text;
+    if text.is_empty() {
+        return Err("播报内容不能为空".to_owned());
+    }
+    if text.chars().count() > 500 {
+        return Err("单次播报内容不能超过 500 个字符".to_owned());
+    }
+    let response = breeze_response(text, settings, voice_override).await?;
+    let mut stream = response.bytes_stream();
+    let mut pending = Vec::new();
+    let mut total_bytes = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("读取 Breeze 音频流失败：{error}"))?;
+        pending.extend_from_slice(&chunk);
+        let ready_len = pending.len() - pending.len() % 2;
+        if ready_len == 0 {
+            continue;
+        }
+        let audio: Vec<u8> = pending.drain(..ready_len).collect();
+        total_bytes += audio.len();
+        on_chunk(SpeechAudioChunk {
+            audio_base64: STANDARD.encode(audio),
+            playback_rate: breeze_playback_rate(settings.rate),
+        })?;
+    }
+    if !pending.is_empty() {
+        return Err("Breeze 返回了不完整的 PCM 样本".to_owned());
+    }
+    if total_bytes < 1000 {
+        return Err("Breeze 返回的音频为空或过小".to_owned());
+    }
+    Ok(())
 }
 
 /// Breeze 托管 API（api.breeze.blue，ElevenLabs 兼容协议）：
@@ -223,6 +294,7 @@ async fn hosted_synthesize(
     Ok(SpeechAudio {
         text,
         audio_base64: STANDARD.encode(&audio),
+        playback_rate: breeze_playback_rate(settings.rate),
         mime_type: "audio/mpeg".to_owned(),
     })
 }
@@ -351,5 +423,17 @@ mod tests {
         assert!(settings.validate().is_ok());
         settings.breeze_cfg_scale = 20.0;
         assert!(settings.validate().is_err(), "cfg 超界应报错");
+        settings.breeze_cfg_scale = 4.0;
+        settings.rate = 51;
+        assert!(settings.validate().is_err(), "Breeze 语速超界应报错");
+    }
+
+    #[test]
+    fn breeze播放倍率映射正确() {
+        assert_eq!(breeze_playback_rate(0), 1.0);
+        assert_eq!(breeze_playback_rate(20), 1.2);
+        assert_eq!(breeze_playback_rate(50), 1.5);
+        assert_eq!(breeze_playback_rate(-50), 0.5);
+        assert_eq!(breeze_playback_rate(100), 1.5);
     }
 }

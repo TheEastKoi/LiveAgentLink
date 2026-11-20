@@ -10,7 +10,7 @@ import { appearanceOf } from "./registry";
  * AI 回复字幕：平时整块隐藏，AI 回复时才淡入出现（打字机逐字显示），
  * 一段字幕停留超过设定时长后自动淡出。
  * 数据源：宿主窗口 inject 的插件 feed 的 subtitles 通道（LiveAssistant 的 AI 回复）。
- * 装扮台编辑态始终显示内容，方便选中与调外观。
+ * 无字幕或停留超时后，外壳与正文一起隐藏。
  */
 const props = defineProps<PluginStageProps>();
 
@@ -89,7 +89,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PluginShell :appearance="appearance" :font-scale="2.4">
+  <PluginShell v-if="active" :appearance="appearance" :font-scale="2.4">
     <div class="plugin-subtitle" :class="{ 'is-active': active }">
       <div v-for="line in lines" v-show="active" :key="line.id" class="ps-line">
         <span class="ps-text">

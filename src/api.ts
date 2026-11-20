@@ -1,8 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import type {
   AppSettings,
   BreezeVoiceInfo,
+  SpeechAudioChunk,
   Live2dUiState,
   LiveEvent,
   ProcessResult,
@@ -51,6 +52,19 @@ export const api = {
   /** TTS 合成；voice 非空时覆盖全局音色（陪伴风格独立音色） */
   speakText: (text: string, voice?: string) =>
     invoke<SpeechAudio>("speak_text", { text, voice: voice ?? null }),
+  speakTextStream: (
+    text: string,
+    voice: string | undefined,
+    onAudio: (chunk: SpeechAudioChunk) => void,
+  ) => {
+    const channel = new Channel<SpeechAudioChunk>();
+    channel.onmessage = onAudio;
+    return invoke<SpeechAudio | null>("speak_text_stream", {
+      text,
+      voice: voice ?? null,
+      onAudio: channel,
+    });
+  },
   getAssistantConfig: () => invoke<unknown>("get_assistant_config"),
   saveAssistantConfig: (config: unknown) =>
     invoke<void>("save_assistant_config", { config }),

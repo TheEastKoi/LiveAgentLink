@@ -105,6 +105,9 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
         if self.tts_provider == "breeze" {
+            if !(-50..=50).contains(&self.rate) {
+                return Err("语速必须在 -50 到 50 之间".to_owned());
+            }
             if self.breeze_base_url.trim().is_empty() {
                 return Err("请填写 Breeze 接口地址".to_owned());
             }

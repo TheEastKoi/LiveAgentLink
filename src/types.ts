@@ -61,7 +61,13 @@ export interface AppSettings {
 export interface SpeechAudio {
   text: string;
   audioBase64: string;
+  playbackRate: number;
   mimeType: string;
+}
+
+export interface SpeechAudioChunk {
+  audioBase64: string;
+  playbackRate: number;
 }
 
 /** Breeze 托管 API 音色库条目 */
