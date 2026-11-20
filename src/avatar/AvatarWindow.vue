@@ -11,7 +11,7 @@ import { pluginStageComponent } from "./plugins/registry";
 import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
 import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
-import { startAvatarEffect } from "./effects";
+import { startAvatarBurst, startAvatarEffect } from "./effects";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type {
   AvatarDecoration,
@@ -50,6 +50,9 @@ let actingSpeechState: ActingFrameInput["speech"] = "idle";
 let singingAt = 0;
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
 const effectRuns = new Map<string, () => void>();
+/** 行为插件的一次性粒子爆发：独立临时画布，播完即停，不占装扮图层 */
+const burstCanvas = ref<HTMLCanvasElement>();
+let stopBurst: (() => void) | null = null;
 /** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
 const feed = createFeed();
 provide(pluginFeedKey, feed);
@@ -62,6 +65,14 @@ function stopEffect(id: string): void {
 function stopAllEffects(): void {
   for (const stop of effectRuns.values()) stop();
   effectRuns.clear();
+}
+
+/** 播放一次性粒子爆发：同一时刻只保留一个，新的爆发直接替换旧的 */
+function playBurst(effect: string, durationMs: number): void {
+  const canvas = burstCanvas.value;
+  if (!canvas) return;
+  stopBurst?.();
+  stopBurst = startAvatarBurst(canvas, effect, durationMs);
 }
 
 /** 更新图层并同步动效生命周期：新动效在 canvas 挂载后启动，消失/停用的动效关闭 */
@@ -525,6 +536,9 @@ onMounted(async () => {
     await listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
       actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
     }),
+    await listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
+      playBurst(event.payload.effect, event.payload.durationMs);
+    }),
     await currentWindow.onCloseRequested(async () => {
       // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
       await emit("avatar-window-visibility", { visible: false });
@@ -573,6 +587,8 @@ onBeforeUnmount(() => {
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
   stopAllEffects();
+  stopBurst?.();
+  stopBurst = null;
   destroyModel();
 });
 </script>
@@ -646,6 +662,7 @@ onBeforeUnmount(() => {
           >
         </div>
       </template>
+      <canvas ref="burstCanvas" class="avatar-burst" />
     </div>
 
     <div v-if="loadStatus !== 'ready'" class="avatar-overlay">

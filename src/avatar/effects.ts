@@ -497,3 +497,40 @@ export function startAvatarEffect(
   raf = requestAnimationFrame(tick);
   return () => cancelAnimationFrame(raf);
 }
+
+/**
+ * 一次性粒子爆发：行为插件的 burst 步骤使用。
+ * 复用常规动效循环，持续 durationMs 后停止并淡出画布；返回提前终止函数。
+ * 调用方负责在停止后销毁 canvas 或清空引用，避免长期占用。
+ */
+export function startAvatarBurst(
+  canvas: HTMLCanvasElement,
+  effectId: string,
+  durationMs: number,
+  getScale?: () => number,
+): () => void {
+  const stop = startAvatarEffect(canvas, effectId, getScale);
+  canvas.style.transition = "";
+  canvas.style.opacity = "1";
+  let finished = false;
+  let fadeTimer = 0;
+  const cleanup = (): void => {
+    window.clearTimeout(fadeTimer);
+    stop();
+    canvas.style.opacity = "";
+    canvas.style.transition = "";
+  };
+  const fade = (): void => {
+    if (finished) return;
+    finished = true;
+    canvas.style.transition = "opacity 320ms ease";
+    canvas.style.opacity = "0";
+    fadeTimer = window.setTimeout(cleanup, 340);
+  };
+  const holdTimer = window.setTimeout(fade, Math.max(400, durationMs));
+  return () => {
+    finished = true;
+    window.clearTimeout(holdTimer);
+    cleanup();
+  };
+}

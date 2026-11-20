@@ -35,6 +35,18 @@ import {
   type WindowRatioId,
 } from "./avatar/link";
 import type { ActingSettings } from "./avatar/acting/types";
+import {
+  DEFAULT_BEHAVIOR_SETTINGS,
+  STEP_LABELS,
+  TRIGGER_LABELS,
+  createBehaviorStep,
+  createBehaviorTrigger,
+  normalizeBehaviorSettings,
+  type BehaviorStepKind,
+  type BehaviorTrigger,
+  type TriggerKind,
+} from "./avatar/behaviors/types";
+import { behaviorRuntime, dispatchBehaviorEvent, hasGiftBehavior, migrateGiftMappings, setBehaviorSettingsSource, syncBehaviorTimers } from "./avatar/behaviors";
 import StagePreview from "./avatar/StagePreview.vue";
 // 功能插件注册：import 即完成全部插件注册（pluginRegistry）
 import "./avatar/plugins";
@@ -149,7 +161,10 @@ const linkageDraft = reactive<Live2dLinkage>({
       breath: true,
     },
   },
+  behaviors: { ...DEFAULT_BEHAVIOR_SETTINGS, triggers: [] },
 });
+// 行为运行时直接读编辑中的草稿：面板里改了触发器，点模拟立即按新配置执行
+setBehaviorSettingsSource(() => linkageDraft.behaviors);
 const eventExpressionRows: { key: string; label: string }[] = [
   { key: "member", label: "观众进场" },
   { key: "follow", label: "新增关注" },
@@ -380,7 +395,20 @@ async function sendSimulatedEvent(): Promise<void> {
     if (expressionKey) void fireEventExpression(expressionKey);
     // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
     if (event.eventType === "danmu" && event.content) void pushDanmaku(event.nick, event.content);
-    if (event.eventType === "gift" && event.giftName) void dispatchGiftChoreography(event.giftName);
+    // 旧礼物插件的固定编排：若该礼物已被行为触发器接管，让位给行为插件，避免重复表演
+    if (event.eventType === "gift" && event.giftName && !hasGiftBehavior(event.giftName)) {
+      void dispatchGiftChoreography(event.giftName);
+    }
+    // 行为插件：真实事件与模拟事件共用同一运行时（触发器匹配、冷却、去重都在 runtime 内）
+    if (event.eventType === "danmu" && event.content) {
+      dispatchBehaviorEvent({ kind: "keyword", text: event.content, eventId: event.eventId });
+    } else if (event.eventType === "gift" && event.giftName) {
+      dispatchBehaviorEvent({ kind: "gift", giftName: event.giftName, eventId: event.eventId });
+    } else if (event.eventType === "enter") {
+      dispatchBehaviorEvent({ kind: "enter", eventId: event.eventId });
+    } else if (event.eventType === "follow") {
+      dispatchBehaviorEvent({ kind: "follow", eventId: event.eventId });
+    }
     if (!settings.value.enabled) {
       addLog("event", "全局总开关已关闭", "事件已记录，规则与动作未执行");
     } else if (result.matchedRules.length > 0) {
@@ -533,6 +561,19 @@ async function hideAvatarWindow(): Promise<void> {
 function syncLinkageDraft(): void {
   Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage));
   void emit("avatar-acting-settings", linkageDraft.acting);
+  // 旧礼物插件映射只迁移一次；迁移结果写回配置，之后以行为触发器为准
+  if (!linkageDraft.behaviors.migrated) {
+    const migrated = migrateGiftMappings(linkageDraft.decorations);
+    if (migrated.length) {
+      const existing = new Set(linkageDraft.behaviors.triggers.map((item) => item.id));
+      for (const trigger of migrated) {
+        if (!existing.has(trigger.id)) linkageDraft.behaviors.triggers.push(trigger);
+      }
+    }
+    linkageDraft.behaviors.migrated = true;
+    saveLinkage();
+  }
+  syncBehaviorTimers();
 }
 
 /** 切换装扮场景：当前装扮改为指向目标场景的数组（共享引用），后续编辑直接落在该场景里 */
@@ -627,6 +668,7 @@ function saveLinkage(): void {
   }, 300);
   // acting 设置实时广播给两个渲染窗口
   void emit("avatar-acting-settings", linkageDraft.acting);
+  syncBehaviorTimers();
 }
 
 function updateActingSettings(partial: Partial<ActingSettings>): void {
@@ -648,8 +690,146 @@ function triggerActingDemo(emotion: string, gesture: string): void {
   void emit("avatar-acting-demo", { plan, emotion, intensity: linkageDraft.acting.intensity });
 }
 
-/** 主窗口的唯一数据源就是 linkageDraft，预览与推送都从这里取 */
-function currentStageConfig(): AvatarStageConfig {
+const BEHAVIOR_EMOTIONS = ["neutral", "gentle", "happy", "excited", "moved", "surprised", "calm"];
+const BEHAVIOR_KINDS: { kind: TriggerKind; label: string }[] = [
+  { kind: "gift", label: "礼物" },
+  { kind: "keyword", label: "弹幕关键词" },
+  { kind: "enter", label: "观众进场" },
+  { kind: "follow", label: "新增关注" },
+  { kind: "timer", label: "定时" },
+];
+const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
+  { kind: "perform", label: "表演" },
+  { kind: "burst", label: "粒子" },
+  { kind: "subtitle", label: "字幕" },
+];
+const behaviorEditingId = ref("");
+/** 礼物表演卡片：一键生成「粒子爆发 + 情绪表演」的礼物触发器 */
+const behaviorGift = reactive({
+  gift: "火箭",
+  effect: "confetti",
+  durationMs: 1800,
+  emotion: "excited",
+  expression: "",
+  motion: "",
+  cooldownSec: 8,
+  enabled: true,
+});
+
+function addBehaviorTrigger(kind: TriggerKind): void {
+  const trigger = createBehaviorTrigger(kind);
+  linkageDraft.behaviors.triggers.push(trigger);
+  behaviorEditingId.value = trigger.id;
+  saveLinkage();
+}
+
+function removeBehaviorTrigger(id: string): void {
+  const index = linkageDraft.behaviors.triggers.findIndex((item) => item.id === id);
+  if (index >= 0) linkageDraft.behaviors.triggers.splice(index, 1);
+  if (behaviorEditingId.value === id) behaviorEditingId.value = "";
+  saveLinkage();
+}
+
+function addBehaviorStep(trigger: BehaviorTrigger, kind: BehaviorStepKind): void {
+  if (trigger.steps.length >= 12) return;
+  trigger.steps.push(createBehaviorStep(kind));
+  saveLinkage();
+}
+
+function removeBehaviorStep(trigger: BehaviorTrigger, stepId: string): void {
+  const index = trigger.steps.findIndex((step) => step.id === stepId);
+  if (index >= 0) trigger.steps.splice(index, 1);
+  saveLinkage();
+}
+
+function simulateBehavior(trigger: BehaviorTrigger): void {
+  void behaviorRuntime().simulate(trigger.id);
+}
+
+function createGiftPerformance(): void {
+  const gift = behaviorGift.gift.trim();
+  if (!gift) {
+    ElMessage.warning("请输入礼物名称");
+    return;
+  }
+  let trigger = linkageDraft.behaviors.triggers.find(
+    (item) => item.kind === "gift" && item.match.split(/[,，、\s]+/).includes(gift),
+  );
+  if (!trigger) {
+    trigger = createBehaviorTrigger("gift");
+    trigger.label = `礼物 · ${gift}`;
+    trigger.match = gift;
+    linkageDraft.behaviors.triggers.push(trigger);
+  }
+  trigger.enabled = behaviorGift.enabled;
+  trigger.cooldownSec = behaviorGift.cooldownSec;
+  trigger.steps = [
+    {
+      ...createBehaviorStep("burst"),
+      effect: behaviorGift.effect,
+      durationMs: behaviorGift.durationMs,
+    },
+    {
+      ...createBehaviorStep("perform"),
+      emotion: behaviorGift.emotion,
+      expression: behaviorGift.expression || null,
+      motion: behaviorGift.motion || null,
+      intensity: 0.85,
+    },
+  ];
+  behaviorEditingId.value = trigger.id;
+  saveLinkage();
+  void behaviorRuntime().simulate(trigger.id);
+  ElMessage.success(`已生成「${gift}」表演并模拟一次`);
+}
+
+function exportBehaviors(): void {
+  const blob = new Blob([JSON.stringify(linkageDraft.behaviors, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "live2d-behaviors.json";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+async function importBehaviors(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text()) as unknown;
+    const next = normalizeBehaviorSettings(parsed);
+    linkageDraft.behaviors.enabled = next.enabled;
+    linkageDraft.behaviors.triggers = next.triggers;
+    linkageDraft.behaviors.migrated = true;
+    saveLinkage();
+    ElMessage.success(`已导入 ${next.triggers.length} 个触发器`);
+  } catch (error) {
+    ElMessage.error(`导入失败：${String(error)}`);
+  }
+}
+
+/** 旧礼物插件映射 → gift 触发器（阶段四迁移入口，可重复点击补迁移） */
+function migrateBehaviorGifts(): void {
+  const migrated = migrateGiftMappings(linkageDraft.decorations);
+  if (!migrated.length) {
+    ElMessage.info("没有可迁移的旧礼物映射");
+    return;
+  }
+  const existing = new Set(
+    linkageDraft.behaviors.triggers.filter((item) => item.kind === "gift").map((item) => item.match),
+  );
+  const added = migrated.filter((item) => !existing.has(item.match));
+  linkageDraft.behaviors.triggers.push(...added);
+  saveLinkage();
+  ElMessage.success(`已迁移 ${added.length} 组礼物映射`);
+}
+
+/** 主窗口的唯一数据源就是 linkageDraft，预览与推送都从这里取 */function currentStageConfig(): AvatarStageConfig {
   return {
     decorations: linkageDraft.decorations,
     modelView: linkageDraft.modelView,
@@ -2286,6 +2466,332 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
+        </div>
+        <div class="live2d-row-gap">
+        <div class="live2d-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">行为插件</h2>
+                <p class="panel-subtitle">
+                  礼物、弹幕关键词、进场、关注、定时事件 → 统一的表演 / 粒子 / 字幕步骤
+                </p>
+              </div>
+              <span class="soft-badge">阶段三 / 四</span>
+            </div>
+            <div class="panel-body">
+              <div class="linkage-row">
+                <div>
+                  <strong>启用行为插件</strong>
+                  <p class="field-help">关闭后所有触发器都不执行，模拟也不生效</p>
+                </div>
+                <el-switch v-model="linkageDraft.behaviors.enabled" @change="saveLinkage" />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>新增触发器</strong>
+                  <p class="field-help">弹幕关键词 / 观众进场 / 新增关注 / 定时 / 礼物</p>
+                </div>
+                <div class="demo-chips">
+                  <button
+                    v-for="item in BEHAVIOR_KINDS"
+                    :key="item.kind"
+                    type="button"
+                    class="action-chip"
+                    @click="addBehaviorTrigger(item.kind)"
+                  >+ {{ item.label }}</button>
+                </div>
+              </div>
+              <div class="behavior-list">
+                <div
+                  v-for="trigger in linkageDraft.behaviors.triggers"
+                  :key="trigger.id"
+                  class="behavior-row"
+                >
+                  <div class="behavior-head">
+                    <div class="behavior-title">
+                      <strong>{{ trigger.label || TRIGGER_LABELS[trigger.kind] }}</strong>
+                      <span class="soft-badge">{{ TRIGGER_LABELS[trigger.kind] }}</span>
+                      <span class="field-help">{{
+                        trigger.kind === "timer"
+                          ? `每 ${trigger.intervalSec}s`
+                          : trigger.match || "未设置匹配"
+                      }}</span>
+                    </div>
+                    <div class="behavior-actions">
+                      <el-checkbox v-model="trigger.enabled" @change="saveLinkage">启用</el-checkbox>
+                      <el-button
+                        size="small"
+                        text
+                        @click="behaviorEditingId = behaviorEditingId === trigger.id ? '' : trigger.id"
+                        >{{ behaviorEditingId === trigger.id ? "收起" : "编辑" }}</el-button
+                      >
+                      <el-button size="small" text @click="simulateBehavior(trigger)">模拟</el-button>
+                      <el-button size="small" text type="danger" @click="removeBehaviorTrigger(trigger.id)"
+                        >删除</el-button
+                      >
+                    </div>
+                  </div>
+                  <div v-if="behaviorEditingId === trigger.id" class="behavior-editor">
+                    <div class="behavior-grid">
+                      <label>名称<el-input v-model="trigger.label" size="small" @change="saveLinkage" /></label>
+                      <label v-if="trigger.kind !== 'timer'"
+                        >匹配<el-input
+                          v-model="trigger.match"
+                          size="small"
+                          :placeholder="trigger.kind === 'gift' ? '火箭,火箭筒*' : '关键词，逗号分隔'"
+                          @change="saveLinkage"
+                      /></label>
+                      <label v-else
+                        >间隔（秒）<el-input-number
+                          v-model="trigger.intervalSec"
+                          :min="1"
+                          :max="86400"
+                          size="small"
+                          @change="saveLinkage"
+                      /></label>
+                      <label
+                        >冷却（秒）<el-input-number
+                          v-model="trigger.cooldownSec"
+                          :min="0"
+                          :max="600"
+                          size="small"
+                          @change="saveLinkage"
+                      /></label>
+                    </div>
+                    <div class="behavior-steps">
+                      <div v-for="step in trigger.steps" :key="step.id" class="behavior-step">
+                        <div class="behavior-step-head">
+                          <el-select v-model="step.kind" size="small" style="width: 96px" @change="saveLinkage">
+                            <el-option
+                              v-for="item in BEHAVIOR_STEP_KINDS"
+                              :key="item.kind"
+                              :label="item.label"
+                              :value="item.kind"
+                            />
+                          </el-select>
+                          <el-button size="small" text type="danger" @click="removeBehaviorStep(trigger, step.id)"
+                            >移除</el-button
+                          >
+                        </div>
+                        <template v-if="step.kind === 'perform'">
+                          <div class="behavior-grid">
+                            <label
+                              >情绪<el-select v-model="step.emotion" size="small" @change="saveLinkage">
+                                <el-option v-for="emo in BEHAVIOR_EMOTIONS" :key="emo" :label="emo" :value="emo" />
+                              </el-select>
+                            </label>
+                            <label
+                              >表情<el-select
+                                v-model="step.expression"
+                                size="small"
+                                clearable
+                                placeholder="不改变"
+                                @change="saveLinkage"
+                              >
+                                <el-option
+                                  v-for="name in currentModel?.expressions ?? []"
+                                  :key="name"
+                                  :label="name"
+                                  :value="name"
+                                />
+                              </el-select>
+                            </label>
+                            <label
+                              >动作<el-select
+                                v-model="step.motion"
+                                size="small"
+                                clearable
+                                placeholder="不改变"
+                                @change="saveLinkage"
+                              >
+                                <el-option
+                                  v-for="name in currentModel?.motions ?? []"
+                                  :key="name"
+                                  :label="name"
+                                  :value="name"
+                                />
+                              </el-select>
+                            </label>
+                            <label
+                              >强度<el-slider
+                                v-model="step.intensity"
+                                :min="0"
+                                :max="1"
+                                :step="0.05"
+                                style="width: 120px"
+                                @change="saveLinkage"
+                            /></label>
+                          </div>
+                          <label class="behavior-text"
+                            >播报文本（可选，留空则只做表演）<el-input
+                              v-model="step.text"
+                              size="small"
+                              placeholder="例如：感谢老板的火箭！"
+                              @change="saveLinkage"
+                          /></label>
+                        </template>
+                        <template v-else-if="step.kind === 'burst'">
+                          <div class="behavior-grid">
+                            <label
+                              >粒子<el-select v-model="step.effect" size="small" @change="saveLinkage">
+                                <el-option
+                                  v-for="effect in AVATAR_EFFECTS"
+                                  :key="effect.id"
+                                  :label="effect.label"
+                                  :value="effect.id"
+                                />
+                              </el-select>
+                            </label>
+                            <label
+                              >时长（毫秒）<el-input-number
+                                v-model="step.durationMs"
+                                :min="400"
+                                :max="8000"
+                                :step="100"
+                                size="small"
+                                @change="saveLinkage"
+                            /></label>
+                          </div>
+                        </template>
+                        <template v-else>
+                          <label class="behavior-text"
+                            >字幕文本<el-input
+                              v-model="step.text"
+                              size="small"
+                              placeholder="例如：感谢老板的礼物！"
+                              @change="saveLinkage"
+                          /></label>
+                        </template>
+                        <label class="behavior-delay"
+                          >延迟（毫秒）<el-input-number
+                            v-model="step.delayMs"
+                            :min="0"
+                            :max="10000"
+                            :step="100"
+                            size="small"
+                            @change="saveLinkage"
+                        /></label>
+                      </div>
+                      <div class="demo-chips">
+                        <button type="button" class="action-chip" @click="addBehaviorStep(trigger, 'perform')">
+                          + 表演
+                        </button>
+                        <button type="button" class="action-chip" @click="addBehaviorStep(trigger, 'burst')">
+                          + 粒子
+                        </button>
+                        <button type="button" class="action-chip" @click="addBehaviorStep(trigger, 'subtitle')">
+                          + 字幕
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <p v-if="!linkageDraft.behaviors.triggers.length" class="field-help">
+                  还没有触发器。先点上面的「+ 礼物」或「+ 弹幕关键词」。
+                </p>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>配置迁移</strong>
+                  <p class="field-help">旧「礼物互动」映射可转成礼物触发器；也可导入导出 JSON</p>
+                </div>
+                <div class="demo-chips">
+                  <button type="button" class="action-chip" @click="migrateBehaviorGifts">迁移旧礼物</button>
+                  <button type="button" class="action-chip" @click="exportBehaviors">导出 JSON</button>
+                  <label class="action-chip" style="cursor: pointer">
+                    导入 JSON
+                    <input type="file" accept="application/json" hidden @change="importBehaviors" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">礼物表演</h2>
+                <p class="panel-subtitle">
+                  一键生成「粒子爆发 + 情绪表演」的礼物触发器，再点模拟预览完整链路
+                </p>
+              </div>
+              <span class="soft-badge">阶段三</span>
+            </div>
+            <div class="panel-body">
+              <div class="behavior-grid">
+                <label
+                  >礼物名称<el-input v-model="behaviorGift.gift" size="small" placeholder="火箭"
+                /></label>
+                <label
+                  >粒子<el-select v-model="behaviorGift.effect" size="small">
+                    <el-option
+                      v-for="effect in AVATAR_EFFECTS"
+                      :key="effect.id"
+                      :label="effect.label"
+                      :value="effect.id"
+                    />
+                  </el-select>
+                </label>
+                <label
+                  >时长（毫秒）<el-input-number
+                    v-model="behaviorGift.durationMs"
+                    :min="400"
+                    :max="8000"
+                    :step="100"
+                    size="small"
+                /></label>
+                <label
+                  >冷却（秒）<el-input-number
+                    v-model="behaviorGift.cooldownSec"
+                    :min="0"
+                    :max="600"
+                    size="small"
+                /></label>
+                <label
+                  >情绪<el-select v-model="behaviorGift.emotion" size="small">
+                    <el-option v-for="emo in BEHAVIOR_EMOTIONS" :key="emo" :label="emo" :value="emo" />
+                  </el-select>
+                </label>
+                <label
+                  >表情<el-select
+                    v-model="behaviorGift.expression"
+                    size="small"
+                    clearable
+                    placeholder="不改变"
+                  >
+                    <el-option
+                      v-for="name in currentModel?.expressions ?? []"
+                      :key="name"
+                      :label="name"
+                      :value="name"
+                    />
+                  </el-select>
+                </label>
+                <label
+                  >动作<el-select v-model="behaviorGift.motion" size="small" clearable placeholder="不改变">
+                    <el-option
+                      v-for="name in currentModel?.motions ?? []"
+                      :key="name"
+                      :label="name"
+                      :value="name"
+                    />
+                  </el-select>
+                </label>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>生成并模拟</strong>
+                  <p class="field-help">会创建/覆盖同名礼物触发器，并立刻在预览和皮套窗口播一次</p>
+                </div>
+                <el-button type="primary" @click="createGiftPerformance">生成并模拟</el-button>
+              </div>
+              <p class="field-help">
+                提示：真实礼物事件由直播助手接入，模拟事件只在本地演练，不会发到真实公屏。
+              </p>
+            </div>
+          </section>
+        </div>
         </div>
         <div class="live2d-grid">
           <div class="live2d-games-slot"><GamesPanel /></div>

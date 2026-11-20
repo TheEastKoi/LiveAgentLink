@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
-import { startAvatarEffect } from "./effects";
+import { startAvatarBurst, startAvatarEffect } from "./effects";
 import { pluginStageComponent } from "./plugins/registry";
 import { stemOf } from "./link";
 import type { AvatarDecoration, ModelView } from "./link";
@@ -39,6 +39,9 @@ const emit = defineEmits<{
 const host = ref<HTMLElement>();
 /** 预览内运行的动效：图层 id → 停止函数 */
 const effectRuns = new Map<string, () => void>();
+/** 行为插件的一次性粒子爆发：临时画布，播完即停 */
+const burstCanvas = ref<HTMLCanvasElement>();
+let stopBurst: (() => void) | null = null;
 /** 预览是否可见（切到其它 tab 时 v-show 隐藏）：不可见就停掉 Live2D 渲染循环 */
 let stageVisible = true;
 let visibilityObserver: IntersectionObserver | null = null;
@@ -62,6 +65,14 @@ const guides = ref({ show: false, v: false, h: false });
 function stopEffect(id: string): void {
   effectRuns.get(id)?.();
   effectRuns.delete(id);
+}
+
+/** 播放一次性粒子爆发：新爆发替换旧爆发，避免多张临时画布叠加 */
+function playBurst(effect: string, durationMs: number): void {
+  const canvas = burstCanvas.value;
+  if (!canvas) return;
+  stopBurst?.();
+  stopBurst = startAvatarBurst(canvas, effect, durationMs);
 }
 
 function visibleDecor(decor: AvatarDecoration): boolean {
@@ -189,6 +200,11 @@ async function bindPreviewEvents(): Promise<void> {
       ttsMouthValue = Math.min(1, Math.max(0, event.payload));
       ttsMouthAt = performance.now();
       if (actingSpeechState !== "singing") actingSpeechState = "speaking";
+    }),
+  );
+  unlistenFns.push(
+    await listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
+      playBurst(event.payload.effect, event.payload.durationMs);
     }),
   );
 }
@@ -596,6 +612,8 @@ onBeforeUnmount(() => {
   unlistenFns = [];
   for (const stop of effectRuns.values()) stop();
   effectRuns.clear();
+  stopBurst?.();
+  stopBurst = null;
 });
 </script>
 
@@ -675,6 +693,8 @@ onBeforeUnmount(() => {
     </template>
     <!-- 真实 Live2D 角色画布：z-index 10，与皮套窗口的画布同级；不拦截指针，编辑走手柄框 -->
     <div ref="modelHost" class="stage-preview-live2d" :style="{ zIndex: 10 }" />
+    <!-- 行为插件的一次性粒子爆发层：在角色之上、编辑手柄之下，不拦截指针 -->
+    <canvas ref="burstCanvas" class="stage-burst" />
     <!-- 拖动时的居中对齐参考线（吸附时高亮） -->
     <template v-if="guides.show">
       <div class="sp-guide sp-guide-v" :class="{ hot: guides.v }" />

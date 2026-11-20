@@ -1,3 +1,5 @@
+import type { ActingPlan } from "../avatar/acting/types";
+
 export type AssistantEventType = "chat" | "gift" | "member" | "follow" | "like" | "stats" | "control" | "share";
 
 export interface AssistantUser {
@@ -132,6 +134,7 @@ export interface Performance {
   expression?: string | null;
   motion?: string | null;
   intensity: number;
+  acting?: ActingPlan | null;
 }
 
 /** 某皮肤的「允许 AI 使用」表演清单（空数组 = 全部允许） */

@@ -1341,6 +1341,133 @@ button {
   width: 128px;
 }
 
+/* 行为插件：一次性粒子爆发层（皮套窗口 / 装扮预览共用语义） */
+.avatar-burst,
+.stage-burst {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* 角色画布由 avatar.css 统一设为 z-index:10，爆发层要压在角色之上 */
+.avatar-stage .avatar-burst,
+.stage-preview .stage-burst {
+  z-index: 12;
+}
+
+/* 行为插件：触发器列表与步骤编辑器 */
+.behavior-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 0 2px;
+}
+
+.behavior-row {
+  border: 1px solid rgba(130, 142, 180, 0.22);
+  border-radius: 10px;
+  background: rgba(248, 250, 255, 0.72);
+  padding: 8px 10px;
+}
+
+.behavior-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.behavior-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.behavior-title strong {
+  font-size: 12px;
+  color: #333d61;
+  white-space: nowrap;
+}
+
+.behavior-title .field-help {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.behavior-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.behavior-editor {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(130, 142, 180, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.behavior-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.behavior-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #5a6488;
+  min-width: 120px;
+}
+
+.behavior-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.behavior-step {
+  border: 1px dashed rgba(130, 142, 180, 0.28);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.behavior-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.behavior-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #5a6488;
+}
+
+.behavior-delay {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #5a6488;
+}
+
 .empty-state.compact {
   padding: 22px 0;
 }

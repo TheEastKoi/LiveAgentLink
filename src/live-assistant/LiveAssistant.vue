@@ -19,6 +19,7 @@ import {
   pushDanmaku,
   pushSubtitle,
 } from "../avatar/plugins/feed";
+import { dispatchBehaviorEvent, hasGiftBehavior } from "../avatar/behaviors";
 import ReplyQueuePanel from "./ReplyQueuePanel.vue";
 import {
   createDefaultAssistantConfig,
@@ -436,7 +437,18 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
       void pushDanmaku(event.user?.nickname ?? "观众", event.content);
     }
     if (event.type === "gift" && event.gift) {
-      void dispatchGiftChoreography(event.gift.name);
+      // 该礼物已被行为触发器接管时，旧礼物插件让位，避免重复表演
+      if (!hasGiftBehavior(event.gift.name)) void dispatchGiftChoreography(event.gift.name);
+    }
+    // 行为插件：真实事件进同一条运行时（礼物/弹幕关键词/进场/关注）
+    if (event.type === "chat" && event.content) {
+      dispatchBehaviorEvent({ kind: "keyword", text: event.content, eventId: event.id });
+    } else if (event.type === "gift" && event.gift) {
+      dispatchBehaviorEvent({ kind: "gift", giftName: event.gift.name, eventId: event.id });
+    } else if (event.type === "member") {
+      dispatchBehaviorEvent({ kind: "enter", eventId: event.id });
+    } else if (event.type === "follow") {
+      dispatchBehaviorEvent({ kind: "follow", eventId: event.id });
     }
     void refreshAudienceThrottled();
   } catch (error) {

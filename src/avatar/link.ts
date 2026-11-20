@@ -4,6 +4,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import { DEFAULT_ACTING_SETTINGS, type ActingPlan, type ActingSettings } from "./acting/types";
+import { normalizeBehaviorSettings, type BehaviorSettings } from "./behaviors/types";
 
 export interface Live2dLinkage {
   /** TTS 播报时同步口型 */
@@ -32,6 +33,8 @@ export interface Live2dLinkage {
   windowRatio: WindowRatioId;
   /** AI 拟人驱动设置（阶段一新增，向后兼容） */
   acting: ActingSettings;
+  /** 行为插件：事件 → 可编排表演（阶段三新增，向后兼容） */
+  behaviors: BehaviorSettings;
 }
 
 /** Live2D 角色在皮套窗口内的手动视图参数 */
@@ -325,6 +328,7 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
     windowSize: normalizeWindowSize(value.windowSize),
     windowRatio: normalizeWindowRatio(value.windowRatio),
     acting: normalizeActingSettings(value.acting),
+    behaviors: normalizeBehaviorSettings(value.behaviors),
   };
 }
 
