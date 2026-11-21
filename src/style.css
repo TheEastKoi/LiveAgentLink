@@ -1683,7 +1683,6 @@ button {
   justify-content: space-between;
   gap: 12px;
   cursor: pointer;
-  padding-right: 26px;
 }
 
 .behavior-item .behavior-head {
@@ -1699,26 +1698,22 @@ button {
 }
 
 .behavior-item-delete {
-  position: absolute;
-  top: 5px;
-  right: 6px;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: none;
   border-radius: 50%;
   background: transparent;
   color: #c2c8d6;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
-  opacity: 0.55;
   transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 
-.behavior-item:hover .behavior-item-delete,
-.behavior-item-delete:focus-visible {
-  opacity: 1;
+.behavior-item-delete:hover {
+  color: #e05656;
+  background: rgba(224, 86, 86, 0.1);
 }
 
 .behavior-item-delete:hover {

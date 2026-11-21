@@ -2267,14 +2267,6 @@ onBeforeUnmount(() => {
                       class="behavior-item"
                       :class="{ editing: behaviorEditingId === trigger.id, disabled: !trigger.enabled }"
                     >
-                      <button
-                        class="behavior-item-delete"
-                        type="button"
-                        title="删除"
-                        @click.stop="confirmRemoveBehaviorTrigger(trigger)"
-                      >
-                        ×
-                      </button>
                       <div class="behavior-row" @click="toggleBehaviorEditor(trigger)">
                         <div class="behavior-head">
                           <div class="behavior-title">
@@ -2284,6 +2276,14 @@ onBeforeUnmount(() => {
                         <div class="behavior-actions" @click.stop>
                           <el-button size="small" plain @click="simulateBehavior(trigger)">模拟</el-button>
                           <el-switch v-model="trigger.enabled" size="small" @change="saveLinkage" />
+                          <button
+                            class="behavior-item-delete"
+                            type="button"
+                            title="删除触发器"
+                            @click="confirmRemoveBehaviorTrigger(trigger)"
+                          >
+                            ×
+                          </button>
                         </div>
                       </div>
                       <div v-if="editingTrigger && editingTrigger.id === trigger.id" class="behavior-editor">
