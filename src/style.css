@@ -2615,6 +2615,24 @@ button {
   width: 100%;
 }
 
+.song-settings .settings-form .song-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.song-settings .settings-form .song-inline .el-input-number {
+  flex: 1;
+  min-width: 0;
+}
+
+.song-settings .settings-form .song-unit {
+  color: #6b7690;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .song-settings .song-test-row {
   display: flex;
   align-items: center;
