@@ -41,7 +41,6 @@ import {
   TRIGGER_LABELS,
   createBehaviorStep,
   createBehaviorTrigger,
-  normalizeBehaviorSettings,
   type BehaviorStepKind,
   type BehaviorTrigger,
   type TriggerKind,
@@ -742,52 +741,6 @@ function simulateBehavior(trigger: BehaviorTrigger): void {
   void behaviorRuntime().simulate(trigger.id);
 }
 
-function exportBehaviors(): void {
-  const blob = new Blob([JSON.stringify(linkageDraft.behaviors, null, 2)], {
-    type: "application/json",
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "live2d-behaviors.json";
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
-async function importBehaviors(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = "";
-  if (!file) return;
-  try {
-    const parsed = JSON.parse(await file.text()) as unknown;
-    const next = normalizeBehaviorSettings(parsed);
-    linkageDraft.behaviors.enabled = next.enabled;
-    linkageDraft.behaviors.triggers = next.triggers;
-    linkageDraft.behaviors.migrated = true;
-    saveLinkage();
-    ElMessage.success(`已导入 ${next.triggers.length} 个触发器`);
-  } catch (error) {
-    ElMessage.error(`导入失败：${String(error)}`);
-  }
-}
-
-/** 旧礼物插件映射 → gift 触发器（阶段四迁移入口，可重复点击补迁移） */
-function migrateBehaviorGifts(): void {
-  const migrated = migrateGiftMappings(linkageDraft.decorations);
-  if (!migrated.length) {
-    ElMessage.info("没有可迁移的旧礼物映射");
-    return;
-  }
-  const existing = new Set(
-    linkageDraft.behaviors.triggers.filter((item) => item.kind === "gift").map((item) => item.match),
-  );
-  const added = migrated.filter((item) => !existing.has(item.match));
-  linkageDraft.behaviors.triggers.push(...added);
-  saveLinkage();
-  ElMessage.success(`已迁移 ${added.length} 组礼物映射`);
-}
-
 /** 主窗口的唯一数据源就是 linkageDraft，预览与推送都从这里取 */function currentStageConfig(): AvatarStageConfig {
   return {
     decorations: linkageDraft.decorations,
@@ -1432,11 +1385,6 @@ async function previewMotion(rel: string): Promise<void> {
 }
 
 /** 联动下拉选择后立即触发一次，让皮套窗口和预览窗口都能现场看到效果；编排区按互动触发处理（表情自动淡回默认） */
-function linkagePick(value: string): void {
-  saveLinkage();
-  if (!value) return;
-  void triggerExpression(value, true, true);
-}
 
 function openRuleDialog(rule?: TriggerRule): void {
   editingRuleId.value = rule?.id ?? "";
@@ -1765,9 +1713,6 @@ onBeforeUnmount(() => {
               <el-button class="full-width" disabled
                 >采集服务将在下一阶段启用</el-button
               >
-              <p class="field-help">
-                正式服务仅监听本机回环地址，不开放局域网访问。
-              </p>
             </div>
           </section>
           <section class="panel simulator-panel">
@@ -2209,17 +2154,12 @@ onBeforeUnmount(() => {
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">直播互动预设</h2>
-                <p class="panel-subtitle">
-                  口型同步、表情调度与互动触发器在这里统一配置，修改后自动保存
-                </p>
               </div>
-              <span class="soft-badge">已生效于皮套窗口</span>
             </div>
             <div class="panel-body">
               <div class="linkage-row">
                 <div>
                   <strong>说话时同步口型</strong>
-                  <p class="field-help">TTS 播报期间驱动嘴巴张合</p>
                 </div>
                 <el-switch
                   v-model="linkageDraft.mouthSync"
@@ -2228,21 +2168,19 @@ onBeforeUnmount(() => {
               </div>
               <div class="linkage-row">
                 <div>
-                  <strong>表情调度模式</strong>
-                  <p class="field-help">机械调度 = 按下面的映射触发表情；AI 全接管 = 每条回复由 AI 一次生成文案+语义表演（表情/动作来自下方允许清单，冷却 8 秒内不重复，动作播完恢复待机、表情自动回默认；AI 没给表演时保持待机，不随机补）</p>
+                  <strong>启用行为插件</strong>
                 </div>
-                <el-radio-group
-                  v-model="linkageDraft.dispatchMode"
-                  @change="saveLinkage"
-                >
-                  <el-radio-button value="mechanical">机械调度</el-radio-button>
-                  <el-radio-button value="ai">AI 全接管</el-radio-button>
-                </el-radio-group>
+                <el-switch v-model="linkageDraft.behaviors.enabled" @change="saveLinkage" />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>表情调度模式</strong>
+                </div>
+                <span class="mode-static">AI 全托管</span>
               </div>
               <div class="linkage-row">
                 <div>
                   <strong>AI 表演允许清单</strong>
-                  <p class="field-help">勾选允许 AI 语义表演使用的表情和动作（保存后即时生效）；默认全选，体型/换装/已知问题动作请取消勾选</p>
                 </div>
                 <div class="ai-allow-selects">
                   <el-select
@@ -2279,22 +2217,9 @@ onBeforeUnmount(() => {
                   </el-select>
                 </div>
               </div>
-              <p class="field-help">
-                皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
-              </p>
-
-              <h3 class="panel-section-title">行为插件</h3>
-              <div class="linkage-row">
-                <div>
-                  <strong>启用行为插件</strong>
-                  <p class="field-help">关闭后所有触发器都不执行，模拟也不生效</p>
-                </div>
-                <el-switch v-model="linkageDraft.behaviors.enabled" @change="saveLinkage" />
-              </div>
               <div class="linkage-row">
                 <div>
                   <strong>新增触发器</strong>
-                  <p class="field-help">弹幕关键词 / 观众进场 / 新增关注 / 定时 / 礼物</p>
                 </div>
                 <div class="demo-chips">
                   <button
@@ -2491,23 +2416,6 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </div>
-                <p v-if="!linkageDraft.behaviors.triggers.length" class="field-help">
-                  还没有触发器。先点上面的「+ 礼物」或「+ 弹幕关键词」。
-                </p>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>配置迁移</strong>
-                  <p class="field-help">旧「礼物互动」映射可转成礼物触发器；也可导入导出 JSON</p>
-                </div>
-                <div class="demo-chips">
-                  <button type="button" class="action-chip" @click="migrateBehaviorGifts">迁移旧礼物</button>
-                  <button type="button" class="action-chip" @click="exportBehaviors">导出 JSON</button>
-                  <label class="action-chip" style="cursor: pointer">
-                    导入 JSON
-                    <input type="file" accept="application/json" hidden @change="importBehaviors" />
-                  </label>
-                </div>
               </div>
             </div>
           </section>
@@ -2518,16 +2426,12 @@ onBeforeUnmount(() => {
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">AI 拟人驱动</h2>
-                <p class="panel-subtitle">
-                  情绪基线、语义动作与待机生命感，修改后自动保存
-                </p>
               </div>
             </div>
             <div class="panel-body">
               <div class="linkage-row">
                 <div>
                   <strong>启用 AI 拟人</strong>
-                  <p class="field-help">开启后情绪基线与语义动作才会生效；待机生命感可单独开启</p>
                 </div>
                 <el-switch
                   v-model="linkageDraft.acting.enabled"
@@ -2537,7 +2441,6 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>待机生命感</strong>
-                  <p class="field-help">无 AI 计划时仍保持眨眼、扫视、呼吸和头部微漂移</p>
                 </div>
                 <el-switch
                   v-model="linkageDraft.acting.idleLifeEnabled"
@@ -2547,7 +2450,6 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>总强度</strong>
-                  <p class="field-help">所有微表情通道的整体幅度</p>
                 </div>
                 <el-slider
                   v-model="linkageDraft.acting.intensity"
@@ -2561,7 +2463,6 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>通道开关</strong>
-                  <p class="field-help">独立控制眨眼、视线、眉毛、嘴形、头部、身体、呼吸</p>
                 </div>
                 <div class="channel-toggles">
                   <el-checkbox v-model="linkageDraft.acting.channels.blink" @change="saveLinkage">眨眼</el-checkbox>
@@ -2576,7 +2477,6 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>情绪演示</strong>
-                  <p class="field-help">点击即可在预览/皮套窗口触发对应情绪基线</p>
                 </div>
                 <div class="demo-chips">
                   <button
@@ -2592,7 +2492,6 @@ onBeforeUnmount(() => {
               <div class="linkage-row">
                 <div>
                   <strong>动作演示</strong>
-                  <p class="field-help">触发一次性语义动作</p>
                 </div>
                 <div class="demo-chips">
                   <button

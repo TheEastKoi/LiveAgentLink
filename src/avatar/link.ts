@@ -315,9 +315,8 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
   return {
     mouthSync: value.mouthSync !== false,
     // 旧版双开关配置迁移：AI 自主开关曾开启过则视为 AI 接管
-    dispatchMode: value.dispatchMode === "ai" || (value as { aiAutoEnabled?: boolean }).aiAutoEnabled === true
-      ? "ai"
-      : "mechanical",
+    // 机械调度已下线，固定为 AI 全托管
+    dispatchMode: "ai",
     aiReplyExpression: value.aiReplyExpression ?? "",
     eventExpressions: { ...(value.eventExpressions ?? {}) },
     decorationScenes: scenes,
