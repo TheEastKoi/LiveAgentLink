@@ -2420,6 +2420,27 @@ button {
   font-display: swap;
 }
 
+.strength-control {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 1;
+  max-width: 560px;
+  min-width: 240px;
+}
+
+.strength-control .el-slider {
+  flex: 1;
+}
+
+.strength-value {
+  min-width: 42px;
+  text-align: right;
+  color: #5b6478;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* AI 语义表演允许清单（App.vue Live2D 联动区） */
 .ai-allow-selects {
   display: flex;

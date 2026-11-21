@@ -2532,14 +2532,16 @@ onBeforeUnmount(() => {
                 <div>
                   <strong>总强度</strong>
                 </div>
-                <el-slider
-                  v-model="linkageDraft.acting.intensity"
-                  :min="0"
-                  :max="1"
-                  :step="0.05"
-                  style="width: 180px"
-                  @change="saveLinkage"
-                />
+                <div class="strength-control">
+                  <el-slider
+                    v-model="linkageDraft.acting.intensity"
+                    :min="0"
+                    :max="1"
+                    :step="0.05"
+                    @change="saveLinkage"
+                  />
+                  <span class="strength-value">{{ Math.round(linkageDraft.acting.intensity * 100) }}%</span>
+                </div>
               </div>
               <div class="linkage-row">
                 <div>
