@@ -651,8 +651,16 @@ async function selectSkin(id: string): Promise<void> {
 
 let linkageSaveTimer = 0;
 
+/** 浏览器里直接预览 dist 时没有 Tauri IPC；此时 invoke/emit 都会抛
+ *  `Cannot read properties of undefined (reading 'invoke')`，保存与广播需要跳过。 */
+const hasTauriIpc = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
 function saveLinkage(): void {
   window.clearTimeout(linkageSaveTimer);
+  if (!hasTauriIpc) {
+    syncBehaviorTimers();
+    return;
+  }
   linkageSaveTimer = window.setTimeout(() => {
     void persistLive2d(live2dStore.state?.currentModelId ?? "", { ...linkageDraft })
       .then(() => pushStageConfig(currentStageConfig()))
