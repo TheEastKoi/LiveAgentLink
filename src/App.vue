@@ -2274,7 +2274,7 @@ onBeforeUnmount(() => {
                           </div>
                         </div>
                         <div class="behavior-actions" @click.stop>
-                          <el-button size="small" text @click="simulateBehavior(trigger)">模拟</el-button>
+                          <el-button size="small" plain @click="simulateBehavior(trigger)">模拟</el-button>
                           <el-switch v-model="trigger.enabled" size="small" @change="saveLinkage" />
                         </div>
                       </div>

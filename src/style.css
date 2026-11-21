@@ -1678,8 +1678,24 @@ button {
 }
 
 .behavior-item .behavior-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   cursor: pointer;
   padding-right: 26px;
+}
+
+.behavior-item .behavior-head {
+  min-width: 0;
+  flex: 1;
+}
+
+.behavior-item .behavior-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
 }
 
 .behavior-item-delete {
