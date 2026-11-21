@@ -2245,11 +2245,6 @@ onBeforeUnmount(() => {
                           <div class="behavior-title">
                             <strong>{{ trigger.label || trigger.match || TRIGGER_LABELS[trigger.kind] }}</strong>
                           </div>
-                          <span class="behavior-tab-match">{{
-                            trigger.kind === "timer"
-                              ? `每 ${trigger.intervalSec}s 触发`
-                              : `冷却 ${trigger.cooldownSec}s`
-                          }}</span>
                         </div>
                         <div class="behavior-actions">
                           <el-checkbox v-model="trigger.enabled" @change="saveLinkage">启用</el-checkbox>
