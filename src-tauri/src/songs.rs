@@ -69,6 +69,10 @@ struct SongState {
     /// 空闲自动播放用的歌单（来自 QQ 音乐歌单）
     playlist: Vec<Song>,
     playlist_cursor: usize,
+    /// 用户是否已点击「播放歌单」
+    playlist_playing: bool,
+    /// 上次自动补歌的时间，防止每 tick 反复补歌造成列表闪动
+    last_autoplay_at: i64,
 }
 
 type VecDequeSong = std::collections::VecDeque<Song>;
@@ -572,20 +576,42 @@ impl SongManager {
             .len()
     }
 
-    /// 取下一首用于空闲自动播放的歌；队列里已有的会跳过。
-    pub fn next_autoplay(&self, shuffle: bool) -> Option<Song> {
+    /// 标记歌单播放状态
+    pub fn set_playlist_playing(&self, playing: bool) {
+        self.state
+            .lock()
+            .expect("song lock poisoned")
+            .playlist_playing = playing;
+    }
+
+    pub fn playlist_playing(&self) -> bool {
+        self.state
+            .lock()
+            .expect("song lock poisoned")
+            .playlist_playing
+    }
+
+    /// 停止歌单连播：只是不再自动补歌，当前曲继续放完
+    pub fn stop_playlist(&self) {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        state.playlist_playing = false;
+    }
+
+    /// 取下一首用于歌单连播的歌；队列里已有的会跳过。
+    pub fn next_autoplay(&self, now: i64) -> Option<Song> {
         let mut state = self.state.lock().expect("song lock poisoned");
         let total = state.playlist.len();
         if total == 0 {
             return None;
         }
+        // 1.5 秒内只补一次，避免 tick 频繁触发导致列表闪动
+        if now - state.last_autoplay_at < 1500 {
+            return None;
+        }
+        state.last_autoplay_at = now;
         let mut picked = None;
         for _ in 0..total {
-            let index = if shuffle {
-                (state.playlist_cursor.wrapping_mul(1103515245).wrapping_add(12345) >> 8) % total
-            } else {
-                state.playlist_cursor % total
-            };
+            let index = state.playlist_cursor % total;
             state.playlist_cursor = state.playlist_cursor.wrapping_add(1);
             let song = state.playlist[index].clone();
             let busy = state

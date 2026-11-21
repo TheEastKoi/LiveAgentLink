@@ -352,11 +352,9 @@ pub struct AssistantConfig {
     pub song_min_play_sec: u64,
     pub song_full_play: bool,
     /// 没人点歌时自动播放歌单
-    pub song_autoplay: bool,
     /// 自动播放用的 QQ 音乐歌单 id
     pub song_playlist_id: String,
     /// 自动播放随机顺序
-    pub song_autoplay_shuffle: bool,
     pub song_listen_keywords: String,
     pub song_sing_keywords: String,
     /// 点歌播放模式：player=调用本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱口型
@@ -437,9 +435,7 @@ impl Default for AssistantConfig {
             song_prefix: "点歌".to_owned(),
             song_min_play_sec: 60,
             song_full_play: false,
-            song_autoplay: false,
             song_playlist_id: String::new(),
-            song_autoplay_shuffle: true,
             song_listen_keywords: "点歌,点一首,点首,来一首,来首,放一首,听一首".to_owned(),
             song_sing_keywords: "唱一首,唱首,唱一下,来唱,唱".to_owned(),
             song_mode: "player".to_owned(),

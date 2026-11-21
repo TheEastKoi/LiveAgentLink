@@ -644,6 +644,8 @@ async fn request_song(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<SongSnapshot, String> {
+    // 有人点歌时暂停歌单连播，把队列让给点歌
+    state.songs.set_playlist_playing(false);
     let song_config = state.assistant.config();
     let listen_keywords = split_keywords(&song_config.song_listen_keywords);
     let sing_keywords = split_keywords(&song_config.song_sing_keywords);
@@ -740,6 +742,35 @@ fn song_playlist_clear(state: State<'_, AppState>) -> usize {
 #[tauri::command]
 fn song_playlist_len(state: State<'_, AppState>) -> usize {
     state.songs.playlist_len()
+}
+
+#[tauri::command]
+async fn song_playlist_play(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    if state.songs.playlist_len() == 0 {
+        return Err("歌单为空，请先读取歌单".to_owned());
+    }
+    state.songs.set_playlist_playing(true);
+    if state.songs.snapshot(now_ms()).current.is_none() {
+        if let Some(song) = state.songs.next_autoplay(now_ms()) {
+            state.songs.add_song(song, now_ms())?;
+        }
+    }
+    start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn song_playlist_stop(state: State<'_, AppState>) -> bool {
+    state.songs.stop_playlist();
+    false
+}
+
+#[tauri::command]
+fn song_playlist_playing(state: State<'_, AppState>) -> bool {
+    state.songs.playlist_playing()
 }
 
 
@@ -1220,9 +1251,9 @@ async fn tick_assistant(
     {
         start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
     }
-    // 没人点歌时从歌单自动补一首，保持直播不断歌
-    if song_config.song_autoplay && state.songs.snapshot(now_ms()).current.is_none() {
-        if let Some(song) = state.songs.next_autoplay(song_config.song_autoplay_shuffle) {
+    // 歌单连播：没人点歌时自动补下一首
+    if state.songs.playlist_playing() && state.songs.snapshot(now_ms()).current.is_none() {
+        if let Some(song) = state.songs.next_autoplay(now_ms()) {
             if state.songs.add_song(song, now_ms()).is_ok() {
                 start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
             }
@@ -2537,6 +2568,9 @@ pub fn run() {
             song_playlist_load,
             song_playlist_clear,
             song_playlist_len,
+            song_playlist_play,
+            song_playlist_stop,
+            song_playlist_playing,
             skip_song,
             song_snapshot,
             song_lyrics,

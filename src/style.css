@@ -2654,3 +2654,26 @@ button {
   color: #6b7690;
   font-size: 12px;
 }
+
+.song-settings .song-playlist-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+
+.song-settings .song-playlist-row .el-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.song-settings .song-playlist-row .el-button {
+  flex: none;
+}
+
+.song-settings .song-playlist-row .song-playlist-play {
+  width: 34px;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+}

@@ -279,6 +279,7 @@ const songTestMode = ref<"listen" | "sing">("listen");
 const songBusy = ref(false);
 const playlistBusy = ref(false);
 const playlistCount = ref(0);
+const playlistPlaying = ref(false);
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -578,6 +579,10 @@ function exportEvents(): void {
 
 async function requestSong(mode?: "listen" | "sing"): Promise<void> {
   if (!songQuery.value.trim()) return;
+  if (playlistPlaying.value) {
+    playlistPlaying.value = false;
+    void api.stopSongPlaylist().catch(() => undefined);
+  }
   songBusy.value = true;
   try {
     songState.value = await api.requestSong(songQuery.value, "local-host", "主播测试", mode);
@@ -597,6 +602,26 @@ async function loadPlaylist() {
     ElMessage.error(String(error));
   } finally {
     playlistBusy.value = false;
+  }
+}
+
+async function togglePlaylistPlayback(): Promise<void> {
+  try {
+    if (playlistPlaying.value) {
+      await api.stopSongPlaylist();
+      playlistPlaying.value = false;
+      ElMessage.info("已暂停歌单播放");
+      return;
+    }
+    if (playlistCount.value === 0) {
+      ElMessage.warning("先读取歌单");
+      return;
+    }
+    await api.playSongPlaylist();
+    playlistPlaying.value = true;
+    ElMessage.success("开始播放歌单");
+  } catch (error) {
+    ElMessage.error(`歌单播放失败：${String(error)}`);
   }
 }
 
@@ -789,6 +814,7 @@ watch([connected, bound, online, tokenUsed, replied, directState], () => {
 
 onMounted(async () => {
   void api.songPlaylistLen().then((count) => { playlistCount.value = count; }).catch(() => undefined);
+    void api.songPlaylistPlaying().then((on) => { playlistPlaying.value = on; }).catch(() => undefined);
   void loadLive2dState();
   void initPerformanceAckLoop();
   try {
@@ -1024,10 +1050,7 @@ onBeforeUnmount(() => {
         </div><p v-if="config.songMode === 'sing'" class="field-help">演唱引擎（地址 / 音调 / 说话人）在「语音与变声」页配置；引擎留空时播原唱只对口型。</p><div class="settings-form">
           <label><span class="song-field-name">点歌关键词</span><el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label>
           <label><span class="song-field-name">点唱关键词</span><el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label>
-        </div><label class="form-label">QQ 音乐歌单</label><div class="room-input"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button></div><p v-if="playlistCount > 0" class="playlist-count">已载入 {{ playlistCount }} 首</p><div class="settings-form">
-          <label><span class="song-field-name">空闲自动播放</span><el-switch v-model="config.songAutoplay" /></label>
-          <label><span class="song-field-name">随机顺序</span><el-switch v-model="config.songAutoplayShuffle" /></label>
-        </div><label class="form-label">测试歌曲</label><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
+        </div><label class="form-label">QQ 音乐歌单</label><div class="room-input song-playlist-row"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><el-button class="song-playlist-play" :type="playlistPlaying ? 'warning' : 'primary'" @click="togglePlaylistPlayback">{{ playlistPlaying ? "❚❚" : "▶" }}</el-button></div><label class="form-label">测试歌曲</label><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
       </div>
     </Teleport>
