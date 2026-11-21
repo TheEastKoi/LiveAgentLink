@@ -2598,3 +2598,41 @@ button {
   font-size: 13px;
   white-space: nowrap;
 }
+
+.song-settings .settings-form {
+  grid-template-columns: minmax(96px, 120px) minmax(0, 1fr);
+  align-items: center;
+  column-gap: 14px;
+}
+
+.song-settings .settings-form label {
+  display: contents;
+}
+
+.song-settings .settings-form .el-input,
+.song-settings .settings-form .el-input__wrapper,
+.song-settings .settings-form .el-input-number {
+  width: 100%;
+}
+
+.song-settings .song-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+
+.song-settings .song-test-row .el-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.song-settings .song-test-row .el-button {
+  flex: none;
+}
+
+.song-settings .playlist-count {
+  margin: 6px 0 0;
+  color: #6b7690;
+  font-size: 12px;
+}

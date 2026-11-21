@@ -490,20 +490,47 @@ impl SongManager {
             .unwrap_or_default())
     }
 
-    /// 从 QQ 音乐歌单（disstid）拉取歌曲列表。
-    pub async fn fetch_playlist(&self, disstid: &str) -> Result<Vec<Song>, String> {
+    /// 把「歌单 id / 分享长链 / 分享短链」统一解析成 disstid。
+    pub async fn resolve_disstid(&self, input: &str) -> Result<String, String> {
+        let text = input.trim().to_owned();
+        if text.is_empty() {
+            return Err("请填入歌单 id 或分享链接".to_owned());
+        }
+        if let Some(id) = extract_disstid(&text) {
+            return Ok(id);
+        }
+        if !text.starts_with("http") {
+            return Err("没识别出歌单 id，请粘贴完整的分享链接".to_owned());
+        }
         let response = self
             .http
-            .get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")
-            .query(&[
-                ("type", "1"),
-                ("json", "1"),
-                ("utf8", "1"),
-                ("onlysong", "0"),
-                ("disstid", disstid),
-                ("format", "json"),
-            ])
+            .get(&text)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .await
+            .map_err(|error| format!("打开分享链接失败：{error}"))?;
+        if let Some(id) = extract_disstid(response.url().as_str()) {
+            return Ok(id);
+        }
+        let body = response.text().await.unwrap_or_default();
+        extract_disstid(&body).ok_or_else(|| "分享链接里没有歌单 id，请改用歌单页面的链接".to_owned())
+    }
+
+    /// 从 QQ 音乐歌单（disstid）拉取歌曲列表。
+    pub async fn fetch_playlist(&self, disstid: &str) -> Result<Vec<Song>, String> {
+        let payload = serde_json::json!({
+            "comm": { "ct": 24, "cv": 0 },
+            "req": {
+                "module": "music.srfDissInfo.DissInfo",
+                "method": "CgiGetDiss",
+                "param": { "disstid": disstid.parse::<i64>().unwrap_or(0), "dirid": 0, "tag": 1, "song_begin": 0, "song_num": 1000 }
+            }
+        });
+        let response = self
+            .http
+            .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .header("Referer", "https://y.qq.com/")
+            .json(&payload)
             .send()
             .await
             .map_err(|error| format!("读取歌单失败：{error}"))?;
@@ -512,11 +539,18 @@ impl SongManager {
         }
         let data: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
         let items = data
-            .pointer("/cdlist/0/songlist")
+            .pointer("/req/data/songlist")
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let songs: Vec<Song> = items.iter().map(song_from_item).collect();
+        let mut songs: Vec<Song> = Vec::new();
+        for item in &items {
+            if let Some(song) = song_from_playlist_item(item) {
+                if !songs.iter().any(|existing| same_song(existing, &song)) {
+                    songs.push(song);
+                }
+            }
+        }
         if songs.is_empty() {
             return Err("歌单为空或无法读取，请确认歌单是公开分享的".to_owned());
         }
@@ -1003,4 +1037,81 @@ mod tests {
         assert_eq!(sing_cache_name("001abc", true), "001abc.svc.wav");
         assert_eq!(sing_cache_name("", true), "");
     }
+}
+
+/// 从文本中提取歌单 id：支持 `disstid=123`、`"disstid":123`、`"dissid":"123"` 与纯数字。
+pub fn extract_disstid(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(trimmed.to_owned());
+    }
+    for marker in ["/playlist/", "disstid=", "disstid%3D", "\"disstid\":", "\"disstid\" :", "\"dissid\":", "\"dissid\" :", "disstid%22%3A"] {
+        if let Some(index) = text.find(marker) {
+            let rest = &text[index + marker.len()..];
+            let rest = rest.trim_start_matches(['"', ' ', ':']);
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+/// 兼容新旧两种 QQ 音乐歌单条目结构。
+fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
+    let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+    let id = {
+        let mid = text("mid");
+        if mid.is_empty() { text("songmid") } else { mid }
+    };
+    let title = {
+        let name = text("name");
+        if name.is_empty() { text("songname") } else { name }
+    };
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let artist = item
+        .get("singer")
+        .and_then(serde_json::Value::as_array)
+        .map(|singers| {
+            singers
+                .iter()
+                .filter_map(|singer| singer.get("name").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .unwrap_or_default();
+    let duration_ms = item
+        .get("interval")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        * 1000;
+    let album_mid = item
+        .get("album")
+        .and_then(|album| album.get("mid"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(Song {
+        id,
+        songmid: String::new(),
+        title,
+        artist,
+        duration_ms: duration_ms.max(0) as u64,
+        cover: String::new(),
+        web_url: String::new(),
+        requested_by: String::new(),
+        requester_id: String::new(),
+        priority: false,
+        play_mode: default_play_mode(),
+    })
+        .map(|mut song: Song| {
+            song.songmid = song.id.clone();
+            if !album_mid.is_empty() && song.cover.is_empty() {
+                song.cover = format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg");
+            }
+            song
+        })
 }

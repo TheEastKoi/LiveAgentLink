@@ -727,10 +727,7 @@ async fn song_lyrics(songmid: String) -> Result<Vec<songs::LyricLine>, String> {
 /// `input` 可传歌单 id，也可直接粘贴分享链接。
 #[tauri::command]
 async fn song_playlist_load(input: String, state: State<'_, AppState>) -> Result<usize, String> {
-    let disstid = extract_disstid(&input);
-    if disstid.is_empty() {
-        return Err("请填入歌单 id 或分享链接".to_owned());
-    }
+    let disstid = state.songs.resolve_disstid(&input).await?;
     let songs = state.songs.fetch_playlist(&disstid).await?;
     Ok(state.songs.set_playlist(songs))
 }
@@ -745,19 +742,6 @@ fn song_playlist_len(state: State<'_, AppState>) -> usize {
     state.songs.playlist_len()
 }
 
-fn extract_disstid(input: &str) -> String {
-    let text = input.trim();
-    for marker in ["disstid=", "disstid%3D"] {
-        if let Some(index) = text.find(marker) {
-            let rest = &text[index + marker.len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if !digits.is_empty() {
-                return digits;
-            }
-        }
-    }
-    text.chars().filter(char::is_ascii_digit).collect()
-}
 
 #[tauri::command]
 fn skip_song(state: State<'_, AppState>, app: AppHandle) -> Result<SongSnapshot, String> {
