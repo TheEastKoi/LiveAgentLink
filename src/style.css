@@ -776,9 +776,20 @@ button {
   box-shadow: 0 2px 10px rgba(80, 100, 190, 0.16);
 }
 
-/* 直播互动 tab：互动玩法（剧场 + 你画我猜）整行铺开 */
-.live2d-games-slot {
-  grid-column: 1 / -1;
+/* 直播互动 tab：预设面板内的分组标题 */
+.panel-section-title {
+  margin: 26px 0 12px;
+  padding-top: 22px;
+  border-top: 1px solid #eef1f7;
+  color: #3f4d6b;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.panel-body > .panel-section-title:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 .model-import {
   margin-top: 20px;

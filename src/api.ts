@@ -17,7 +17,6 @@ import type {
   AudiencePage,
   AudienceRecord,
   BridgeInfo,
-  GameSnapshot,
   HostEnqueueResult,
   NewsTopicSnapshot,
   OutputKind,
@@ -143,11 +142,6 @@ export const api = {
   checkSingEngine: () => invoke<{ speakers: string[] }>("check_sing_engine"),
   prepareSingAudio: (songmid: string, raw?: boolean) =>
     invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid, raw }),
-  startStory: (topic: string) => invoke<GameSnapshot>("start_story", { topic }),
-  tickGames: () => invoke<GameSnapshot>("tick_games"),
-  startDraw: () => invoke<GameSnapshot>("start_draw"),
-  stopGames: () => invoke<GameSnapshot>("stop_games"),
-  gameSnapshot: () => invoke<GameSnapshot>("game_snapshot"),
   getLive2dState: () => invoke<Live2dUiState>("get_live2d_state"),
   saveLive2dState: (currentModelId: string, linkage: unknown) =>
     invoke<void>("save_live2d_state", { currentModelId, linkage }),

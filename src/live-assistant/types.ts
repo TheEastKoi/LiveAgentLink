@@ -571,36 +571,3 @@ export interface SongSnapshot {
   lastError: string;
 }
 
-export interface StorySnapshot {
-  active: boolean;
-  topic: string;
-  step: number;
-  maxSteps: number;
-  phase: string;
-  narration: string;
-  options: string[];
-  votes: Record<"A" | "B" | "C" | "D", number>;
-  voteEndsAt: number;
-  lastChoice: string;
-}
-
-export interface DrawSnapshot {
-  active: boolean;
-  round: number;
-  maxRounds: number;
-  category: string;
-  hint: string;
-  strokes: string[];
-  revealed: number;
-  totalStrokes: number;
-  roundEndsAt: number;
-  nextRoundAt: number;
-  winner: string;
-  scores: Record<string, number>;
-  lastAnswer: string;
-}
-
-export interface GameSnapshot {
-  story: StorySnapshot;
-  draw: DrawSnapshot;
-}

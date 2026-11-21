@@ -56,7 +56,6 @@ import { dispatchGiftChoreography, mainFeed, pluginFeedKey, pushDanmaku } from "
 import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
-import GamesPanel from "./live-assistant/GamesPanel.vue";
 import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
@@ -2265,9 +2264,9 @@ onBeforeUnmount(() => {
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">AI 与直播联动</h2>
+                <h2 class="panel-title">直播互动预设</h2>
                 <p class="panel-subtitle">
-                  让皮套跟随 AI 播报和直播事件做出反应，修改后自动保存
+                  口型同步、表情调度、AI 拟人与互动触发器都在这里统一配置，修改后自动保存
                 </p>
               </div>
               <span class="soft-badge">已生效于皮套窗口</span>
@@ -2384,17 +2383,8 @@ onBeforeUnmount(() => {
               <p class="field-help">
                 皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
               </p>
-            </div>
-          </section>
-        </div>
-        <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">AI 拟人驱动</h2>
-              </div>
-            </div>
-            <div class="panel-body">
+
+              <h3 class="panel-section-title">AI 拟人驱动</h3>
               <div class="linkage-row">
                 <div>
                   <strong>启用 AI 拟人</strong>
@@ -2476,21 +2466,7 @@ onBeforeUnmount(() => {
                   >{{ gest.label }}</button>
                 </div>
               </div>
-            </div>
-          </section>
-        </div>
-        <div class="live2d-row-gap">
-        <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">行为插件</h2>
-                <p class="panel-subtitle">
-                  礼物、弹幕关键词、进场、关注、定时事件 → 统一的表演 / 粒子 / 字幕步骤
-                </p>
-              </div>
-            </div>
-            <div class="panel-body">
+              <h3 class="panel-section-title">行为插件</h3>
               <div class="linkage-row">
                 <div>
                   <strong>启用行为插件</strong>
@@ -2801,10 +2777,6 @@ onBeforeUnmount(() => {
               </p>
             </div>
           </section>
-        </div>
-        </div>
-        <div class="live2d-grid">
-          <div class="live2d-games-slot"><GamesPanel /></div>
         </div>
         </div>
         <div v-show="live2dSection === 'skin'" class="live2d-row-gap">

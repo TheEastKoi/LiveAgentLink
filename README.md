@@ -15,7 +15,6 @@ Windows 本地直播 AI 场控助手，使用 Tauri 2 + Rust + Vue 3。主窗口
 - OpenAI 兼容 AI 回复、TTS 播报、Token 统计、CSV 和配置导出
 - 自动暖场、亲密度、跨场观众记忆与 SQLite 持久化
 - Rust 点歌队列、QQ 音乐搜索、礼物插队和本机客户端调用
-- AI 互动剧场、弹幕投票、你画我猜及积分
 - OBS Vue 背景板（`/board`）、DSH 桌宠气泡/动作、Webhook 和 OBS 虚拟摄像头控制
 
 业务逻辑由 Rust 实现，界面由 Vue 实现；浏览器扩展只负责页面输入/输出桥接，不运行 Node 业务服务。RVC 和 Cubism 渲染仍待接入。真实直播间、AI、音乐客户端、DSH 和 OBS 的实际连接依赖本机配置。

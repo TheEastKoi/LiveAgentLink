@@ -6,7 +6,6 @@ mod danmaku;
 mod domain;
 mod engagement;
 mod engine;
-mod games;
 mod interaction;
 mod live2d;
 mod mock;
@@ -27,7 +26,6 @@ use bridge::{BridgeInfo, BridgeService};
 use domain::{AppSettings, LiveEvent, ProcessResult, TriggerRule};
 use engagement::{AudienceEngine, AudienceRecord, WarmupEngine};
 use engine::RuleEngine;
-use games::{GameEngine, GameSnapshot};
 use interaction::{GenerationRequest, Interaction, InteractionIO, TextGenerator};
 use protocol::AssistantEvent;
 use reply_queue::{
@@ -49,7 +47,6 @@ struct AppState {
     warmup: WarmupEngine,
     audience: AudienceEngine,
     songs: SongManager,
-    games: GameEngine,
     tts: TtsService,
     live2d_root: live2d::SharedLive2dRoot,
     /// 直连弹幕客户端（软件直连抖音弹幕服务器，无需浏览器插件）
@@ -629,100 +626,6 @@ fn enqueue_system_message(
 
 // ── 统一回复队列命令结束 ────────────────────────────────────────────────
 
-async fn generate_story_node(
-    state: &AppState,
-    app: &AppHandle,
-    choice: &str,
-) -> Result<GameSnapshot, String> {
-    let current = state.games.snapshot();
-    let topic = current.story.topic.clone();
-    let prompt = format!(
-        "主题：{topic}。当前第 {}/{} 幕。观众选择：{}。请继续一个适合直播间的安全、简短剧情。只输出：旁白|A选项|B选项|C选项|D选项",
-        current.story.step,
-        current.story.max_steps,
-        if choice.is_empty() { "开场" } else { choice }
-    );
-    let (text, _) = state
-        .assistant
-        .generate_text(
-            500,
-            vec![
-                serde_json::json!({
-                    "role": "system",
-                    "content": "你是直播互动剧场编剧。内容必须健康、安全、无政治宗教色情暴力，不剧透其他作品。每项简短，不要解释。"
-                }),
-                serde_json::json!({ "role": "user", "content": prompt }),
-            ],
-        )
-        .await?;
-    let story = state.games.apply_story_text(&text, now_ms())?;
-    // 旁白经统一队列输出（字幕 + TTS），不再直接 emit
-    submit_task(
-        state,
-        NewTask {
-            room_id: String::new(),
-            event_id: None,
-            dedupe_key: Some(format!("story:{}", uuid::Uuid::new_v4())),
-            scene_id: Some("story".to_owned()),
-            source: TaskSource::Game,
-            priority: TaskSource::Game.default_priority(),
-            targets: Vec::new(),
-            trigger_text: "互动剧场旁白".to_owned(),
-            dispatch_context: DispatchContextSnapshot {
-                tab_id: 0,
-                simulated: false,
-            },
-            generation_context: GenerationContextSnapshot::default(),
-            text: Some(story.narration.clone()),
-            output_policy: OutputPolicy {
-                public_screen: false,
-                subtitle: true,
-                tts: true,
-                avatar: false,
-            },
-            host_insert_mode: None,
-        },
-    );
-    let _ = app;
-    Ok(state.games.snapshot())
-}
-
-#[tauri::command]
-async fn start_story(
-    topic: String,
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<GameSnapshot, String> {
-    state.games.start_story(&topic, now_ms());
-    generate_story_node(&state, &app, "").await
-}
-
-#[tauri::command]
-async fn tick_games(state: State<'_, AppState>, app: AppHandle) -> Result<GameSnapshot, String> {
-    state.games.draw_tick(now_ms());
-    if let Some(advance) = state.games.story_tick(now_ms()) {
-        return generate_story_node(&state, &app, &advance.choice).await;
-    }
-    Ok(state.games.snapshot())
-}
-
-#[tauri::command]
-fn start_draw(state: State<'_, AppState>) -> GameSnapshot {
-    state.games.start_draw(now_ms(), 5);
-    state.games.snapshot()
-}
-
-#[tauri::command]
-fn stop_games(state: State<'_, AppState>) -> GameSnapshot {
-    state.games.stop();
-    state.games.snapshot()
-}
-
-#[tauri::command]
-fn game_snapshot(state: State<'_, AppState>) -> GameSnapshot {
-    state.games.snapshot()
-}
-
 #[tauri::command]
 async fn request_song(
     query: String,
@@ -965,7 +868,6 @@ fn source_label(source: TaskSource) -> &'static str {
         TaskSource::LevelUp => "亲密度升级",
         TaskSource::Warmup => "主动暖场",
         TaskSource::Song => "弹幕点歌",
-        TaskSource::Game => "互动玩法",
         TaskSource::System => "系统提示",
         TaskSource::ChatReadback => "弹幕朗读",
     }
@@ -1512,43 +1414,6 @@ async fn process_assistant_event(
                 ));
             }
         }
-    }
-    // 互动游戏：状态更新归 GameEngine，观众可见输出经统一队列
-    if let Some(outcome) = state.games.handle_chat(&event, now_ms()) {
-        if !outcome.text.is_empty() {
-            records.push(submit_task(
-                state.inner(),
-                NewTask {
-                    room_id: event.room_id.clone(),
-                    event_id: Some(event.id.clone()),
-                    dedupe_key: Some(format!("game:{}", event.id)),
-                    scene_id: Some("game".to_owned()),
-                    source: TaskSource::Game,
-                    priority: TaskSource::Game.default_priority(),
-                    targets: Vec::new(),
-                    trigger_text: outcome.kind.clone(),
-                    dispatch_context: DispatchContextSnapshot { tab_id, simulated },
-                    generation_context: GenerationContextSnapshot::default(),
-                    text: Some(outcome.text.clone()),
-                    output_policy: OutputPolicy {
-                        public_screen: false,
-                        subtitle: true,
-                        tts: true,
-                        avatar: false,
-                    },
-                    host_insert_mode: None,
-                },
-            ));
-        }
-        if outcome.kind == "story-start" {
-            generate_story_node(state.inner(), &app, "").await?;
-        }
-        state.interaction.kick_generation();
-        state.interaction.kick_dispatch();
-        return Ok(AssistantProcessResult {
-            records,
-            token_used: state.assistant.tokens(),
-        });
     }
     if !config.ai_enabled && !config.song_enabled && !simulated {
         return Ok(AssistantProcessResult {
@@ -2631,7 +2496,6 @@ pub fn run() {
                 warmup: WarmupEngine::default(),
                 audience: AudienceEngine::new(audience),
                 songs: SongManager::new().map_err(std::io::Error::other)?,
-                games: GameEngine::default(),
                 tts,
                 live2d_root,
                 danmaku: danmaku::DanmakuHandle::default(),
@@ -2727,11 +2591,6 @@ pub fn run() {
             song_cover,
             check_sing_engine,
             prepare_sing_audio,
-            start_story,
-            tick_games,
-            start_draw,
-            stop_games,
-            game_snapshot,
             get_live2d_state,
             save_live2d_state,
             set_live2d_root,

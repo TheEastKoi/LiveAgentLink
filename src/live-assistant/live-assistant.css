@@ -107,24 +107,6 @@
 .assistant-empty.compact { height: 100px; }
 .assistant-empty.compact::before { display: none; }
 
-.games-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.story-controls { display: grid; grid-template-columns: 1fr auto auto; gap: 7px; }
-.story-card { margin-top: 15px; padding: 18px; border: 1px solid #e3e8f4; border-radius: 11px; background: linear-gradient(145deg,#f9faff,#f1f4fc); }
-.story-topic { color: #6578bc; font-size: 10px; font-weight: 600; }
-.story-card > p { min-height: 58px; margin: 12px 0 16px; color: #52617e; font-size: 12px; line-height: 1.9; }
-.story-options { display: grid; gap: 7px; }
-.story-options > div { display: grid; grid-template-columns: 24px 1fr auto; align-items: center; gap: 8px; padding: 8px; border-radius: 7px; background: rgba(255,255,255,.8); }
-.story-options strong { color: #667ac5; font-size: 11px; }
-.story-options span { color: #6d7991; font-size: 10px; }
-.story-options small { color: #98a2b7; font-size: 9px; }
-.story-status,.draw-info { display: flex; justify-content: space-between; margin-top: 12px; color: #929daf; font-size: 9px; }
-.draw-controls { display: flex; align-items: center; gap: 8px; }
-.draw-controls > span { flex: 1; color: #939eb1; font-size: 9px; }
-.drawing-paper { position: relative; height: 320px; margin-top: 15px; overflow: hidden; border: 1px solid #e6e0d4; border-radius: 11px; background: #fffdf7; }
-.drawing-paper svg { width: 100%; height: 100%; }
-.drawing-hint { position: absolute; inset: 0; display: grid; place-items: center; color: #b0aa9c; font-size: 11px; }
-.score-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; color: #7c89a3; font-size: 9px; }
-@media (max-width: 1240px) { .games-grid { grid-template-columns: 1fr; } }
 
 .ai-config-layout { display: grid; grid-template-columns: minmax(400px,1.05fr) minmax(350px,.95fr); gap: 18px; }
 .config-guide { display: grid; gap: 12px; }

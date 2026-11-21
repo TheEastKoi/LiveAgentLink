@@ -21,7 +21,6 @@ pub enum TaskSource {
     LevelUp,
     Warmup,
     Song,
-    Game,
     System,
     ChatReadback,
 }
@@ -36,7 +35,7 @@ impl TaskSource {
             | TaskSource::Follow
             | TaskSource::Member
             | TaskSource::Song
-            | TaskSource::Game => TaskPriority::P1,
+ => TaskPriority::P1,
             TaskSource::Chat | TaskSource::LevelUp => TaskPriority::P2,
             TaskSource::Like | TaskSource::ChatReadback | TaskSource::System => TaskPriority::P3,
             TaskSource::Warmup => TaskPriority::P4,
@@ -381,7 +380,6 @@ pub struct SourceTtls {
     pub level_up: i64,
     pub warmup: i64,
     pub song: i64,
-    pub game: i64,
     pub system: i64,
     pub chat_readback: i64,
 }
@@ -397,7 +395,6 @@ impl Default for SourceTtls {
             level_up: 60_000,
             warmup: 300_000,
             song: 300_000,
-            game: 120_000,
             system: 300_000,
             chat_readback: 30_000,
         }
@@ -416,7 +413,6 @@ impl SourceTtls {
             TaskSource::LevelUp => self.level_up,
             TaskSource::Warmup => self.warmup,
             TaskSource::Song => self.song,
-            TaskSource::Game => self.game,
             TaskSource::System => self.system,
             TaskSource::ChatReadback => self.chat_readback,
         }
