@@ -712,7 +712,7 @@ const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: st
   { kind: "keyword", label: "弹幕关键词", hint: "弹幕包含匹配的关键词时触发" },
   { kind: "enter", label: "观众进场", hint: "观众进入直播间时触发" },
   { kind: "follow", label: "新增关注", hint: "有人新增关注时触发" },
-  { kind: "song", label: "弹幕点歌", hint: "点歌开关与播放队列；触发器里加「点歌」步骤即可点歌" },
+  { kind: "song", label: "弹幕点歌", hint: "" },
   { kind: "timer", label: "定时", hint: "按固定秒数间隔循环触发" },
 ];
 const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
@@ -2245,7 +2245,7 @@ onBeforeUnmount(() => {
                   <div class="behavior-detail-head">
                     <div class="behavior-title">
                       <strong>{{ activeBehaviorLabel }}</strong>
-                      <span class="behavior-title-hint">{{ activeBehaviorHint }}</span>
+                      <span v-if="activeBehaviorHint" class="behavior-title-hint">{{ activeBehaviorHint }}</span>
                     </div>
                     <el-button
                       v-if="activeBehaviorCategory !== 'song'"
