@@ -759,6 +759,20 @@ function removeBehaviorTrigger(id: string): void {
   saveLinkage();
 }
 
+async function confirmRemoveBehaviorTrigger(trigger: BehaviorTrigger): Promise<void> {
+  const name = trigger.label || trigger.match || TRIGGER_LABELS[trigger.kind];
+  try {
+    await ElMessageBox.confirm(`确定删除触发器「${name}」吗？`, "删除触发器", {
+      type: "warning",
+      confirmButtonText: "删除",
+      cancelButtonText: "取消",
+    });
+  } catch {
+    return;
+  }
+  removeBehaviorTrigger(trigger.id);
+}
+
 function addBehaviorStep(trigger: BehaviorTrigger, kind: BehaviorStepKind): void {
   if (trigger.steps.length >= 12) return;
   trigger.steps.push(createBehaviorStep(kind));
@@ -2239,20 +2253,29 @@ onBeforeUnmount(() => {
                     <p v-if="!activeTriggers.length" class="behavior-empty">
                       还没有{{ activeBehaviorLabel }}触发器，点右上角新建一个。
                     </p>
-                    <div v-for="trigger in activeTriggers" :key="trigger.id" class="behavior-item">
-                      <div class="behavior-row">
+                    <div
+                      v-for="trigger in activeTriggers"
+                      :key="trigger.id"
+                      class="behavior-item"
+                      :class="{ editing: behaviorEditingId === trigger.id, disabled: !trigger.enabled }"
+                    >
+                      <button
+                        class="behavior-item-delete"
+                        type="button"
+                        title="删除"
+                        @click.stop="confirmRemoveBehaviorTrigger(trigger)"
+                      >
+                        ×
+                      </button>
+                      <div class="behavior-row" @click="toggleBehaviorEditor(trigger)">
                         <div class="behavior-head">
                           <div class="behavior-title">
                             <strong>{{ trigger.label || trigger.match || TRIGGER_LABELS[trigger.kind] }}</strong>
                           </div>
                         </div>
-                        <div class="behavior-actions">
-                          <el-checkbox v-model="trigger.enabled" @change="saveLinkage">启用</el-checkbox>
-                          <el-button size="small" text @click="toggleBehaviorEditor(trigger)">
-                            {{ behaviorEditingId === trigger.id ? "收起" : "编辑" }}
-                          </el-button>
+                        <div class="behavior-actions" @click.stop>
                           <el-button size="small" text @click="simulateBehavior(trigger)">模拟</el-button>
-                          <el-button size="small" text type="danger" @click="removeBehaviorTrigger(trigger.id)">删除</el-button>
+                          <el-switch v-model="trigger.enabled" size="small" @change="saveLinkage" />
                         </div>
                       </div>
                       <div v-if="editingTrigger && editingTrigger.id === trigger.id" class="behavior-editor">
