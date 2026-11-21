@@ -2244,7 +2244,7 @@ onBeforeUnmount(() => {
           </section>
         </div>
         </div>
-        <div v-show="live2dSection !== 'skin'">
+        <div v-show="live2dSection !== 'skin'" class="interaction-stack">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -2719,7 +2719,7 @@ onBeforeUnmount(() => {
               <span class="soft-badge">阶段三</span>
             </div>
             <div class="panel-body">
-              <div class="behavior-grid">
+              <div class="behavior-grid gift-performance-grid">
                 <label
                   >礼物名称<el-input v-model="behaviorGift.gift" size="small" placeholder="火箭"
                 /></label>

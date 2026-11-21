@@ -1472,6 +1472,95 @@ button {
   padding: 22px 0;
 }
 
+/* 直播互动页：整页纵向排布，面板不再互相挤压 */
+.interaction-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.interaction-stack .live2d-grid,
+.interaction-stack .live2d-row-gap {
+  margin-top: 0;
+}
+
+.interaction-stack .live2d-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+.interaction-stack .panel-body {
+  padding: 18px 24px 20px;
+}
+
+/* 统一「左侧说明 + 右侧控件」的表单行，控件左对齐铺开 */
+.interaction-stack .linkage-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px 28px;
+  padding: 12px 0;
+}
+
+.interaction-stack .linkage-row > :nth-child(2) {
+  justify-self: start;
+}
+
+.interaction-stack .channel-toggles,
+.interaction-stack .demo-chips {
+  max-width: none;
+  justify-content: flex-start;
+}
+
+.interaction-stack .behavior-list {
+  gap: 10px;
+}
+
+.interaction-stack .behavior-row {
+  padding: 10px 14px;
+}
+
+.interaction-stack .behavior-head {
+  gap: 16px;
+}
+
+.interaction-stack .behavior-title {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.interaction-stack .behavior-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 16px;
+}
+
+.interaction-stack .behavior-grid > label {
+  min-width: 0;
+}
+
+.interaction-stack .behavior-text {
+  max-width: 760px;
+}
+
+.interaction-stack .behavior-step {
+  padding: 10px 12px;
+}
+
+/* 礼物表演：一行铺开的参数卡，避免右侧大面积留白 */
+.interaction-stack .gift-performance-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 16px;
+}
+
+@media (max-width: 980px) {
+  .interaction-stack .linkage-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+}
+
 /* 直播间装扮：皮套窗口装饰图层管理 */
 /* 浅色主题：白卡 + 品牌蓝点缀，与全局 --panel/--border/--brand 一致 */
 
