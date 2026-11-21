@@ -744,11 +744,13 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
 
 async function runAssistantTick(): Promise<void> {
   try {
-    const [result, songs] = await Promise.all([
+    const [result, songs, playlistOn] = await Promise.all([
       api.tickAssistant(online.value, currentTabId.value),
       api.songSnapshot(),
+      api.songPlaylistPlaying().catch(() => playlistPlaying.value),
     ]);
     songState.value = songs;
+    playlistPlaying.value = playlistOn;
     tokenUsed.value = result.tokenUsed;
     replied.value += result.records.filter((record) => record.status === "queued").length;
   } catch (error) {
