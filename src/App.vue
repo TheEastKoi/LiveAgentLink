@@ -136,6 +136,7 @@ const rootInput = ref("");
 const selectingSkin = ref("");
 const linkageDraft = reactive<Live2dLinkage>({
   mouthSync: true,
+  presetAiDispatch: true,
   dispatchMode: "mechanical",
   aiReplyExpression: "",
   eventExpressions: {},
@@ -2188,68 +2189,22 @@ onBeforeUnmount(() => {
               <div>
                 <h2 class="panel-title">直播互动预设</h2>
               </div>
+              <div class="panel-head-switches">
+                <label class="head-switch"
+                  >说话时同步口型<el-switch
+                    v-model="linkageDraft.mouthSync"
+                    size="small"
+                    @change="saveLinkage"
+                /></label>
+                <label class="head-switch"
+                  >启用行为插件<el-switch
+                    v-model="linkageDraft.behaviors.enabled"
+                    size="small"
+                    @change="saveLinkage"
+                /></label>
+              </div>
             </div>
             <div class="panel-body">
-              <div class="linkage-row">
-                <div>
-                  <strong>说话时同步口型</strong>
-                </div>
-                <el-switch
-                  v-model="linkageDraft.mouthSync"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>启用行为插件</strong>
-                </div>
-                <el-switch v-model="linkageDraft.behaviors.enabled" @change="saveLinkage" />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>表情调度模式</strong>
-                </div>
-                <span class="mode-static">AI 全托管</span>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>AI 表演允许清单</strong>
-                </div>
-                <div class="ai-allow-selects">
-                  <el-select
-                    v-model="aiAllowDraft.expressions"
-                    multiple
-                    collapse-tags
-                    class="linkage-select"
-                    placeholder="允许的表情"
-                    :disabled="!currentModel"
-                    @change="saveAiAllow"
-                  >
-                    <el-option
-                      v-for="name in expressionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                  <el-select
-                    v-model="aiAllowDraft.motions"
-                    multiple
-                    collapse-tags
-                    class="linkage-select"
-                    placeholder="允许的动作"
-                    :disabled="!currentModel"
-                    @change="saveAiAllow"
-                  >
-                    <el-option
-                      v-for="name in motionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                </div>
-              </div>
               <div class="behavior-workspace">
                 <aside class="behavior-rail">
                   <button
@@ -2488,25 +2443,66 @@ onBeforeUnmount(() => {
               <div>
                 <h2 class="panel-title">AI 拟人驱动</h2>
               </div>
+              <div class="panel-head-switches">
+                <label class="head-switch"
+                  >预设表情AI调度<el-switch
+                    v-model="linkageDraft.presetAiDispatch"
+                    size="small"
+                    @change="saveLinkage"
+                /></label>
+                <label class="head-switch"
+                  >启用 AI 拟人<el-switch
+                    v-model="linkageDraft.acting.enabled"
+                    size="small"
+                    @change="saveLinkage"
+                /></label>
+                <label class="head-switch"
+                  >待机生命感<el-switch
+                    v-model="linkageDraft.acting.idleLifeEnabled"
+                    size="small"
+                    @change="saveLinkage"
+                /></label>
+              </div>
             </div>
             <div class="panel-body">
               <div class="linkage-row">
                 <div>
-                  <strong>启用 AI 拟人</strong>
+                  <strong>AI 表演允许清单</strong>
                 </div>
-                <el-switch
-                  v-model="linkageDraft.acting.enabled"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>待机生命感</strong>
+                <div class="ai-allow-selects">
+                  <el-select
+                    v-model="aiAllowDraft.expressions"
+                    multiple
+                    collapse-tags
+                    class="linkage-select"
+                    placeholder="允许的表情"
+                    :disabled="!currentModel"
+                    @change="saveAiAllow"
+                  >
+                    <el-option
+                      v-for="name in expressionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
+                  <el-select
+                    v-model="aiAllowDraft.motions"
+                    multiple
+                    collapse-tags
+                    class="linkage-select"
+                    placeholder="允许的动作"
+                    :disabled="!currentModel"
+                    @change="saveAiAllow"
+                  >
+                    <el-option
+                      v-for="name in motionOptions"
+                      :key="name"
+                      :value="name"
+                      :label="name"
+                    />
+                  </el-select>
                 </div>
-                <el-switch
-                  v-model="linkageDraft.acting.idleLifeEnabled"
-                  @change="saveLinkage"
-                />
               </div>
               <div class="linkage-row">
                 <div>

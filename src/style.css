@@ -1311,15 +1311,21 @@ button {
   border-bottom: 0;
 }
 
-.mode-static {
-  font-size: 12px;
-  font-weight: 600;
-  color: #5b5bd6;
-  background: rgba(91, 91, 214, 0.08);
-  border: 1px solid rgba(91, 91, 214, 0.22);
-  border-radius: 999px;
-  padding: 3px 12px;
-  line-height: 1.6;
+.panel-head-switches {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin-left: auto;
+}
+
+.head-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #47546f;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
 .linkage-row strong {

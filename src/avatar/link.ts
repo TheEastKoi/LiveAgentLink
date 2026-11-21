@@ -15,6 +15,8 @@ export interface Live2dLinkage {
    * ai = AI 全接管（AI 自主表情动作调度系统，上线后生效）
    */
   dispatchMode: "mechanical" | "ai";
+  /** 预设表情 AI 调度：开启后由 AI 决定回复/事件使用哪个预设表情，关闭则完全不驱动表情 */
+  presetAiDispatch: boolean;
   /** AI 生成回复时触发的表情（表情文件名去后缀，空为不触发） */
   aiReplyExpression: string;
   /** 直播事件 → 表情映射（member / follow / gift / like / chat，空为不触发） */
@@ -317,6 +319,7 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
     // 旧版双开关配置迁移：AI 自主开关曾开启过则视为 AI 接管
     // 机械调度已下线，固定为 AI 全托管
     dispatchMode: "ai",
+    presetAiDispatch: value.presetAiDispatch !== false,
     aiReplyExpression: value.aiReplyExpression ?? "",
     eventExpressions: { ...(value.eventExpressions ?? {}) },
     decorationScenes: scenes,
@@ -560,17 +563,16 @@ function beginPerformancePart(taskId: string, part: "motion" | "expression"): vo
  */
 export async function handleAssistantPerformance(payload: AssistantPerformancePayload): Promise<void> {
   const performance = payload.performance ?? null;
-  const expression = performance?.expression?.trim() || "";
+  const linkage = currentLinkage();
+  // 「预设表情AI调度」关闭时，AI 不再驱动任何预设表情（动作与拟人微表情照常）
+  const expression = linkage.presetAiDispatch ? performance?.expression?.trim() || "" : "";
   const motion = performance?.motion?.trim() || "";
   const acting = performance?.acting ?? null;
   if (acting) {
     await emit("avatar-acting-plan", { taskId: payload.taskId, acting });
   }
   if (!expression && !motion) {
-    const linkage = currentLinkage();
-    const mapped = linkage.dispatchMode === "mechanical"
-      ? linkage.eventExpressions[sourceToEventKey(payload.source)]
-      : linkage.aiReplyExpression;
+    const mapped = linkage.presetAiDispatch ? linkage.aiReplyExpression : "";
     if (mapped) {
       await triggerExpression(mapped, false, true);
       void api.ackReplyOutput(payload.taskId, "avatar", "started");
