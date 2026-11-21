@@ -311,9 +311,24 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-export function normalizeLinkage(raw: unknown): Live2dLinkage {
+export interface NormalizeLinkageOptions {
+  /**
+   * 保留持久化的当前场景。主窗口启动时固定回到第一位场景（默认 false），
+   * 皮套窗口等外部读者必须传 true，否则切到场景二后打开直播窗口仍显示场景一。
+   */
+  preserveScene?: boolean;
+}
+
+export function normalizeLinkage(
+  raw: unknown,
+  options: NormalizeLinkageOptions = {},
+): Live2dLinkage {
   const value = (raw ?? {}) as Partial<Live2dLinkage>;
   const scenes = normalizeScenes(value.decorationScenes, value.decorations);
+  const persistedScene = options.preserveScene
+    ? scenes.find((scene) => scene.id === value.activeSceneId)
+    : undefined;
+  const activeScene = persistedScene ?? scenes[0];
   return {
     mouthSync: value.mouthSync !== false,
     // 旧版双开关配置迁移：AI 自主开关曾开启过则视为 AI 接管
@@ -323,9 +338,9 @@ export function normalizeLinkage(raw: unknown): Live2dLinkage {
     aiReplyExpression: value.aiReplyExpression ?? "",
     eventExpressions: { ...(value.eventExpressions ?? {}) },
     decorationScenes: scenes,
-    // 打开软件始终恢复第一位场景：当前装扮直接指向它的数组（共享引用，编辑实时落进场景）
-    activeSceneId: scenes[0]?.id ?? "",
-    decorations: scenes[0]?.decorations ?? [],
+    // 主窗口打开软件始终恢复第一位场景；当前装扮直接指向它的数组（共享引用，编辑实时落进场景）
+    activeSceneId: activeScene?.id ?? "",
+    decorations: activeScene?.decorations ?? [],
     modelView: normalizeModelView(value.modelView),
     windowSize: normalizeWindowSize(value.windowSize),
     windowRatio: normalizeWindowRatio(value.windowRatio),

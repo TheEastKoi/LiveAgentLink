@@ -92,7 +92,7 @@ async function syncStage(config: AvatarStageConfig): Promise<void> {
 async function resyncStage(): Promise<void> {
   try {
     cachedState = await api.getLive2dState();
-    const linkage = normalizeLinkage(cachedState?.linkage);
+    const linkage = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
     await syncStage({ decorations: linkage.decorations, modelView: linkage.modelView });
   } catch {
     // 拉取失败保持现状，等下一次脏标记再补
@@ -467,8 +467,8 @@ function onVisibilityChange(): void {
 
 onMounted(async () => {
   await loadInitial();
-  // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准
-  const initial = normalizeLinkage(cachedState?.linkage);
+  // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准（保留当前选中的场景）
+  const initial = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
   ratioMode.value = initial.windowRatio;
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
   window.addEventListener("resize", onWindowResize);

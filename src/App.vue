@@ -529,6 +529,9 @@ function stopSpeech(): void {
 
 async function openAvatarWindow(): Promise<void> {
   try {
+    // 切换场景后 300ms 内就点开窗口时，持久化还没发生；皮套窗口是拉取式的，
+    // 必须先落盘，否则它会拉到上一个场景的旧配置。
+    await flushLinkageSave();
     await api.openAvatarWindow();
     avatarWindowVisible.value = true;
     const window = await Window.getByLabel("avatar");
@@ -551,7 +554,9 @@ async function hideAvatarWindow(): Promise<void> {
 }
 
 function syncLinkageDraft(): void {
-  Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage));
+  // 首次加载回到第一位场景；之后（重新扫描/切换目录）保留用户当前选中的场景
+  const preserveScene = linkageDraft.decorationScenes.length > 0;
+  Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage, { preserveScene }));
   void emit("avatar-acting-settings", linkageDraft.acting);
   // 旧礼物插件映射只迁移一次；迁移结果写回配置，之后以行为触发器为准
   if (!linkageDraft.behaviors.migrated) {
@@ -662,13 +667,20 @@ function saveLinkage(): void {
     return;
   }
   linkageSaveTimer = window.setTimeout(() => {
-    void persistLive2d(live2dStore.state?.currentModelId ?? "", { ...linkageDraft })
+    void flushLinkageSave()
       .then(() => pushStageConfig(currentStageConfig()))
       .catch((error) => ElMessage.error(`联动设置保存失败：${String(error)}`));
   }, 300);
   // acting 设置实时广播给两个渲染窗口
   void emit("avatar-acting-settings", linkageDraft.acting);
   syncBehaviorTimers();
+}
+
+/** 立即写入联动配置（跳过 300ms 防抖），打开皮套窗口前必须先落盘再拉取 */
+async function flushLinkageSave(): Promise<void> {
+  window.clearTimeout(linkageSaveTimer);
+  if (!hasTauriIpc) return;
+  await persistLive2d(live2dStore.state?.currentModelId ?? "", { ...linkageDraft });
 }
 
 function updateActingSettings(partial: Partial<ActingSettings>): void {
