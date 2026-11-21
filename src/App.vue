@@ -709,6 +709,7 @@ const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "perform", label: "表演" },
   { kind: "burst", label: "粒子" },
   { kind: "subtitle", label: "字幕" },
+  { kind: "song", label: "点歌" },
 ];
 const behaviorEditingId = ref("");
 function addBehaviorTrigger(kind: TriggerKind): void {
@@ -2232,6 +2233,9 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="behavior-list">
+                <p v-if="!linkageDraft.behaviors.triggers.length" class="behavior-empty">
+                  还没有触发器，先点上面的「+ 礼物」或「+ 弹幕关键词」。
+                </p>
                 <div
                   v-for="trigger in linkageDraft.behaviors.triggers"
                   :key="trigger.id"
@@ -2383,6 +2387,15 @@ onBeforeUnmount(() => {
                             /></label>
                           </div>
                         </template>
+                        <template v-else-if="step.kind === 'song'">
+                          <label class="behavior-text"
+                            >歌名（留空则取弹幕里关键词之后的内容，如「点歌 晴天」→ 晴天）<el-input
+                              v-model="step.songName"
+                              size="small"
+                              placeholder="留空表示从弹幕解析"
+                              @change="saveLinkage"
+                          /></label>
+                        </template>
                         <template v-else>
                           <label class="behavior-text"
                             >字幕文本<el-input
@@ -2412,11 +2425,17 @@ onBeforeUnmount(() => {
                         <button type="button" class="action-chip" @click="addBehaviorStep(trigger, 'subtitle')">
                           + 字幕
                         </button>
+                        <button type="button" class="action-chip" @click="addBehaviorStep(trigger, 'song')">
+                          + 点歌
+                        </button>
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
+              <h3 class="panel-section-title">弹幕点歌</h3>
+              <!-- 点歌卡片从 LiveAssistant 传送进来：配置 + 正在播放与队列 -->
+              <div id="song-request-slot" class="song-request-slot"></div>
             </div>
           </section>
 

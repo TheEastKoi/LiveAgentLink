@@ -1,12 +1,15 @@
 import { emit } from "@tauri-apps/api/event";
 
 import { api } from "../../api";
+import { assistantConfig } from "../../live-assistant/config-store";
 import { triggerExpression, triggerMotion } from "../link";
 import { pushSubtitle } from "../plugins/feed";
 import {
   behaviorId,
   type BehaviorHost,
   type BehaviorStep,
+  type BehaviorStepContext,
+  type BehaviorTrigger,
 } from "./types";
 
 function clamp01(value: number): number {
@@ -24,12 +27,32 @@ function performanceOf(step: BehaviorStep) {
   };
 }
 
+/** 关键词触发器里第一个匹配词，用来从弹幕里剥掉「点歌」这类命令前缀 */
+function matchTokenOf(trigger: BehaviorTrigger): string {
+  return (trigger.match.split(/[,，、]+/)[0] ?? "").trim();
+}
+
+/** 从弹幕原文里取出点歌关键词：优先用步骤里写死的歌名，否则剥掉前缀取剩余部分 */
+function songQueryOf(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): string {
+  const explicit = (step.songName ?? "").trim();
+  if (explicit) return explicit;
+  const text = (context.text ?? "").trim();
+  if (!text) return "";
+  const token = matchTokenOf(trigger);
+  let rest = text;
+  if (token && rest.toLowerCase().startsWith(token.toLowerCase())) {
+    rest = rest.slice(token.length);
+  }
+  return rest.replace(/^[\s:：,，、]+/, "").trim();
+}
+
 /**
- * 行为运行时的宿主出口，对应方案里的 PluginContext.perform / burst / subtitle：
+ * 行为运行时的宿主出口，对应方案里的 PluginContext.perform / burst / subtitle / song：
  * - perform 有文本：进统一回复队列（主播原文 + 表演），文本/TTS/皮套共用 taskId；
  * - perform 无文本：直接驱动皮套，不占播报队列（礼物/进场需要即时反馈）；
  * - burst：广播一次性粒子，两个窗口各自挂临时 canvas；
- * - subtitle：写入插件字幕数据源。
+ * - subtitle：写入插件字幕数据源；
+ * - song：搜索并加入点歌队列，再用统一队列播报确认文案。
  */
 export function createBehaviorHost(): BehaviorHost {
   return {
@@ -65,6 +88,43 @@ export function createBehaviorHost(): BehaviorHost {
     },
     async subtitle(step) {
       await pushSubtitle(step.text ?? "", "ai");
+    },
+    async song(step, trigger, context) {
+      const query = songQueryOf(step, trigger, context);
+      if (!query) return;
+      if (!assistantConfig.songEnabled) {
+        await pushSubtitle("点歌未开启：先在「直播互动预设 → 弹幕点歌」里打开开关", "ai");
+        return;
+      }
+      const userName = context.userName?.trim() || "观众";
+      try {
+        const snapshot = await api.requestSong(
+          query.slice(0, 100),
+          context.userId || "local-host",
+          userName,
+        );
+        // add_song 只在队列为空时立刻开播，此时新歌在 current；否则追加在队尾
+        const position = snapshot.queue.length;
+        const song = position > 0 ? snapshot.queue[position - 1] : snapshot.current;
+        if (!song) return;
+        const text =
+          position === 0
+            ? `已为 ${userName} 点歌：${song.title} - ${song.artist}，正在播放`
+            : `已为 ${userName} 点歌：${song.title} - ${song.artist}，队列第 ${position} 位`;
+        await api.enqueueHostMessage({
+          text,
+          insertMode: "next",
+          outputPolicy: {
+            publicScreen: assistantConfig.aiPublicScreenEnabled,
+            subtitle: true,
+            tts: assistantConfig.aiTtsEnabled,
+            avatar: false,
+          },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await pushSubtitle(`点歌失败：${message}`, "ai");
+      }
     },
   };
 }

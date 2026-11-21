@@ -11,7 +11,7 @@ import type { ActingPlan } from "../acting/types";
 /** 触发条件类型 */
 export type TriggerKind = "gift" | "keyword" | "enter" | "follow" | "timer";
 
-export type BehaviorStepKind = "perform" | "burst" | "subtitle";
+export type BehaviorStepKind = "perform" | "burst" | "subtitle" | "song";
 
 export interface BehaviorStep {
   id: string;
@@ -32,6 +32,8 @@ export interface BehaviorStep {
   effect?: string;
   /** burst：持续毫秒 */
   durationMs?: number;
+  /** song：固定歌名；留空时从命中消息里取关键词之后的剩余内容 */
+  songName?: string;
   /** 该步骤相对上一步的延迟毫秒 */
   delayMs?: number;
 }
@@ -69,15 +71,26 @@ export interface BehaviorEvent {
   kind: Exclude<TriggerKind, "timer">;
   giftName?: string;
   text?: string;
+  /** 点歌等需要观众身份的步骤用 */
+  userName?: string;
+  userId?: string;
   /** 用来做去重的稳定标识（平台事件 id；缺省时按内容哈希） */
   eventId?: string;
 }
 
+/** 步骤执行时可用的上下文（消息原文、观众身份） */
+export interface BehaviorStepContext {
+  text?: string;
+  userName?: string;
+  userId?: string;
+}
+
 /** 触发器执行时的宿主出口（由 host.ts 实现） */
 export interface BehaviorHost {
-  perform(step: BehaviorStep, trigger: BehaviorTrigger): Promise<void>;
-  burst(step: BehaviorStep, trigger: BehaviorTrigger): Promise<void>;
-  subtitle(step: BehaviorStep, trigger: BehaviorTrigger): Promise<void>;
+  perform(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
+  burst(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
+  subtitle(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
+  song(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
 }
 
 export const TRIGGER_LABELS: Record<TriggerKind, string> = {
@@ -92,6 +105,7 @@ export const STEP_LABELS: Record<BehaviorStepKind, string> = {
   perform: "表演",
   burst: "粒子特效",
   subtitle: "字幕",
+  song: "点歌",
 };
 
 export const DEFAULT_BEHAVIOR_SETTINGS: BehaviorSettings = {
@@ -119,6 +133,8 @@ export function createBehaviorStep(kind: BehaviorStepKind): BehaviorStep {
   } else if (kind === "burst") {
     step.effect = "confetti";
     step.durationMs = 2400;
+  } else if (kind === "song") {
+    step.songName = "";
   } else {
     step.text = "";
   }
@@ -170,7 +186,9 @@ export function normalizeBehaviorStep(raw: unknown): BehaviorStep | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Partial<BehaviorStep>;
   const kind: BehaviorStepKind =
-    value.kind === "burst" || value.kind === "subtitle" ? value.kind : "perform";
+    value.kind === "burst" || value.kind === "subtitle" || value.kind === "song"
+      ? value.kind
+      : "perform";
   const step: BehaviorStep = {
     id: typeof value.id === "string" && value.id ? value.id : behaviorId("step"),
     kind,
@@ -186,6 +204,8 @@ export function normalizeBehaviorStep(raw: unknown): BehaviorStep | null {
   } else if (kind === "burst") {
     step.effect = typeof value.effect === "string" && value.effect ? value.effect : "confetti";
     step.durationMs = clampNum(value.durationMs, 400, 15000, 2400);
+  } else if (kind === "song") {
+    step.songName = cleanText(value.songName).slice(0, 100);
   } else {
     step.text = cleanText(value.text).slice(0, 200);
   }

@@ -1319,7 +1319,7 @@ async fn process_assistant_event(
     tab_id: i32,
     simulated: bool,
     state: State<'_, AppState>,
-    app: AppHandle,
+    _app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     if !state.assistant.accept_event(&event) || (!simulated && now_ms() - event.ts > 20_000) {
         return Ok(AssistantProcessResult::empty(state.inner()));
@@ -1476,79 +1476,6 @@ async fn process_assistant_event(
             }
         }
     }
-    // 点歌只受自己的「弹幕点歌」开关控制（song_request_text 内部判断 song_enabled）
-    if !has_reply {
-        match song_request_text(&event, &config, &state, &app).await {
-            Ok(Some(text)) => {
-                has_reply = true;
-                records.push(submit_task(
-                    state.inner(),
-                    NewTask {
-                        room_id: event.room_id.clone(),
-                        event_id: Some(event.id.clone()),
-                        dedupe_key: Some(format!("song:{}", event.id)),
-                        scene_id: Some("song-request".to_owned()),
-                        source: TaskSource::Song,
-                        priority: TaskSource::Song.default_priority(),
-                        targets: event
-                            .user
-                            .as_ref()
-                            .map(|user| {
-                                vec![AudienceTarget {
-                                    user_id: user.id.clone(),
-                                    nickname_snapshot: user.nickname.clone(),
-                                }]
-                            })
-                            .unwrap_or_default(),
-                        trigger_text: event.content.clone().unwrap_or_default(),
-                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
-                        generation_context: GenerationContextSnapshot::default(),
-                        text: Some(text),
-                        output_policy: OutputPolicy {
-                            public_screen: config.ai_public_screen_enabled,
-                            subtitle: true,
-                            tts: config.ai_tts_enabled,
-                            avatar: false,
-                        },
-                        host_insert_mode: None,
-                    },
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                // 观众看不到运行日志：点歌失败也要在公屏回一句，走统一队列
-                if let Some(user) = event.user.as_ref() {
-                    let _ = state.assistant.reserve_external(&user.id);
-                    records.push(submit_task(
-                        state.inner(),
-                        NewTask {
-                            room_id: event.room_id.clone(),
-                            event_id: Some(event.id.clone()),
-                            dedupe_key: Some(format!("song-fallback:{}", event.id)),
-                            scene_id: Some("song-request".to_owned()),
-                            source: TaskSource::Song,
-                            priority: TaskSource::Song.default_priority(),
-                            targets: vec![AudienceTarget {
-                                user_id: user.id.clone(),
-                                nickname_snapshot: user.nickname.clone(),
-                            }],
-                            trigger_text: event.content.clone().unwrap_or_default(),
-                            dispatch_context: DispatchContextSnapshot { tab_id, simulated },
-                            generation_context: GenerationContextSnapshot::default(),
-                            text: Some(song_fallback_text(&event, &error)),
-                            output_policy: OutputPolicy {
-                                public_screen: config.ai_public_screen_enabled,
-                                subtitle: true,
-                                tts: config.ai_tts_enabled,
-                                avatar: false,
-                            },
-                            host_insert_mode: None,
-                        },
-                    ));
-                }
-            }
-        }
-    }
     // 场景匹配：命中场景由 AI 现场生成；未命中场景的弹幕走内置 general-chat。
     // 「AI 互动总开关」关闭时不生成任何 AI 回复（弹幕播报/点歌/游戏不受影响）。
     let scene_hits: Vec<SceneHit>;
@@ -1648,86 +1575,6 @@ fn validate_event(event: &LiveEvent) -> Result<(), String> {
         return Err("弹幕内容过长".to_owned());
     }
     Ok(())
-}
-
-/// 点歌失败时给观众的公屏回话：按失败原因换一句话，避免静默
-fn song_fallback_text(event: &AssistantEvent, error: &str) -> String {
-    let nick = event
-        .user
-        .as_ref()
-        .map(|user| user.nickname.as_str())
-        .unwrap_or("你");
-    let content = event.content.as_deref().unwrap_or_default().trim();
-    let query: String = content
-        .strip_prefix("点歌")
-        .unwrap_or_default()
-        .trim_start_matches([' ', ':', '：', '，', ','])
-        .trim()
-        .chars()
-        .take(30)
-        .collect();
-    if error.contains("没有搜到") {
-        format!("{nick} 点的《{query}》没搜到，换个歌名或者带上歌手名再试试~")
-    } else if error.contains("队列已满") {
-        format!("点歌队列已经排满啦，{nick} 稍等一会儿再来点吧~")
-    } else if error.contains("正在播放或已在队列中") {
-        format!("这首已经在歌单里啦，{nick} 耐心等等哦~")
-    } else if error.contains("点歌格式") {
-        format!("{nick}，点歌格式是「点歌 歌名」，例如：点歌 晴天~")
-    } else {
-        format!("{nick} 的点歌没成功（{error}），等会儿再试试~")
-    }
-}
-
-async fn song_request_text(
-    event: &AssistantEvent,
-    config: &AssistantConfig,
-    state: &AppState,
-    app: &AppHandle,
-) -> Result<Option<String>, String> {
-    if !config.song_enabled || event.event_type != protocol::AssistantEventType::Chat {
-        return Ok(None);
-    }
-    let content = event.content.as_deref().unwrap_or_default().trim();
-    let Some(rest) = content.strip_prefix(&config.song_prefix) else {
-        return Ok(None);
-    };
-    let query = rest.trim_start_matches([' ', ':', '：', '，', ',']).trim();
-    if query.is_empty() || query.chars().count() > 100 {
-        return Err("点歌格式：点歌 歌名（不超过 100 字）".to_owned());
-    }
-    let user = event
-        .user
-        .as_ref()
-        .ok_or_else(|| "无法识别点歌用户".to_owned())?;
-    let mut song = state.songs.search_qq(query).await?;
-    song.requester_id = user.id.clone();
-    song.requested_by = user.nickname.clone();
-    let snapshot = state.songs.add_song(song.clone(), now_ms())?;
-    if snapshot.elapsed_ms == 0 {
-        start_song_playback(app, state, &snapshot)?;
-    }
-    state.assistant.reserve_external(&user.id)?;
-    let position = if snapshot
-        .current
-        .as_ref()
-        .is_some_and(|current| current.id == song.id)
-    {
-        0
-    } else {
-        snapshot.queue.len()
-    };
-    Ok(Some(if position == 0 {
-        format!(
-            "已为 {} 点歌：{} - {}，正在播放",
-            user.nickname, song.title, song.artist
-        )
-    } else {
-        format!(
-            "已为 {} 点歌：{} - {}，队列第 {} 位",
-            user.nickname, song.title, song.artist, position
-        )
-    }))
 }
 
 fn event_user_id_for_memory(event: &AssistantEvent) -> String {

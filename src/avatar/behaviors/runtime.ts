@@ -2,6 +2,7 @@ import type {
   BehaviorEvent,
   BehaviorHost,
   BehaviorSettings,
+  BehaviorStepContext,
   BehaviorTrigger,
 } from "./types";
 
@@ -87,7 +88,11 @@ export class BehaviorRuntime {
     for (const trigger of settings.triggers) {
       if (!trigger.enabled) continue;
       if (!this.matches(trigger, event)) continue;
-      void this.execute(trigger, false);
+      void this.execute(trigger, false, {
+        text: event.text,
+        userName: event.userName,
+        userId: event.userId,
+      });
     }
   }
 
@@ -97,7 +102,7 @@ export class BehaviorRuntime {
     if (!settings.enabled) return Promise.resolve();
     const trigger = settings.triggers.find((item) => item.id === triggerId);
     if (!trigger) return Promise.resolve();
-    return this.execute(trigger, true);
+    return this.execute(trigger, true, {});
   }
 
   private syncTimers(): void {
@@ -105,7 +110,7 @@ export class BehaviorRuntime {
       if (!trigger.enabled || trigger.kind !== "timer") continue;
       const interval = Math.max(1, trigger.intervalSec) * 1000;
       const timer = window.setInterval(() => {
-        void this.execute(trigger, false);
+        void this.execute(trigger, false, {});
       }, interval);
       this.timers.set(trigger.id, timer);
     }
@@ -131,7 +136,7 @@ export class BehaviorRuntime {
    * 执行一个触发器：冷却判定 → 串行链 → 逐个步骤。
    * 冷却按触发器维度而不是步骤维度，避免连击礼物重复刷屏。
    */
-  private execute(trigger: BehaviorTrigger, force: boolean): Promise<void> {
+  private execute(trigger: BehaviorTrigger, force: boolean, context: BehaviorStepContext): Promise<void> {
     const now = Date.now();
     const last = this.lastFired.get(trigger.id) ?? 0;
     if (!force && now - last < Math.max(0, trigger.cooldownSec) * 1000) {
@@ -140,15 +145,15 @@ export class BehaviorRuntime {
     this.lastFired.set(trigger.id, now);
     // 所有触发器共用一条串行链：保证「A 的第二步」不会插到「B 的第一步」前面，
     // 也让粒子/字幕/播报的先后顺序与面板里的步骤顺序一致。
-    this.chain = this.chain.then(() => this.runSteps(trigger)).catch(() => undefined);
+    this.chain = this.chain.then(() => this.runSteps(trigger, context)).catch(() => undefined);
     return this.chain;
   }
 
-  private async runSteps(trigger: BehaviorTrigger): Promise<void> {
+  private async runSteps(trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void> {
     for (const step of trigger.steps) {
       const delay = Math.max(0, step.delayMs ?? 0);
       if (delay > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
-      await this.host[step.kind](step, trigger);
+      await this.host[step.kind](step, trigger, context);
     }
   }
 }
