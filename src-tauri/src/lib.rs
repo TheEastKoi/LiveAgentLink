@@ -733,11 +733,17 @@ async fn song_lyrics(songmid: String) -> Result<Vec<songs::LyricLine>, String> {
 async fn song_playlist_load(input: String, state: State<'_, AppState>) -> Result<usize, String> {
     let disstid = state.songs.resolve_disstid(&input).await?;
     let songs = state.songs.fetch_playlist(&disstid).await?;
-    Ok(state.songs.set_playlist(songs))
+    let len = state.songs.set_playlist(songs);
+    // 换歌单时把上一份歌单的连播停掉，否则「播放」会接着放上一份歌单里的那首
+    state.songs.stop_playlist();
+    state.songs.drop_current_if_autoplay();
+    Ok(len)
 }
 
 #[tauri::command]
 fn song_playlist_clear(state: State<'_, AppState>) -> usize {
+    state.songs.stop_playlist();
+    state.songs.drop_current_if_autoplay();
     state.songs.set_playlist(Vec::new())
 }
 
