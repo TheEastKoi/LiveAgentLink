@@ -377,7 +377,6 @@ export interface AssistantConfig {
   songPrefix: string;
   songMinPlaySec: number;
   /** 播放模式：player=本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱 */
-  songMode: "player" | "sing";
   songFullPlay: boolean;
   /** 没人点歌时自动播放歌单 */
   /** 自动播放用的 QQ 音乐歌单 id / 链接 */
@@ -504,7 +503,6 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songEnabled: false,
     songPrefix: "点歌",
     songMinPlaySec: 60,
-    songMode: "player",
     songFullPlay: false,
     songPlaylistId: "",
     songListenKeywords: "点歌,点一首,点首,来一首,来首,放一首,听一首",

@@ -1046,10 +1046,10 @@ onBeforeUnmount(() => {
     <Teleport to="#song-request-slot" defer>
       <div class="assistant-settings-grid">
         <Teleport to="#song-enable-slot" defer><span class="song-enable"><el-switch v-model="config.songEnabled" size="small" /><span>启用</span></span></Teleport>
-        <section class="panel song-settings"><div class="panel-body"><div class="form-block"><label class="form-label">播放模式</label><el-radio-group v-model="config.songMode"><el-radio-button value="player">调用音乐进程</el-radio-button><el-radio-button value="sing">Live2D 演唱</el-radio-button></el-radio-group></div><div class="settings-form">
+        <section class="panel song-settings"><div class="panel-body"><div class="settings-form">
           <label><span class="song-field-name">每首最少播放</span><span class="song-inline"><el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span class="song-unit">秒</span></span></label>
           <label><span class="song-field-name">完整播放</span><el-switch v-model="config.songFullPlay" /></label>
-        </div><p v-if="config.songMode === 'sing'" class="field-help">演唱引擎（地址 / 音调 / 说话人）在「语音与变声」页配置；引擎留空时播原唱只对口型。</p><div class="settings-form">
+        </div><div class="settings-form">
           <label><span class="song-field-name">点歌关键词</span><el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label>
           <label><span class="song-field-name">点唱关键词</span><el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label>
         </div><label class="form-label">QQ 音乐歌单</label><div class="room-input song-playlist-row"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><el-button class="song-playlist-play" :type="playlistPlaying ? 'warning' : 'primary'" @click="togglePlaylistPlayback">{{ playlistPlaying ? "❚❚" : "▶" }}</el-button></div><label class="form-label">测试歌曲</label><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
