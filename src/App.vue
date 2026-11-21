@@ -164,13 +164,6 @@ const linkageDraft = reactive<Live2dLinkage>({
 });
 // 行为运行时直接读编辑中的草稿：面板里改了触发器，点模拟立即按新配置执行
 setBehaviorSettingsSource(() => linkageDraft.behaviors);
-const eventExpressionRows: { key: string; label: string }[] = [
-  { key: "member", label: "观众进场" },
-  { key: "follow", label: "新增关注" },
-  { key: "gift", label: "收到礼物" },
-  { key: "like", label: "观众点赞" },
-  { key: "chat", label: "弹幕聊天" },
-];
 const currentModel = computed<Live2dModelInfo | null>(
   () =>
     live2dStore.state?.models.find(
@@ -719,18 +712,6 @@ const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "subtitle", label: "字幕" },
 ];
 const behaviorEditingId = ref("");
-/** 礼物表演卡片：一键生成「粒子爆发 + 情绪表演」的礼物触发器 */
-const behaviorGift = reactive({
-  gift: "火箭",
-  effect: "confetti",
-  durationMs: 1800,
-  emotion: "excited",
-  expression: "",
-  motion: "",
-  cooldownSec: 8,
-  enabled: true,
-});
-
 function addBehaviorTrigger(kind: TriggerKind): void {
   const trigger = createBehaviorTrigger(kind);
   linkageDraft.behaviors.triggers.push(trigger);
@@ -759,43 +740,6 @@ function removeBehaviorStep(trigger: BehaviorTrigger, stepId: string): void {
 
 function simulateBehavior(trigger: BehaviorTrigger): void {
   void behaviorRuntime().simulate(trigger.id);
-}
-
-function createGiftPerformance(): void {
-  const gift = behaviorGift.gift.trim();
-  if (!gift) {
-    ElMessage.warning("请输入礼物名称");
-    return;
-  }
-  let trigger = linkageDraft.behaviors.triggers.find(
-    (item) => item.kind === "gift" && item.match.split(/[,，、\s]+/).includes(gift),
-  );
-  if (!trigger) {
-    trigger = createBehaviorTrigger("gift");
-    trigger.label = `礼物 · ${gift}`;
-    trigger.match = gift;
-    linkageDraft.behaviors.triggers.push(trigger);
-  }
-  trigger.enabled = behaviorGift.enabled;
-  trigger.cooldownSec = behaviorGift.cooldownSec;
-  trigger.steps = [
-    {
-      ...createBehaviorStep("burst"),
-      effect: behaviorGift.effect,
-      durationMs: behaviorGift.durationMs,
-    },
-    {
-      ...createBehaviorStep("perform"),
-      emotion: behaviorGift.emotion,
-      expression: behaviorGift.expression || null,
-      motion: behaviorGift.motion || null,
-      intensity: 0.85,
-    },
-  ];
-  behaviorEditingId.value = trigger.id;
-  saveLinkage();
-  void behaviorRuntime().simulate(trigger.id);
-  ElMessage.success(`已生成「${gift}」表演并模拟一次`);
 }
 
 function exportBehaviors(): void {
@@ -2266,7 +2210,7 @@ onBeforeUnmount(() => {
               <div>
                 <h2 class="panel-title">直播互动预设</h2>
                 <p class="panel-subtitle">
-                  口型同步、表情调度、AI 拟人与互动触发器都在这里统一配置，修改后自动保存
+                  口型同步、表情调度与互动触发器在这里统一配置，修改后自动保存
                 </p>
               </div>
               <span class="soft-badge">已生效于皮套窗口</span>
@@ -2294,51 +2238,6 @@ onBeforeUnmount(() => {
                   <el-radio-button value="mechanical">机械调度</el-radio-button>
                   <el-radio-button value="ai">AI 全接管</el-radio-button>
                 </el-radio-group>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>AI 回复反应</strong>
-                  <p class="field-help">机械调度下 AI 回复时触发一次映射的表情</p>
-                </div>
-                <el-select
-                  v-model="linkageDraft.aiReplyExpression"
-                  @change="linkagePick(linkageDraft.aiReplyExpression)"
-                  class="linkage-select"
-                  placeholder="表情"
-                  :disabled="!currentModel || linkageDraft.dispatchMode !== 'mechanical'"
-                >
-                  <el-option value="" label="表情 · 不触发" />
-                  <el-option
-                    v-for="name in expressionOptions"
-                    :key="name"
-                    :value="name"
-                    :label="name"
-                  />
-                </el-select>
-              </div>
-              <div
-                v-for="row in eventExpressionRows"
-                :key="row.key"
-                class="linkage-row"
-              >
-                <div>
-                  <strong>{{ row.label }}</strong>
-                </div>
-                <el-select
-                  v-model="linkageDraft.eventExpressions[row.key]"
-                  @change="linkagePick(linkageDraft.eventExpressions[row.key] || '')"
-                  class="linkage-select"
-                  placeholder="表情"
-                  :disabled="!currentModel || linkageDraft.dispatchMode !== 'mechanical'"
-                >
-                  <el-option value="" label="表情 · 不触发" />
-                  <el-option
-                    v-for="name in expressionOptions"
-                    :key="name"
-                    :value="name"
-                    :label="name"
-                  />
-                </el-select>
               </div>
               <div class="linkage-row">
                 <div>
@@ -2384,88 +2283,6 @@ onBeforeUnmount(() => {
                 皮套窗口：无边框 · 透明 · 置顶 · 可拖拽缩放，开关在「皮肤管理」右上角；窗口内右键可锁定位置。
               </p>
 
-              <h3 class="panel-section-title">AI 拟人驱动</h3>
-              <div class="linkage-row">
-                <div>
-                  <strong>启用 AI 拟人</strong>
-                  <p class="field-help">开启后情绪基线与语义动作才会生效；待机生命感可单独开启</p>
-                </div>
-                <el-switch
-                  v-model="linkageDraft.acting.enabled"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>待机生命感</strong>
-                  <p class="field-help">无 AI 计划时仍保持眨眼、扫视、呼吸和头部微漂移</p>
-                </div>
-                <el-switch
-                  v-model="linkageDraft.acting.idleLifeEnabled"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>总强度</strong>
-                  <p class="field-help">所有微表情通道的整体幅度</p>
-                </div>
-                <el-slider
-                  v-model="linkageDraft.acting.intensity"
-                  :min="0"
-                  :max="1"
-                  :step="0.05"
-                  style="width: 180px"
-                  @change="saveLinkage"
-                />
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>通道开关</strong>
-                  <p class="field-help">独立控制眨眼、视线、眉毛、嘴形、头部、身体、呼吸</p>
-                </div>
-                <div class="channel-toggles">
-                  <el-checkbox v-model="linkageDraft.acting.channels.blink" @change="saveLinkage">眨眼</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.gaze" @change="saveLinkage">视线</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.brows" @change="saveLinkage">眉毛</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.mouthForm" @change="saveLinkage">嘴形</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.head" @change="saveLinkage">头部</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.body" @change="saveLinkage">身体</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="saveLinkage">呼吸</el-checkbox>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>情绪演示</strong>
-                  <p class="field-help">点击即可在预览/皮套窗口触发对应情绪基线</p>
-                </div>
-                <div class="demo-chips">
-                  <button
-                    v-for="emo in EMOTION_OPTIONS"
-                    :key="emo.value"
-                    type="button"
-                    class="action-chip"
-                    :disabled="!currentModel"
-                    @click="triggerActingDemo(emo.value, 'none')"
-                  >{{ emo.label }}</button>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>动作演示</strong>
-                  <p class="field-help">触发一次性语义动作</p>
-                </div>
-                <div class="demo-chips">
-                  <button
-                    v-for="gest in GESTURE_OPTIONS"
-                    :key="gest.value"
-                    type="button"
-                    class="action-chip motion"
-                    :disabled="!currentModel"
-                    @click="triggerActingDemo('neutral', gest.value)"
-                  >{{ gest.label }}</button>
-                </div>
-              </div>
               <h3 class="panel-section-title">行为插件</h3>
               <div class="linkage-row">
                 <div>
@@ -2695,86 +2512,99 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
+        </div>
+        <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2 class="panel-title">礼物表演</h2>
+                <h2 class="panel-title">AI 拟人驱动</h2>
                 <p class="panel-subtitle">
-                  一键生成「粒子爆发 + 情绪表演」的礼物触发器，再点模拟预览完整链路
+                  情绪基线、语义动作与待机生命感，修改后自动保存
                 </p>
               </div>
             </div>
             <div class="panel-body">
-              <div class="behavior-grid gift-performance-grid">
-                <label
-                  >礼物名称<el-input v-model="behaviorGift.gift" size="small" placeholder="火箭"
-                /></label>
-                <label
-                  >粒子<el-select v-model="behaviorGift.effect" size="small">
-                    <el-option
-                      v-for="effect in AVATAR_EFFECTS"
-                      :key="effect.id"
-                      :label="effect.label"
-                      :value="effect.id"
-                    />
-                  </el-select>
-                </label>
-                <label
-                  >时长（毫秒）<el-input-number
-                    v-model="behaviorGift.durationMs"
-                    :min="400"
-                    :max="8000"
-                    :step="100"
-                    size="small"
-                /></label>
-                <label
-                  >冷却（秒）<el-input-number
-                    v-model="behaviorGift.cooldownSec"
-                    :min="0"
-                    :max="600"
-                    size="small"
-                /></label>
-                <label
-                  >情绪<el-select v-model="behaviorGift.emotion" size="small">
-                    <el-option v-for="emo in EMOTION_OPTIONS" :key="emo.value" :label="emo.label" :value="emo.value" />
-                  </el-select>
-                </label>
-                <label
-                  >表情<el-select
-                    v-model="behaviorGift.expression"
-                    size="small"
-                    clearable
-                    placeholder="不改变"
-                  >
-                    <el-option
-                      v-for="name in currentModel?.expressions ?? []"
-                      :key="name"
-                      :label="name"
-                      :value="name"
-                    />
-                  </el-select>
-                </label>
-                <label
-                  >动作<el-select v-model="behaviorGift.motion" size="small" clearable placeholder="不改变">
-                    <el-option
-                      v-for="name in currentModel?.motions ?? []"
-                      :key="name"
-                      :label="name"
-                      :value="name"
-                    />
-                  </el-select>
-                </label>
+              <div class="linkage-row">
+                <div>
+                  <strong>启用 AI 拟人</strong>
+                  <p class="field-help">开启后情绪基线与语义动作才会生效；待机生命感可单独开启</p>
+                </div>
+                <el-switch
+                  v-model="linkageDraft.acting.enabled"
+                  @change="saveLinkage"
+                />
               </div>
               <div class="linkage-row">
                 <div>
-                  <strong>生成并模拟</strong>
-                  <p class="field-help">会创建/覆盖同名礼物触发器，并立刻在预览和皮套窗口播一次</p>
+                  <strong>待机生命感</strong>
+                  <p class="field-help">无 AI 计划时仍保持眨眼、扫视、呼吸和头部微漂移</p>
                 </div>
-                <el-button type="primary" @click="createGiftPerformance">生成并模拟</el-button>
+                <el-switch
+                  v-model="linkageDraft.acting.idleLifeEnabled"
+                  @change="saveLinkage"
+                />
               </div>
-              <p class="field-help">
-                提示：真实礼物事件由直播助手接入，模拟事件只在本地演练，不会发到真实公屏。
-              </p>
+              <div class="linkage-row">
+                <div>
+                  <strong>总强度</strong>
+                  <p class="field-help">所有微表情通道的整体幅度</p>
+                </div>
+                <el-slider
+                  v-model="linkageDraft.acting.intensity"
+                  :min="0"
+                  :max="1"
+                  :step="0.05"
+                  style="width: 180px"
+                  @change="saveLinkage"
+                />
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>通道开关</strong>
+                  <p class="field-help">独立控制眨眼、视线、眉毛、嘴形、头部、身体、呼吸</p>
+                </div>
+                <div class="channel-toggles">
+                  <el-checkbox v-model="linkageDraft.acting.channels.blink" @change="saveLinkage">眨眼</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.gaze" @change="saveLinkage">视线</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.brows" @change="saveLinkage">眉毛</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.mouthForm" @change="saveLinkage">嘴形</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.head" @change="saveLinkage">头部</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.body" @change="saveLinkage">身体</el-checkbox>
+                  <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="saveLinkage">呼吸</el-checkbox>
+                </div>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>情绪演示</strong>
+                  <p class="field-help">点击即可在预览/皮套窗口触发对应情绪基线</p>
+                </div>
+                <div class="demo-chips">
+                  <button
+                    v-for="emo in EMOTION_OPTIONS"
+                    :key="emo.value"
+                    type="button"
+                    class="action-chip"
+                    :disabled="!currentModel"
+                    @click="triggerActingDemo(emo.value, 'none')"
+                  >{{ emo.label }}</button>
+                </div>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>动作演示</strong>
+                  <p class="field-help">触发一次性语义动作</p>
+                </div>
+                <div class="demo-chips">
+                  <button
+                    v-for="gest in GESTURE_OPTIONS"
+                    :key="gest.value"
+                    type="button"
+                    class="action-chip motion"
+                    :disabled="!currentModel"
+                    @click="triggerActingDemo('neutral', gest.value)"
+                  >{{ gest.label }}</button>
+                </div>
+              </div>
             </div>
           </section>
         </div>

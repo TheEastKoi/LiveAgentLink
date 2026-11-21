@@ -1558,13 +1558,6 @@ button {
   padding: 10px 12px;
 }
 
-/* 礼物表演：一行铺开的参数卡，避免右侧大面积留白 */
-.interaction-stack .gift-performance-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 10px 16px;
-}
-
 @media (max-width: 980px) {
   .interaction-stack .linkage-row {
     grid-template-columns: minmax(0, 1fr);
