@@ -15,6 +15,13 @@ pub struct Song {
     pub requested_by: String,
     pub requester_id: String,
     pub priority: bool,
+    /// listen = 听原唱；sing = 让 AI 唱
+    #[serde(default = "default_play_mode")]
+    pub play_mode: String,
+}
+
+fn default_play_mode() -> String {
+    "listen".to_owned()
 }
 
 #[cfg(test)]
@@ -31,6 +38,7 @@ impl Song {
             requested_by: nickname.to_owned(),
             requester_id: user_id.to_owned(),
             priority: false,
+            play_mode: "listen".to_owned(),
         }
     }
 }
@@ -394,11 +402,72 @@ impl SongManager {
         })
     }
 
-    pub async fn search_qq(&self, query: &str) -> Result<Song, String> {
-        let query = query.trim();
-        if query.is_empty() {
+    /// 返回按匹配度排序的候选（最多 5 首），用于重试与「猜你想点」提示。
+    pub async fn search_candidates(
+        &self,
+        title: &str,
+        artist: Option<&str>,
+    ) -> Result<Vec<Song>, String> {
+        let title = title.trim();
+        if title.is_empty() {
             return Err("歌名不能为空".to_owned());
         }
+        let artist = artist.map(str::trim).filter(|value| !value.is_empty());
+        let mut queries: Vec<String> = Vec::new();
+        if let Some(artist) = artist {
+            queries.push(format!("{artist} {title}"));
+        }
+        queries.push(title.to_owned());
+        if let Some(artist) = artist {
+            queries.push(format!("{title} {artist}"));
+        }
+        queries.dedup();
+
+        let mut scored: Vec<(Song, f64)> = Vec::new();
+        for query in &queries {
+            for item in self.fetch_song_list(query).await? {
+                let song = song_from_item(&item);
+                if song.title.is_empty() {
+                    continue;
+                }
+                let mut score = song_match_score(query, &song.title, &song.artist);
+                if let Some(artist) = artist {
+                    let candidate = normalize(&song.artist);
+                    if candidate.contains(&normalize(artist)) {
+                        score += 0.2;
+                    } else {
+                        score -= 0.15;
+                    }
+                }
+                scored.push((song, score));
+            }
+        }
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.dedup_by(|left, right| {
+            if !left.0.id.is_empty() && !right.0.id.is_empty() {
+                left.0.id == right.0.id
+            } else {
+                same_song(&left.0, &right.0)
+            }
+        });
+        let best = scored.first().map(|(_, score)| *score).unwrap_or(0.0);
+        if best < 0.45 {
+            return Err("QQ 音乐没有搜到这首歌".to_owned());
+        }
+        Ok(scored
+            .into_iter()
+            .filter(|(_, score)| *score >= 0.45)
+            .map(|(song, _)| song)
+            .take(5)
+            .collect())
+    }
+
+    async fn fetch_song_list(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
         let response = self
             .http
             .get("https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp")
@@ -411,88 +480,11 @@ impl SongManager {
             return Err(format!("QQ 音乐搜索返回 {}", response.status()));
         }
         let data: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
-        let list = data
+        Ok(data
             .pointer("/data/song/list")
             .and_then(serde_json::Value::as_array)
             .cloned()
-            .unwrap_or_default();
-        // 取候选里最像的一首：QQ 的搜索是模糊匹配，直接拿第一条常常会播到不相干的歌
-        let mut best: Option<(serde_json::Value, f64)> = None;
-        for candidate in list {
-            let title = decode_entities(
-                candidate
-                    .get("songname")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            );
-            let artist = candidate
-                .get("singer")
-                .and_then(serde_json::Value::as_array)
-                .map(|singers| {
-                    singers
-                        .iter()
-                        .filter_map(|singer| singer.get("name")?.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                })
-                .unwrap_or_default();
-            let score = song_match_score(query, &title, &artist);
-            if best.as_ref().is_none_or(|(_, best)| score > *best) {
-                best = Some((candidate, score));
-            }
-        }
-        let (item, score) = best.ok_or_else(|| "QQ 音乐没有搜到这首歌".to_owned())?;
-        // 分数太低说明只是「带了几个字」的无关结果，宁可当没搜到
-        if score < 0.45 {
-            return Err("QQ 音乐没有搜到这首歌".to_owned());
-        }
-        Ok(Song {
-            id: item
-                .get("songid")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or_default()
-                .to_string(),
-            songmid: item
-                .get("songmid")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            title: decode_entities(
-                item.get("songname")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ),
-            artist: item
-                .get("singer")
-                .and_then(serde_json::Value::as_array)
-                .map(|singers| {
-                    singers
-                        .iter()
-                        .filter_map(|singer| singer.get("name")?.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                })
-                .filter(|artist| !artist.is_empty())
-                .unwrap_or_else(|| "未知歌手".to_owned()),
-            duration_ms: item
-                .get("interval")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_default()
-                * 1000,
-            cover: item
-                .get("albummid")
-                .and_then(serde_json::Value::as_str)
-                .map(|id| format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg"))
-                .unwrap_or_default(),
-            web_url: item
-                .get("songmid")
-                .and_then(serde_json::Value::as_str)
-                .map(|id| format!("https://y.qq.com/n/ryqq/songDetail/{id}"))
-                .unwrap_or_else(|| "https://y.qq.com/".to_owned()),
-            requested_by: String::new(),
-            requester_id: String::new(),
-            priority: false,
-        })
+            .unwrap_or_default())
     }
 
     pub fn add_song(&self, mut song: Song, now: i64) -> Result<SongSnapshot, String> {
@@ -533,10 +525,19 @@ impl SongManager {
         Ok(snapshot(&state, now))
     }
 
-    pub fn tick(&self, now: i64) -> bool {
+    pub fn tick(&self, now: i64, min_play_sec: u64, full_play: bool) -> bool {
         let mut state = self.state.lock().expect("song lock poisoned");
         let finished = state.current.as_ref().is_some_and(|song| {
-            song.duration_ms > 0 && now - state.started_at >= song.duration_ms as i64
+            if song.duration_ms == 0 {
+                return false;
+            }
+            // 完整播放：等唱/放完；否则到「每首最少播放」时间就切歌
+            let limit = if full_play {
+                song.duration_ms as i64
+            } else {
+                (min_play_sec as i64 * 1000).clamp(15_000, song.duration_ms as i64)
+            };
+            now - state.started_at >= limit
         });
         if !finished {
             return false;
@@ -600,6 +601,58 @@ mod lyric_tests {
             .windows(2)
             .all(|pair| pair[0].time_ms <= pair[1].time_ms));
         assert!(!lines[0].text.is_empty());
+    }
+}
+
+
+fn song_from_item(item: &serde_json::Value) -> Song {
+    Song {
+        id: item
+            .get("songid")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default()
+            .to_string(),
+        songmid: item
+            .get("songmid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        title: decode_entities(
+            item.get("songname")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        ),
+        artist: item
+            .get("singer")
+            .and_then(serde_json::Value::as_array)
+            .map(|singers| {
+                singers
+                    .iter()
+                    .filter_map(|singer| singer.get("name")?.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .filter(|artist| !artist.is_empty())
+            .unwrap_or_else(|| "未知歌手".to_owned()),
+        duration_ms: item
+            .get("interval")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default()
+            * 1000,
+        cover: item
+            .get("albummid")
+            .and_then(serde_json::Value::as_str)
+            .map(|id| format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{id}.jpg"))
+            .unwrap_or_default(),
+        web_url: item
+            .get("songmid")
+            .and_then(serde_json::Value::as_str)
+            .map(|id| format!("https://y.qq.com/n/ryqq/songDetail/{id}"))
+            .unwrap_or_else(|| "https://y.qq.com/".to_owned()),
+        requested_by: String::new(),
+        requester_id: String::new(),
+        priority: false,
+        play_mode: default_play_mode(),
     }
 }
 

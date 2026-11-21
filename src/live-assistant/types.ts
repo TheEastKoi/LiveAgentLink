@@ -378,6 +378,7 @@ export interface AssistantConfig {
   songMinPlaySec: number;
   /** 播放模式：player=本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱 */
   songMode: "player" | "sing";
+  songFullPlay: boolean;
   /** 演唱引擎地址（Applio/RVC 适配层，兼容原 so-vits-svc 协议），留空则播原唱只对口型 */
   svcBaseUrl: string;
   /** 演唱说话人 */
@@ -498,6 +499,7 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songPrefix: "点歌",
     songMinPlaySec: 60,
     songMode: "player",
+    songFullPlay: false,
     svcBaseUrl: "",
     svcSpk: "",
     svcPitch: 0,

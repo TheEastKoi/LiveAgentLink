@@ -2410,6 +2410,12 @@ onBeforeUnmount(() => {
                           </template>
                           <template v-else-if="step.kind === 'song'">
                             <label class="behavior-text"
+                              >方式<el-select
+                                v-model="step.songMode"
+                                size="small"
+                                @change="saveLinkage"
+                              ><el-option label="自动（按弹幕判断）" value="" /><el-option label="听原唱" value="listen" /><el-option label="让 AI 唱" value="sing" /></el-select></label>
+                            <label class="behavior-text"
                               >歌名（留空则取弹幕里关键词之后的内容，如「点歌 晴天」→ 晴天）<el-input
                                 v-model="step.songName"
                                 size="small"

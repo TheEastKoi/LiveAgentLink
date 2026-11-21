@@ -133,8 +133,13 @@ export const api = {
     invoke<AudiencePage>("list_audience_page", params),
   removeAudience: (userIds: string[]) => invoke<number>("remove_audience", { userIds }),
   clearAudience: () => invoke<void>("clear_audience"),
-  requestSong: (query: string, userId: string, nickname: string) =>
-    invoke<SongSnapshot>("request_song", { query, userId, nickname }),
+  requestSong: (
+    query: string,
+    userId: string,
+    nickname: string,
+    mode?: "listen" | "sing",
+  ) => invoke<SongSnapshot>("request_song", { query, userId, nickname, mode }),
+  songSuggest: (query: string) => invoke<string[]>("song_suggest", { query }),
   skipSong: () => invoke<SongSnapshot>("skip_song"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
   songLyrics: (songmid: string) => invoke<LyricLine[]>("song_lyrics", { songmid }),

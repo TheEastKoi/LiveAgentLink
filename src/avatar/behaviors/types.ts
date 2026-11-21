@@ -34,6 +34,7 @@ export interface BehaviorStep {
   durationMs?: number;
   /** song：固定歌名；留空时从命中消息里取关键词之后的剩余内容 */
   songName?: string;
+  songMode?: "listen" | "sing";
   /** 该步骤相对上一步的延迟毫秒 */
   delayMs?: number;
 }

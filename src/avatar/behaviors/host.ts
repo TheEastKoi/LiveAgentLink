@@ -97,11 +97,13 @@ export function createBehaviorHost(): BehaviorHost {
         return;
       }
       const userName = context.userName?.trim() || "观众";
+      const mode = step.songMode === "sing" ? "sing" : step.songMode === "listen" ? "listen" : undefined;
       try {
         const snapshot = await api.requestSong(
           query.slice(0, 100),
           context.userId || "local-host",
           userName,
+          mode,
         );
         // add_song 只在队列为空时立刻开播，此时新歌在 current；否则追加在队尾
         const position = snapshot.queue.length;
@@ -121,9 +123,23 @@ export function createBehaviorHost(): BehaviorHost {
             avatar: false,
           },
         });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        await pushSubtitle(`点歌失败：${message}`, "ai");
+      } catch {
+        // 搜不到时别只说「失败」：让 AI 报出可能想点的歌，观众可以照着再点一次
+        const suggestions = await api.songSuggest(query).catch(() => []);
+        const text =
+          suggestions.length > 0
+            ? `没找到「${query}」，要不要试试：${suggestions.join("、")}？`
+            : `没找到「${query}」，换个歌名再说一次吧。`;
+        await api.enqueueHostMessage({
+          text,
+          insertMode: "next",
+          outputPolicy: {
+            publicScreen: assistantConfig.aiPublicScreenEnabled,
+            subtitle: true,
+            tts: assistantConfig.aiTtsEnabled,
+            avatar: false,
+          },
+        });
       }
     },
   };

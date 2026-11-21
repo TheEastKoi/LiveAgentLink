@@ -12,6 +12,7 @@ mod mock;
 mod news;
 mod protocol;
 mod reply_queue;
+mod song_intent;
 mod songs;
 mod storage;
 mod topics;
@@ -631,17 +632,71 @@ async fn request_song(
     query: String,
     user_id: String,
     nickname: String,
+    mode: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<SongSnapshot, String> {
-    let mut song = state.songs.search_qq(&query).await?;
-    song.requester_id = user_id;
-    song.requested_by = nickname;
-    let snapshot = state.songs.add_song(song, now_ms())?;
-    if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
-        start_song_playback(&app, state.inner(), &snapshot)?;
+    let intent = song_intent::parse_song_intent(&query);
+    let mode = mode
+        .as_deref()
+        .and_then(song_intent::SongMode::parse)
+        .or_else(|| intent.as_ref().map(|intent| intent.mode))
+        .unwrap_or(song_intent::SongMode::Listen);
+    let (title, artist) = match &intent {
+        Some(intent) => (intent.title.clone(), intent.artist.clone()),
+        None => (query.trim().to_owned(), None),
+    };
+    let candidates = state
+        .songs
+        .search_candidates(&title, artist.as_deref())
+        .await?;
+    let mut last_error = String::new();
+    for mut song in candidates {
+        // 听原唱时对时长做一次体检，避免点到相声/说书这类长音频
+        if mode == song_intent::SongMode::Listen
+            && (song.duration_ms < 30_000 || song.duration_ms > 900_000)
+        {
+            last_error = format!("「{}」的音源时长异常", song.title);
+            continue;
+        }
+        song.play_mode = mode.as_str().to_owned();
+        song.requester_id = user_id.clone();
+        song.requested_by = nickname.clone();
+        match state.songs.add_song(song, now_ms()) {
+            Ok(snapshot) => {
+                if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
+                    start_song_playback(&app, state.inner(), &snapshot)?;
+                }
+                return Ok(snapshot);
+            }
+            Err(error) => last_error = error,
+        }
     }
-    Ok(snapshot)
+    Err(if last_error.is_empty() {
+        "没找到合适的音源，换首歌试试".to_owned()
+    } else {
+        last_error
+    })
+}
+
+/// 搜不到歌时给 AI 播报用的候选：「歌名 - 歌手」，最多 3 条。
+#[tauri::command]
+async fn song_suggest(query: String, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let intent = song_intent::parse_song_intent(&query);
+    let (title, artist) = match &intent {
+        Some(intent) => (intent.title.clone(), intent.artist.clone()),
+        None => (query.trim().to_owned(), None),
+    };
+    let songs = state
+        .songs
+        .search_candidates(&title, artist.as_deref())
+        .await
+        .unwrap_or_default();
+    Ok(songs
+        .into_iter()
+        .take(3)
+        .map(|song| format!("{} - {}", song.title, song.artist))
+        .collect())
 }
 
 #[tauri::command]
@@ -674,7 +729,7 @@ fn start_song_playback(
     let Some(current) = &snapshot.current else {
         return Ok(());
     };
-    if state.assistant.config().song_mode == "sing" {
+    if current.play_mode == "sing" {
         let _ = app.emit(
             "assistant-sing-song",
             serde_json::json!({
@@ -1124,7 +1179,11 @@ async fn tick_assistant(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
-    if state.songs.tick(now_ms()) {
+    let song_config = state.assistant.config();
+    if state
+        .songs
+        .tick(now_ms(), song_config.song_min_play_sec, song_config.song_full_play)
+    {
         start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
     }
     let config = state.assistant.config();
@@ -2432,6 +2491,7 @@ pub fn run() {
             remove_audience,
             clear_audience,
             request_song,
+            song_suggest,
             skip_song,
             song_snapshot,
             song_lyrics,
