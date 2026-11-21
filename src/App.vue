@@ -2470,38 +2470,44 @@ onBeforeUnmount(() => {
                   <strong>AI 表演允许清单</strong>
                 </div>
                 <div class="ai-allow-selects">
-                  <el-select
-                    v-model="aiAllowDraft.expressions"
-                    multiple
-                    collapse-tags
-                    class="linkage-select"
-                    placeholder="允许的表情"
-                    :disabled="!currentModel"
-                    @change="saveAiAllow"
-                  >
-                    <el-option
-                      v-for="name in expressionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
-                  <el-select
-                    v-model="aiAllowDraft.motions"
-                    multiple
-                    collapse-tags
-                    class="linkage-select"
-                    placeholder="允许的动作"
-                    :disabled="!currentModel"
-                    @change="saveAiAllow"
-                  >
-                    <el-option
-                      v-for="name in motionOptions"
-                      :key="name"
-                      :value="name"
-                      :label="name"
-                    />
-                  </el-select>
+                  <label class="ai-allow-field">
+                    <span>表情</span>
+                    <el-select
+                      v-model="aiAllowDraft.expressions"
+                      multiple
+                      collapse-tags
+                      class="linkage-select"
+                      placeholder="允许的表情"
+                      :disabled="!currentModel"
+                      @change="saveAiAllow"
+                    >
+                      <el-option
+                        v-for="name in expressionOptions"
+                        :key="name"
+                        :value="name"
+                        :label="name"
+                      />
+                    </el-select>
+                  </label>
+                  <label class="ai-allow-field">
+                    <span>行为</span>
+                    <el-select
+                      v-model="aiAllowDraft.motions"
+                      multiple
+                      collapse-tags
+                      class="linkage-select"
+                      placeholder="允许的动作"
+                      :disabled="!currentModel"
+                      @change="saveAiAllow"
+                    >
+                      <el-option
+                        v-for="name in motionOptions"
+                        :key="name"
+                        :value="name"
+                        :label="name"
+                      />
+                    </el-select>
+                  </label>
                 </div>
               </div>
               <div class="linkage-row">

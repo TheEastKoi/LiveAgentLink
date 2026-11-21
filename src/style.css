@@ -2379,9 +2379,23 @@ button {
 /* AI 语义表演允许清单（App.vue Live2D 联动区） */
 .ai-allow-selects {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
   min-width: 220px;
+}
+
+.ai-allow-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-allow-field > span {
+  color: #6b7690;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 /* 话题预设配置（AI 互动页） */
