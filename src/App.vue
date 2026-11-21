@@ -698,12 +698,13 @@ const GESTURE_OPTIONS = [
   { value: "lowerHead", label: "低头" },
   { value: "lookThinking", label: "思考" },
 ];
-const BEHAVIOR_KINDS: { kind: TriggerKind; label: string }[] = [
-  { kind: "gift", label: "礼物" },
-  { kind: "keyword", label: "弹幕关键词" },
-  { kind: "enter", label: "观众进场" },
-  { kind: "follow", label: "新增关注" },
-  { kind: "timer", label: "定时" },
+const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: string }[] = [
+  { kind: "gift", label: "礼物", hint: "观众送出匹配的礼物时触发" },
+  { kind: "keyword", label: "弹幕关键词", hint: "弹幕包含匹配的关键词时触发" },
+  { kind: "enter", label: "观众进场", hint: "观众进入直播间时触发" },
+  { kind: "follow", label: "新增关注", hint: "有人新增关注时触发" },
+  { kind: "song", label: "弹幕点歌", hint: "点歌开关与播放队列；触发器里加「点歌」步骤即可点歌" },
+  { kind: "timer", label: "定时", hint: "按固定秒数间隔循环触发" },
 ];
 const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "perform", label: "表演" },
@@ -711,13 +712,40 @@ const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "subtitle", label: "字幕" },
   { kind: "song", label: "点歌" },
 ];
+const activeBehaviorCategory = ref<TriggerKind | "song">("gift");
 const behaviorEditingId = ref("");
-/** 右侧编排区展示的触发器：随左侧竖向 tab 切换 */
+/** 右侧展开编辑的触发器：点「编辑」向下展开 */
 const editingTrigger = computed(
   () => linkageDraft.behaviors.triggers.find((item) => item.id === behaviorEditingId.value) ?? null,
 );
+/** 当前分类下的触发器列表 */
+const activeTriggers = computed(() =>
+  activeBehaviorCategory.value === "song"
+    ? []
+    : linkageDraft.behaviors.triggers.filter((item) => item.kind === activeBehaviorCategory.value),
+);
+const activeBehaviorMeta = computed(
+  () => BEHAVIOR_CATEGORIES.find((item) => item.kind === activeBehaviorCategory.value) ?? BEHAVIOR_CATEGORIES[0],
+);
+const activeBehaviorLabel = computed(() => activeBehaviorMeta.value.label);
+const activeBehaviorHint = computed(() => activeBehaviorMeta.value.hint);
+
+function behaviorCountOf(kind: TriggerKind | "song"): number {
+  if (kind === "song") return 0;
+  return linkageDraft.behaviors.triggers.filter((item) => item.kind === kind).length;
+}
+
+function selectBehaviorCategory(kind: TriggerKind | "song"): void {
+  activeBehaviorCategory.value = kind;
+  behaviorEditingId.value = "";
+}
+
+function toggleBehaviorEditor(trigger: BehaviorTrigger): void {
+  behaviorEditingId.value = behaviorEditingId.value === trigger.id ? "" : trigger.id;
+}
 function addBehaviorTrigger(kind: TriggerKind): void {
   const trigger = createBehaviorTrigger(kind);
+  activeBehaviorCategory.value = kind;
   linkageDraft.behaviors.triggers.push(trigger);
   behaviorEditingId.value = trigger.id;
   saveLinkage();
@@ -2224,216 +2252,226 @@ onBeforeUnmount(() => {
               </div>
               <div class="behavior-workspace">
                 <aside class="behavior-rail">
-                  <div class="demo-chips behavior-rail-add">
-                    <button
-                      v-for="item in BEHAVIOR_KINDS"
-                      :key="item.kind"
-                      type="button"
-                      class="action-chip"
-                      @click="addBehaviorTrigger(item.kind)"
-                    >+ {{ item.label }}</button>
-                  </div>
-                  <div class="behavior-list">
-                    <p v-if="!linkageDraft.behaviors.triggers.length" class="behavior-empty">
-                      还没有触发器，点上面的按钮新建。
-                    </p>
-                    <button
-                      v-for="trigger in linkageDraft.behaviors.triggers"
-                      :key="trigger.id"
-                      type="button"
-                      class="behavior-tab"
-                      :class="{ active: behaviorEditingId === trigger.id, off: !trigger.enabled }"
-                      @click="behaviorEditingId = trigger.id"
-                    >
-                      <span class="behavior-tab-title">{{ trigger.label || TRIGGER_LABELS[trigger.kind] }}</span>
-                      <span class="behavior-tab-meta">
-                        <span class="soft-badge">{{ TRIGGER_LABELS[trigger.kind] }}</span>
-                        <span class="behavior-tab-match">{{
-                          trigger.kind === "timer" ? `每 ${trigger.intervalSec}s` : trigger.match || "未设置匹配"
-                        }}</span>
-                      </span>
-                    </button>
-                  </div>
+                  <button
+                    v-for="cat in BEHAVIOR_CATEGORIES"
+                    :key="cat.kind"
+                    type="button"
+                    class="behavior-cat"
+                    :class="{ active: activeBehaviorCategory === cat.kind }"
+                    @click="selectBehaviorCategory(cat.kind)"
+                  >
+                    <span class="behavior-cat-label">{{ cat.label }}</span>
+                    <span v-if="cat.kind !== 'song'" class="behavior-cat-count">{{ behaviorCountOf(cat.kind) }}</span>
+                  </button>
                 </aside>
                 <section class="behavior-detail">
-                  <p v-if="!editingTrigger" class="behavior-empty">从左侧选择一个触发器，或先新建一个。</p>
-                  <template v-else>
-                    <div class="behavior-detail-head">
-                      <div class="behavior-title">
-                        <strong>{{ editingTrigger.label || TRIGGER_LABELS[editingTrigger.kind] }}</strong>
-                        <span class="soft-badge">{{ TRIGGER_LABELS[editingTrigger.kind] }}</span>
-                      </div>
-                      <div class="behavior-actions">
-                        <el-checkbox v-model="editingTrigger.enabled" @change="saveLinkage">启用</el-checkbox>
-                        <el-button size="small" text @click="simulateBehavior(editingTrigger)">模拟</el-button>
-                        <el-button size="small" text type="danger" @click="removeBehaviorTrigger(editingTrigger.id)">删除</el-button>
-                      </div>
+                  <div class="behavior-detail-head">
+                    <div class="behavior-title">
+                      <strong>{{ activeBehaviorLabel }}</strong>
+                      <span class="behavior-title-hint">{{ activeBehaviorHint }}</span>
                     </div>
-                    <div class="behavior-editor">
-                    <div class="behavior-grid">
-                      <label>名称<el-input v-model="editingTrigger.label" size="small" @change="saveLinkage" /></label>
-                      <label v-if="editingTrigger.kind !== 'timer'"
-                        >匹配<el-input
-                          v-model="editingTrigger.match"
-                          size="small"
-                          :placeholder="editingTrigger.kind === 'gift' ? '火箭,火箭筒*' : '关键词，逗号分隔'"
-                          @change="saveLinkage"
-                      /></label>
-                      <label v-else
-                        >间隔（秒）<el-input-number
-                          v-model="editingTrigger.intervalSec"
-                          :min="1"
-                          :max="86400"
-                          size="small"
-                          @change="saveLinkage"
-                      /></label>
-                      <label
-                        >冷却（秒）<el-input-number
-                          v-model="editingTrigger.cooldownSec"
-                          :min="0"
-                          :max="600"
-                          size="small"
-                          @change="saveLinkage"
-                      /></label>
-                    </div>
-                    <div class="behavior-steps">
-                      <div v-for="step in editingTrigger.steps" :key="step.id" class="behavior-step">
-                        <div class="behavior-step-head">
-                          <el-select v-model="step.kind" size="small" style="width: 96px" @change="saveLinkage">
-                            <el-option
-                              v-for="item in BEHAVIOR_STEP_KINDS"
-                              :key="item.kind"
-                              :label="item.label"
-                              :value="item.kind"
-                            />
-                          </el-select>
-                          <el-button size="small" text type="danger" @click="removeBehaviorStep(editingTrigger, step.id)"
-                            >移除</el-button
-                          >
+                    <el-button
+                      v-if="activeBehaviorCategory !== 'song'"
+                      size="small"
+                      type="primary"
+                      plain
+                      @click="addBehaviorTrigger(activeBehaviorCategory)"
+                    >+ 新建{{ activeBehaviorLabel }}</el-button>
+                  </div>
+                  <!-- 弹幕点歌：配置与队列由 LiveAssistant Teleport 进来 -->
+                  <div v-show="activeBehaviorCategory === 'song'" id="song-request-slot" class="song-request-slot"></div>
+                  <template v-if="activeBehaviorCategory !== 'song'">
+                    <p v-if="!activeTriggers.length" class="behavior-empty">
+                      还没有{{ activeBehaviorLabel }}触发器，点右上角新建一个。
+                    </p>
+                    <div v-for="trigger in activeTriggers" :key="trigger.id" class="behavior-item">
+                      <div class="behavior-row">
+                        <div class="behavior-head">
+                          <div class="behavior-title">
+                            <strong>{{ trigger.label || trigger.match || TRIGGER_LABELS[trigger.kind] }}</strong>
+                          </div>
+                          <span class="behavior-tab-match">{{
+                            trigger.kind === "timer"
+                              ? `每 ${trigger.intervalSec}s 触发`
+                              : `冷却 ${trigger.cooldownSec}s`
+                          }}</span>
                         </div>
-                        <template v-if="step.kind === 'perform'">
-                          <div class="behavior-grid">
-                            <label
-                              >情绪<el-select v-model="step.emotion" size="small" @change="saveLinkage">
-                                <el-option v-for="emo in EMOTION_OPTIONS" :key="emo.value" :label="emo.label" :value="emo.value" />
-                              </el-select>
-                            </label>
-                            <label
-                              >表情<el-select
-                                v-model="step.expression"
-                                size="small"
-                                clearable
-                                placeholder="不改变"
-                                @change="saveLinkage"
-                              >
-                                <el-option
-                                  v-for="name in currentModel?.expressions ?? []"
-                                  :key="name"
-                                  :label="name"
-                                  :value="name"
-                                />
-                              </el-select>
-                            </label>
-                            <label
-                              >动作<el-select
-                                v-model="step.motion"
-                                size="small"
-                                clearable
-                                placeholder="不改变"
-                                @change="saveLinkage"
-                              >
-                                <el-option
-                                  v-for="name in currentModel?.motions ?? []"
-                                  :key="name"
-                                  :label="name"
-                                  :value="name"
-                                />
-                              </el-select>
-                            </label>
-                            <label
-                              >强度<el-slider
-                                v-model="step.intensity"
-                                :min="0"
-                                :max="1"
-                                :step="0.05"
-                                style="width: 120px"
-                                @change="saveLinkage"
-                            /></label>
-                          </div>
-                          <label class="behavior-text"
-                            >播报文本（可选，留空则只做表演）<el-input
-                              v-model="step.text"
-                              size="small"
-                              placeholder="例如：感谢老板的火箭！"
-                              @change="saveLinkage"
-                          /></label>
-                        </template>
-                        <template v-else-if="step.kind === 'burst'">
-                          <div class="behavior-grid">
-                            <label
-                              >粒子<el-select v-model="step.effect" size="small" @change="saveLinkage">
-                                <el-option
-                                  v-for="effect in AVATAR_EFFECTS"
-                                  :key="effect.id"
-                                  :label="effect.label"
-                                  :value="effect.id"
-                                />
-                              </el-select>
-                            </label>
-                            <label
-                              >时长（毫秒）<el-input-number
-                                v-model="step.durationMs"
-                                :min="400"
-                                :max="8000"
-                                :step="100"
-                                size="small"
-                                @change="saveLinkage"
-                            /></label>
-                          </div>
-                        </template>
-                        <template v-else-if="step.kind === 'song'">
-                          <label class="behavior-text"
-                            >歌名（留空则取弹幕里关键词之后的内容，如「点歌 晴天」→ 晴天）<el-input
-                              v-model="step.songName"
-                              size="small"
-                              placeholder="留空表示从弹幕解析"
-                              @change="saveLinkage"
-                          /></label>
-                        </template>
-                        <template v-else>
-                          <label class="behavior-text"
-                            >字幕文本<el-input
-                              v-model="step.text"
-                              size="small"
-                              placeholder="例如：感谢老板的礼物！"
-                              @change="saveLinkage"
-                          /></label>
-                        </template>
-                        <label class="behavior-delay"
-                          >延迟（毫秒）<el-input-number
-                            v-model="step.delayMs"
+                        <div class="behavior-actions">
+                          <el-checkbox v-model="trigger.enabled" @change="saveLinkage">启用</el-checkbox>
+                          <el-button size="small" text @click="toggleBehaviorEditor(trigger)">
+                            {{ behaviorEditingId === trigger.id ? "收起" : "编辑" }}
+                          </el-button>
+                          <el-button size="small" text @click="simulateBehavior(trigger)">模拟</el-button>
+                          <el-button size="small" text type="danger" @click="removeBehaviorTrigger(trigger.id)">删除</el-button>
+                        </div>
+                      </div>
+                      <div v-if="editingTrigger && editingTrigger.id === trigger.id" class="behavior-editor">
+                      <div class="behavior-grid">
+                        <label>名称<el-input v-model="editingTrigger.label" size="small" @change="saveLinkage" /></label>
+                        <label v-if="editingTrigger.kind !== 'timer'"
+                          >匹配<el-input
+                            v-model="editingTrigger.match"
+                            size="small"
+                            :placeholder="editingTrigger.kind === 'gift' ? '火箭,火箭筒*' : '关键词，逗号分隔'"
+                            @change="saveLinkage"
+                        /></label>
+                        <label v-else
+                          >间隔（秒）<el-input-number
+                            v-model="editingTrigger.intervalSec"
+                            :min="1"
+                            :max="86400"
+                            size="small"
+                            @change="saveLinkage"
+                        /></label>
+                        <label
+                          >冷却（秒）<el-input-number
+                            v-model="editingTrigger.cooldownSec"
                             :min="0"
-                            :max="10000"
-                            :step="100"
+                            :max="600"
                             size="small"
                             @change="saveLinkage"
                         /></label>
                       </div>
-                      <div class="demo-chips">
-                        <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'perform')">
-                          + 表演
-                        </button>
-                        <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'burst')">
-                          + 粒子
-                        </button>
-                        <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'subtitle')">
-                          + 字幕
-                        </button>
-                        <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'song')">
-                          + 点歌
-                        </button>
+                      <div class="behavior-steps">
+                        <div v-for="step in editingTrigger.steps" :key="step.id" class="behavior-step">
+                          <div class="behavior-step-head">
+                            <el-select v-model="step.kind" size="small" style="width: 96px" @change="saveLinkage">
+                              <el-option
+                                v-for="item in BEHAVIOR_STEP_KINDS"
+                                :key="item.kind"
+                                :label="item.label"
+                                :value="item.kind"
+                              />
+                            </el-select>
+                            <el-button size="small" text type="danger" @click="removeBehaviorStep(editingTrigger, step.id)"
+                              >移除</el-button
+                            >
+                          </div>
+                          <template v-if="step.kind === 'perform'">
+                            <div class="behavior-grid">
+                              <label
+                                >情绪<el-select v-model="step.emotion" size="small" @change="saveLinkage">
+                                  <el-option v-for="emo in EMOTION_OPTIONS" :key="emo.value" :label="emo.label" :value="emo.value" />
+                                </el-select>
+                              </label>
+                              <label
+                                >表情<el-select
+                                  v-model="step.expression"
+                                  size="small"
+                                  clearable
+                                  placeholder="不改变"
+                                  @change="saveLinkage"
+                                >
+                                  <el-option
+                                    v-for="name in currentModel?.expressions ?? []"
+                                    :key="name"
+                                    :label="name"
+                                    :value="name"
+                                  />
+                                </el-select>
+                              </label>
+                              <label
+                                >动作<el-select
+                                  v-model="step.motion"
+                                  size="small"
+                                  clearable
+                                  placeholder="不改变"
+                                  @change="saveLinkage"
+                                >
+                                  <el-option
+                                    v-for="name in currentModel?.motions ?? []"
+                                    :key="name"
+                                    :label="name"
+                                    :value="name"
+                                  />
+                                </el-select>
+                              </label>
+                              <label
+                                >强度<el-slider
+                                  v-model="step.intensity"
+                                  :min="0"
+                                  :max="1"
+                                  :step="0.05"
+                                  style="width: 120px"
+                                  @change="saveLinkage"
+                              /></label>
+                            </div>
+                            <label class="behavior-text"
+                              >播报文本（可选，留空则只做表演）<el-input
+                                v-model="step.text"
+                                size="small"
+                                placeholder="例如：感谢老板的火箭！"
+                                @change="saveLinkage"
+                            /></label>
+                          </template>
+                          <template v-else-if="step.kind === 'burst'">
+                            <div class="behavior-grid">
+                              <label
+                                >粒子<el-select v-model="step.effect" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="effect in AVATAR_EFFECTS"
+                                    :key="effect.id"
+                                    :label="effect.label"
+                                    :value="effect.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label
+                                >时长（毫秒）<el-input-number
+                                  v-model="step.durationMs"
+                                  :min="400"
+                                  :max="8000"
+                                  :step="100"
+                                  size="small"
+                                  @change="saveLinkage"
+                              /></label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'song'">
+                            <label class="behavior-text"
+                              >歌名（留空则取弹幕里关键词之后的内容，如「点歌 晴天」→ 晴天）<el-input
+                                v-model="step.songName"
+                                size="small"
+                                placeholder="留空表示从弹幕解析"
+                                @change="saveLinkage"
+                            /></label>
+                          </template>
+                          <template v-else>
+                            <label class="behavior-text"
+                              >字幕文本<el-input
+                                v-model="step.text"
+                                size="small"
+                                placeholder="例如：感谢老板的礼物！"
+                                @change="saveLinkage"
+                            /></label>
+                          </template>
+                          <label class="behavior-delay"
+                            >延迟（毫秒）<el-input-number
+                              v-model="step.delayMs"
+                              :min="0"
+                              :max="10000"
+                              :step="100"
+                              size="small"
+                              @change="saveLinkage"
+                          /></label>
+                        </div>
+                        <div class="demo-chips">
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'perform')">
+                            + 表演
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'burst')">
+                            + 粒子
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'subtitle')">
+                            + 字幕
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'song')">
+                            + 点歌
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    
+                      </div>
                     </div>
                   </template>
                 </section>

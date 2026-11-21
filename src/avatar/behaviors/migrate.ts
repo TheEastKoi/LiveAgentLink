@@ -26,7 +26,7 @@ export function migrateGiftMappings(decorations: AvatarDecoration[]): BehaviorTr
       let trigger = byGift.get(gift.toLowerCase());
       if (!trigger) {
         trigger = createBehaviorTrigger("gift");
-        trigger.label = `礼物 · ${gift}`;
+        trigger.label = gift;
         trigger.match = gift;
         trigger.steps = [];
         byGift.set(gift.toLowerCase(), trigger);
