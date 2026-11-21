@@ -351,6 +351,8 @@ pub struct AssistantConfig {
     pub song_prefix: String,
     pub song_min_play_sec: u64,
     pub song_full_play: bool,
+    pub song_listen_keywords: String,
+    pub song_sing_keywords: String,
     /// 点歌播放模式：player=调用本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱口型
     pub song_mode: String,
     /// 演唱引擎地址（Applio/RVC 适配层，so-vits-svc 兼容协议），留空则播原唱只对口型
@@ -429,6 +431,8 @@ impl Default for AssistantConfig {
             song_prefix: "点歌".to_owned(),
             song_min_play_sec: 60,
             song_full_play: false,
+            song_listen_keywords: "点歌,点一首,点首,来一首,来首,放一首,听一首".to_owned(),
+            song_sing_keywords: "唱一首,唱首,唱一下,来唱,唱".to_owned(),
             song_mode: "player".to_owned(),
             svc_base_url: String::new(),
             svc_spk: String::new(),

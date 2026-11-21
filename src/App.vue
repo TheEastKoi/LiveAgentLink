@@ -2254,6 +2254,7 @@ onBeforeUnmount(() => {
                       plain
                       @click="addBehaviorTrigger(activeBehaviorCategory)"
                     >+ 新建{{ activeBehaviorLabel }}</el-button>
+                    <div id="song-enable-slot" v-show="activeBehaviorCategory === 'song'" class="song-enable-slot"></div>
                   </div>
                   <!-- 弹幕点歌：配置与队列由 LiveAssistant Teleport 进来 -->
                   <div v-show="activeBehaviorCategory === 'song'" id="song-request-slot" class="song-request-slot"></div>

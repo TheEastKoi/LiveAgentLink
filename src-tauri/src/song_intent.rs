@@ -179,3 +179,54 @@ mod tests {
         assert!(parse_song_intent("唱歌真好听").is_none());
     }
 }
+
+/// 用配置里的自定义关键词解析（空列表回落到内置关键词）。
+pub fn parse_song_intent_with(
+    text: &str,
+    listen_keywords: &[String],
+    sing_keywords: &[String],
+) -> Option<SongIntent> {
+    let text = text.trim().trim_start_matches('@').trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = match_prefix(text, sing_keywords, SING_PREFIXES) {
+        if prefix != "唱" || !rest.starts_with(['歌', '得', '的']) {
+            let (title, artist) = split_title_artist(rest);
+            if !title.is_empty() {
+                return Some(SongIntent {
+                    mode: SongMode::Sing,
+                    title,
+                    artist,
+                });
+            }
+        }
+    }
+    if let Some((_, rest)) = match_prefix(text, listen_keywords, LISTEN_PREFIXES) {
+        let (title, artist) = split_title_artist(rest);
+        if !title.is_empty() {
+            return Some(SongIntent {
+                mode: SongMode::Listen,
+                title,
+                artist,
+            });
+        }
+    }
+    parse_song_intent(text)
+}
+
+fn match_prefix<'a>(
+    text: &'a str,
+    custom: &[String],
+    fallback: &[&str],
+) -> Option<(String, &'a str)> {
+    let mut keywords: Vec<String> = if custom.is_empty() {
+        fallback.iter().map(|item| (*item).to_owned()).collect()
+    } else {
+        custom.to_vec()
+    };
+    keywords.sort_by_key(|item| std::cmp::Reverse(item.chars().count()));
+    keywords
+        .into_iter()
+        .find_map(|keyword| text.strip_prefix(&keyword).map(|rest| (keyword, rest)))
+}

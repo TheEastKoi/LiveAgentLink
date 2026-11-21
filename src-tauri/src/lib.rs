@@ -627,6 +627,14 @@ fn enqueue_system_message(
 
 // ── 统一回复队列命令结束 ────────────────────────────────────────────────
 
+fn split_keywords(raw: &str) -> Vec<String> {
+    raw.split(|character: char| [',', '，', '、', ';', '；', ' ', '|'].contains(&character))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[tauri::command]
 async fn request_song(
     query: String,
@@ -636,7 +644,10 @@ async fn request_song(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<SongSnapshot, String> {
-    let intent = song_intent::parse_song_intent(&query);
+    let song_config = state.assistant.config();
+    let listen_keywords = split_keywords(&song_config.song_listen_keywords);
+    let sing_keywords = split_keywords(&song_config.song_sing_keywords);
+    let intent = song_intent::parse_song_intent_with(&query, &listen_keywords, &sing_keywords);
     let mode = mode
         .as_deref()
         .and_then(song_intent::SongMode::parse)
@@ -682,7 +693,10 @@ async fn request_song(
 /// 搜不到歌时给 AI 播报用的候选：「歌名 - 歌手」，最多 3 条。
 #[tauri::command]
 async fn song_suggest(query: String, state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let intent = song_intent::parse_song_intent(&query);
+    let song_config = state.assistant.config();
+    let listen_keywords = split_keywords(&song_config.song_listen_keywords);
+    let sing_keywords = split_keywords(&song_config.song_sing_keywords);
+    let intent = song_intent::parse_song_intent_with(&query, &listen_keywords, &sing_keywords);
     let (title, artist) = match &intent {
         Some(intent) => (intent.title.clone(), intent.artist.clone()),
         None => (query.trim().to_owned(), None),

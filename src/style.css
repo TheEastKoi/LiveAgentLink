@@ -2587,3 +2587,14 @@ button {
   line-height: 1.55;
   color: #6b7386;
 }
+
+.song-enable-slot { display: inline-flex; align-items: center; }
+
+.song-enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #47546f;
+  font-size: 13px;
+  white-space: nowrap;
+}
