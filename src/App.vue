@@ -690,7 +690,23 @@ function triggerActingDemo(emotion: string, gesture: string): void {
   void emit("avatar-acting-demo", { plan, emotion, intensity: linkageDraft.acting.intensity });
 }
 
-const BEHAVIOR_EMOTIONS = ["neutral", "gentle", "happy", "excited", "moved", "surprised", "calm"];
+const EMOTION_OPTIONS = [
+  { value: "neutral", label: "平静" },
+  { value: "gentle", label: "温柔" },
+  { value: "happy", label: "开心" },
+  { value: "excited", label: "兴奋" },
+  { value: "moved", label: "感动" },
+  { value: "surprised", label: "惊讶" },
+  { value: "calm", label: "冷静" },
+];
+const GESTURE_OPTIONS = [
+  { value: "nod", label: "点头" },
+  { value: "shake", label: "摇头" },
+  { value: "tiltLeft", label: "左歪头" },
+  { value: "tiltRight", label: "右歪头" },
+  { value: "lowerHead", label: "低头" },
+  { value: "lookThinking", label: "思考" },
+];
 const BEHAVIOR_KINDS: { kind: TriggerKind; label: string }[] = [
   { kind: "gift", label: "礼物" },
   { kind: "keyword", label: "弹幕关键词" },
@@ -2376,11 +2392,7 @@ onBeforeUnmount(() => {
             <div class="panel-header">
               <div>
                 <h2 class="panel-title">AI 拟人驱动</h2>
-                <p class="panel-subtitle">
-                  本地微表情控制器：情绪基线、眼神、眨眼、呼吸与头部小动作（阶段一，暂不依赖 AI）
-                </p>
               </div>
-              <span class="soft-badge">阶段一</span>
             </div>
             <div class="panel-body">
               <div class="linkage-row">
@@ -2439,13 +2451,13 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="demo-chips">
                   <button
-                    v-for="emo in ['neutral','gentle','happy','excited','moved','surprised','calm']"
-                    :key="emo"
+                    v-for="emo in EMOTION_OPTIONS"
+                    :key="emo.value"
                     type="button"
                     class="action-chip"
                     :disabled="!currentModel"
-                    @click="triggerActingDemo(emo, 'none')"
-                  >{{ emo }}</button>
+                    @click="triggerActingDemo(emo.value, 'none')"
+                  >{{ emo.label }}</button>
                 </div>
               </div>
               <div class="linkage-row">
@@ -2455,13 +2467,13 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="demo-chips">
                   <button
-                    v-for="gest in ['nod','shake','tiltLeft','tiltRight','lowerHead','lookThinking']"
-                    :key="gest"
+                    v-for="gest in GESTURE_OPTIONS"
+                    :key="gest.value"
                     type="button"
                     class="action-chip motion"
                     :disabled="!currentModel"
-                    @click="triggerActingDemo('neutral', gest)"
-                  >{{ gest }}</button>
+                    @click="triggerActingDemo('neutral', gest.value)"
+                  >{{ gest.label }}</button>
                 </div>
               </div>
             </div>
@@ -2477,7 +2489,6 @@ onBeforeUnmount(() => {
                   礼物、弹幕关键词、进场、关注、定时事件 → 统一的表演 / 粒子 / 字幕步骤
                 </p>
               </div>
-              <span class="soft-badge">阶段三 / 四</span>
             </div>
             <div class="panel-body">
               <div class="linkage-row">
@@ -2578,7 +2589,7 @@ onBeforeUnmount(() => {
                           <div class="behavior-grid">
                             <label
                               >情绪<el-select v-model="step.emotion" size="small" @change="saveLinkage">
-                                <el-option v-for="emo in BEHAVIOR_EMOTIONS" :key="emo" :label="emo" :value="emo" />
+                                <el-option v-for="emo in EMOTION_OPTIONS" :key="emo.value" :label="emo.label" :value="emo.value" />
                               </el-select>
                             </label>
                             <label
@@ -2716,7 +2727,6 @@ onBeforeUnmount(() => {
                   一键生成「粒子爆发 + 情绪表演」的礼物触发器，再点模拟预览完整链路
                 </p>
               </div>
-              <span class="soft-badge">阶段三</span>
             </div>
             <div class="panel-body">
               <div class="behavior-grid gift-performance-grid">
@@ -2750,7 +2760,7 @@ onBeforeUnmount(() => {
                 /></label>
                 <label
                   >情绪<el-select v-model="behaviorGift.emotion" size="small">
-                    <el-option v-for="emo in BEHAVIOR_EMOTIONS" :key="emo" :label="emo" :value="emo" />
+                    <el-option v-for="emo in EMOTION_OPTIONS" :key="emo.value" :label="emo.label" :value="emo.value" />
                   </el-select>
                 </label>
                 <label
