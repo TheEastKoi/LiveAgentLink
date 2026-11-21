@@ -723,6 +723,42 @@ async fn song_lyrics(songmid: String) -> Result<Vec<songs::LyricLine>, String> {
     songs::fetch_lyrics(&songmid).await
 }
 
+/// 从 QQ 音乐歌单拉取歌曲，供空闲自动播放使用。
+/// `input` 可传歌单 id，也可直接粘贴分享链接。
+#[tauri::command]
+async fn song_playlist_load(input: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let disstid = extract_disstid(&input);
+    if disstid.is_empty() {
+        return Err("请填入歌单 id 或分享链接".to_owned());
+    }
+    let songs = state.songs.fetch_playlist(&disstid).await?;
+    Ok(state.songs.set_playlist(songs))
+}
+
+#[tauri::command]
+fn song_playlist_clear(state: State<'_, AppState>) -> usize {
+    state.songs.set_playlist(Vec::new())
+}
+
+#[tauri::command]
+fn song_playlist_len(state: State<'_, AppState>) -> usize {
+    state.songs.playlist_len()
+}
+
+fn extract_disstid(input: &str) -> String {
+    let text = input.trim();
+    for marker in ["disstid=", "disstid%3D"] {
+        if let Some(index) = text.find(marker) {
+            let rest = &text[index + marker.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                return digits;
+            }
+        }
+    }
+    text.chars().filter(char::is_ascii_digit).collect()
+}
+
 #[tauri::command]
 fn skip_song(state: State<'_, AppState>, app: AppHandle) -> Result<SongSnapshot, String> {
     let config = state.assistant.config();
@@ -1199,6 +1235,14 @@ async fn tick_assistant(
         .tick(now_ms(), song_config.song_min_play_sec, song_config.song_full_play)
     {
         start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+    }
+    // 没人点歌时从歌单自动补一首，保持直播不断歌
+    if song_config.song_autoplay && state.songs.snapshot(now_ms()).current.is_none() {
+        if let Some(song) = state.songs.next_autoplay(song_config.song_autoplay_shuffle) {
+            if state.songs.add_song(song, now_ms()).is_ok() {
+                start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+            }
+        }
     }
     let config = state.assistant.config();
     let settings = state
@@ -2506,6 +2550,9 @@ pub fn run() {
             clear_audience,
             request_song,
             song_suggest,
+            song_playlist_load,
+            song_playlist_clear,
+            song_playlist_len,
             skip_song,
             song_snapshot,
             song_lyrics,

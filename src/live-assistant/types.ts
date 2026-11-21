@@ -379,6 +379,12 @@ export interface AssistantConfig {
   /** 播放模式：player=本机音乐进程播原唱；sing=应用内播放并驱动 Live2D 演唱 */
   songMode: "player" | "sing";
   songFullPlay: boolean;
+  /** 没人点歌时自动播放歌单 */
+  songAutoplay: boolean;
+  /** 自动播放用的 QQ 音乐歌单 id / 链接 */
+  songPlaylistId: string;
+  /** 自动播放随机顺序 */
+  songAutoplayShuffle: boolean;
   songListenKeywords: string;
   songSingKeywords: string;
   /** 演唱引擎地址（Applio/RVC 适配层，兼容原 so-vits-svc 协议），留空则播原唱只对口型 */
@@ -502,6 +508,9 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     songMinPlaySec: 60,
     songMode: "player",
     songFullPlay: false,
+    songAutoplay: false,
+    songPlaylistId: "",
+    songAutoplayShuffle: true,
     songListenKeywords: "点歌,点一首,点首,来一首,来首,放一首,听一首",
     songSingKeywords: "唱一首,唱首,唱一下,来唱,唱",
     svcBaseUrl: "",

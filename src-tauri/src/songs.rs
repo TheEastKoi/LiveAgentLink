@@ -66,6 +66,9 @@ struct SongState {
     queue: VecDequeSong,
     started_at: i64,
     last_error: String,
+    /// 空闲自动播放用的歌单（来自 QQ 音乐歌单）
+    playlist: Vec<Song>,
+    playlist_cursor: usize,
 }
 
 type VecDequeSong = std::collections::VecDeque<Song>;
@@ -485,6 +488,83 @@ impl SongManager {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// 从 QQ 音乐歌单（disstid）拉取歌曲列表。
+    pub async fn fetch_playlist(&self, disstid: &str) -> Result<Vec<Song>, String> {
+        let response = self
+            .http
+            .get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")
+            .query(&[
+                ("type", "1"),
+                ("json", "1"),
+                ("utf8", "1"),
+                ("onlysong", "0"),
+                ("disstid", disstid),
+                ("format", "json"),
+            ])
+            .header("Referer", "https://y.qq.com/")
+            .send()
+            .await
+            .map_err(|error| format!("读取歌单失败：{error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("读取歌单返回 {}", response.status()));
+        }
+        let data: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+        let items = data
+            .pointer("/cdlist/0/songlist")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let songs: Vec<Song> = items.iter().map(song_from_item).collect();
+        if songs.is_empty() {
+            return Err("歌单为空或无法读取，请确认歌单是公开分享的".to_owned());
+        }
+        Ok(songs)
+    }
+
+    pub fn set_playlist(&self, songs: Vec<Song>) -> usize {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        state.playlist = songs;
+        state.playlist_cursor = 0;
+        state.playlist.len()
+    }
+
+    pub fn playlist_len(&self) -> usize {
+        self.state
+            .lock()
+            .expect("song lock poisoned")
+            .playlist
+            .len()
+    }
+
+    /// 取下一首用于空闲自动播放的歌；队列里已有的会跳过。
+    pub fn next_autoplay(&self, shuffle: bool) -> Option<Song> {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        let total = state.playlist.len();
+        if total == 0 {
+            return None;
+        }
+        let mut picked = None;
+        for _ in 0..total {
+            let index = if shuffle {
+                (state.playlist_cursor.wrapping_mul(1103515245).wrapping_add(12345) >> 8) % total
+            } else {
+                state.playlist_cursor % total
+            };
+            state.playlist_cursor = state.playlist_cursor.wrapping_add(1);
+            let song = state.playlist[index].clone();
+            let busy = state
+                .current
+                .as_ref()
+                .is_some_and(|current| same_song(current, &song))
+                || state.queue.iter().any(|queued| same_song(queued, &song));
+            if !busy {
+                picked = Some(song);
+                break;
+            }
+        }
+        picked
     }
 
     pub fn add_song(&self, mut song: Song, now: i64) -> Result<SongSnapshot, String> {

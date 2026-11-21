@@ -277,6 +277,9 @@ const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, la
 const songQuery = ref("晴天");
 const songTestMode = ref<"listen" | "sing">("listen");
 const songBusy = ref(false);
+const playlistBusy = ref(false);
+const playlistCount = ref(0);
+const playlistHint = computed(() => (config.songAutoplay ? (playlistCount.value > 0 ? `已载入 ${playlistCount.value} 首` : "未读取歌单") : "空闲自动播放已关闭"));
 const online = ref(0);
 const cumulative = ref(0);
 const replied = ref(0);
@@ -586,6 +589,18 @@ async function requestSong(mode?: "listen" | "sing"): Promise<void> {
   }
 }
 
+async function loadPlaylist() {
+  playlistBusy.value = true;
+  try {
+    playlistCount.value = await api.loadSongPlaylist(config.songPlaylistId);
+    ElMessage.success(`已读取 ${playlistCount.value} 首歌`);
+  } catch (error) {
+    ElMessage.error(String(error));
+  } finally {
+    playlistBusy.value = false;
+  }
+}
+
 async function skipSong(): Promise<void> {
   try {
     songState.value = await api.skipSong();
@@ -774,6 +789,7 @@ watch([connected, bound, online, tokenUsed, replied, directState], () => {
 });
 
 onMounted(async () => {
+  void api.songPlaylistLen().then((count) => { playlistCount.value = count; }).catch(() => undefined);
   void loadLive2dState();
   void initPerformanceAckLoop();
   try {
@@ -1003,7 +1019,7 @@ onBeforeUnmount(() => {
     <Teleport to="#song-request-slot" defer>
       <div class="assistant-settings-grid">
         <Teleport to="#song-enable-slot" defer><span class="song-enable"><el-switch v-model="config.songEnabled" size="small" /><span>启用</span></span></Teleport>
-        <section class="panel"><div class="panel-body"><div class="form-block"><label class="form-label">播放模式</label><el-radio-group v-model="config.songMode"><el-radio-button value="player">调用音乐进程</el-radio-button><el-radio-button value="sing">Live2D 演唱</el-radio-button></el-radio-group></div><div class="settings-form"><label>每首最少播放<el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span>秒</span></label><label>完整播放<el-switch v-model="config.songFullPlay" /></label></div><p v-if="config.songMode === 'sing'" class="field-help">演唱引擎（地址 / 音调 / 说话人）在「语音与变声」页配置；引擎留空时播原唱只对口型。</p><div class="settings-form"><label>点歌关键词<el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label><label>点唱关键词<el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label></div><label class="form-label">测试歌曲</label><div class="room-input"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
+        <section class="panel"><div class="panel-body"><div class="form-block"><label class="form-label">播放模式</label><el-radio-group v-model="config.songMode"><el-radio-button value="player">调用音乐进程</el-radio-button><el-radio-button value="sing">Live2D 演唱</el-radio-button></el-radio-group></div><div class="settings-form"><label>每首最少播放<el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span>秒</span></label><label>完整播放<el-switch v-model="config.songFullPlay" /></label></div><p v-if="config.songMode === 'sing'" class="field-help">演唱引擎（地址 / 音调 / 说话人）在「语音与变声」页配置；引擎留空时播原唱只对口型。</p><div class="settings-form"><label>点歌关键词<el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label><label>点唱关键词<el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label></div><div class="settings-form"><label>空闲自动播放<el-switch v-model="config.songAutoplay" /></label><label>随机顺序<el-switch v-model="config.songAutoplayShuffle" /></label></div><label class="form-label">QQ 音乐歌单</label><div class="room-input"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><span class="field-hint">{{ playlistHint }}</span></div><label class="form-label">测试歌曲</label><div class="room-input"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
       </div>
     </Teleport>
