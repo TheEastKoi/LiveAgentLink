@@ -646,6 +646,8 @@ async fn request_song(
 ) -> Result<SongSnapshot, String> {
     // 有人点歌时暂停歌单连播，把队列让给点歌
     state.songs.set_playlist_playing(false);
+    // 歌单那首可能只是补进队列还没真正播放，先清掉，否则同名点歌会被判重复
+    state.songs.drop_current_if_autoplay();
     let song_config = state.assistant.config();
     let listen_keywords = split_keywords(&song_config.song_listen_keywords);
     let sing_keywords = split_keywords(&song_config.song_sing_keywords);
@@ -753,12 +755,22 @@ async fn song_playlist_play(
         return Err("歌单为空，请先读取歌单".to_owned());
     }
     state.songs.set_playlist_playing(true);
-    if state.songs.snapshot(now_ms()).current.is_none() {
+    let snapshot = state.songs.snapshot(now_ms());
+    let mut should_start = snapshot
+        .current
+        .as_ref()
+        .map(|song| song.autoplay)
+        .unwrap_or(false);
+    if snapshot.current.is_none() {
         if let Some(song) = state.songs.next_autoplay(now_ms()) {
             state.songs.add_song(song, now_ms())?;
+            should_start = true;
         }
     }
-    start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+    // 观众点的歌正在播时不抢麦，等它放完再自动接歌单
+    if should_start {
+        start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+    }
     Ok(true)
 }
 

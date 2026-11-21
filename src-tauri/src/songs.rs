@@ -18,6 +18,9 @@ pub struct Song {
     /// listen = 听原唱；sing = 让 AI 唱
     #[serde(default = "default_play_mode")]
     pub play_mode: String,
+    /// 是否来自歌单连播（观众点歌会把它顶掉）
+    #[serde(default)]
+    pub autoplay: bool,
 }
 
 fn default_play_mode() -> String {
@@ -39,6 +42,7 @@ impl Song {
             requester_id: user_id.to_owned(),
             priority: false,
             play_mode: "listen".to_owned(),
+            autoplay: false,
         }
     }
 }
@@ -597,6 +601,21 @@ impl SongManager {
         state.playlist_playing = false;
     }
 
+    /// 丢弃当前曲（仅当它来自歌单连播时用），让观众点歌可以立刻顶上。
+    pub fn drop_current_if_autoplay(&self) -> bool {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        let from_playlist = state
+            .current
+            .as_ref()
+            .map(|song| song.autoplay)
+            .unwrap_or(false);
+        if from_playlist {
+            state.current = None;
+            state.started_at = 0;
+        }
+        from_playlist
+    }
+
     /// 取下一首用于歌单连播的歌；队列里已有的会跳过。
     pub fn next_autoplay(&self, now: i64) -> Option<Song> {
         let mut state = self.state.lock().expect("song lock poisoned");
@@ -721,6 +740,44 @@ mod lyric_tests {
     use super::parse_lrc;
 
     #[test]
+    #[cfg(target_os = "windows")]
+    fn finds_exe_inside_version_directory() {
+        let root = std::env::temp_dir().join("qqmusic-find-test");
+        let version = root.join("QQMusic2281.01.20.00");
+        std::fs::create_dir_all(&version).expect("mkdir");
+        std::fs::write(version.join("QQMusic.exe"), b"").expect("touch exe");
+        let found = super::find_qq_music_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, Some(version.join("QQMusic.exe")));
+    }
+
+    #[test]
+    fn playlist_item_keeps_numeric_id_and_marks_autoplay() {
+        let item = serde_json::json!({
+            "id": 383279457,
+            "mid": "0039MnYb0qxYhV",
+            "name": "晴天",
+            "interval": 269,
+            "singer": [{ "name": "周杰伦" }],
+            "album": { "mid": "000MkMni19ClKG" }
+        });
+        let song = super::song_from_playlist_item(&item).expect("song");
+        assert_eq!(song.id, "383279457");
+        assert_eq!(song.songmid, "0039MnYb0qxYhV");
+        assert_eq!(song.title, "晴天");
+        assert_eq!(song.artist, "周杰伦");
+        assert_eq!(song.duration_ms, 269_000);
+        assert!(song.cover.contains("000MkMni19ClKG"));
+        assert!(song.autoplay);
+    }
+
+    #[test]
+    fn playlist_item_without_numeric_id_is_skipped() {
+        let item = serde_json::json!({ "mid": "0039MnYb0qxYhV", "name": "晴天" });
+        assert!(super::song_from_playlist_item(&item).is_none());
+    }
+
+    #[test]
     fn parses_lrc_with_tags_and_multiple_stamps() {
         let raw = "[ti:晴天]\n[ar:周杰伦]\n[offset:0]\n[00:00.00]晴天 - 周杰伦\n[00:02.25]词：周杰伦\n[00:13.50][00:20.00]副歌\n";
         let lines = parse_lrc(raw);
@@ -793,6 +850,7 @@ fn song_from_item(item: &serde_json::Value) -> Song {
         requester_id: String::new(),
         priority: false,
         play_mode: default_play_mode(),
+        autoplay: false,
     }
 }
 
@@ -933,42 +991,64 @@ fn song_match_score(query: &str, title: &str, artist: &str) -> f64 {
     score
 }
 
+/// 在安装目录里找 QQMusic.exe：既支持根目录直接放 exe，也支持
+/// `QQMusic<版本号>\QQMusic.exe` 这种带版本子目录的装法。
+#[cfg(target_os = "windows")]
+fn find_qq_music_in(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let direct = dir.join("QQMusic.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut versions: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    // 版本目录形如 QQMusic2281.01.20.00，倒序取最新的那个。
+    versions.sort();
+    versions.reverse();
+    for version in versions {
+        let exe = version.join("QQMusic.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn find_qq_music() -> Option<std::path::PathBuf> {
-    let mut candidates = Vec::new();
+    let mut roots = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(
+        roots.push(
             std::path::PathBuf::from(&local)
                 .join("Programs")
                 .join("Tencent")
-                .join("QQMusic")
-                .join("QQMusic.exe"),
+                .join("QQMusic"),
         );
-        candidates.push(
+        roots.push(
             std::path::PathBuf::from(local)
                 .join("Tencent")
-                .join("QQMusic")
-                .join("QQMusic.exe"),
+                .join("QQMusic"),
         );
     }
     if let Some(program) = std::env::var_os("ProgramFiles") {
-        candidates.push(
-            std::path::PathBuf::from(&program)
+        roots.push(
+            std::path::PathBuf::from(program)
                 .join("Tencent")
-                .join("QQMusic")
-                .join("QQMusic.exe"),
+                .join("QQMusic"),
         );
     }
     if let Some(program) = std::env::var_os("ProgramFiles(x86)") {
-        candidates.push(
+        roots.push(
             std::path::PathBuf::from(&program)
                 .join("Tencent")
-                .join("QQMusic")
-                .join("QQMusic.exe"),
+                .join("QQMusic"),
         );
     }
-    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
-        return Some(found.clone());
+    if let Some(found) = roots.iter().find_map(|root| find_qq_music_in(root)) {
+        return Some(found);
     }
     // 其余盘符（如装在 E:\Program Files (x86)）：扫所有固定盘
     for letter in b'C'..=b'Z' {
@@ -977,12 +1057,11 @@ fn find_qq_music() -> Option<std::path::PathBuf> {
             continue;
         }
         for folder in ["Program Files", "Program Files (x86)"] {
-            let path = std::path::PathBuf::from(format!("{drive}{folder}"))
+            let root = std::path::PathBuf::from(format!("{drive}{folder}"))
                 .join("Tencent")
-                .join("QQMusic")
-                .join("QQMusic.exe");
-            if path.is_file() {
-                return Some(path);
+                .join("QQMusic");
+            if let Some(found) = find_qq_music_in(&root) {
+                return Some(found);
             }
         }
     }
@@ -1087,7 +1166,16 @@ pub fn extract_disstid(text: &str) -> Option<String> {
 /// 兼容新旧两种 QQ 音乐歌单条目结构。
 fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
     let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-    let id = {
+    // QQ 音乐进程只认数字 id（/playbysongid），mid 仅供页面链接与封面使用。
+    let numeric = |key: &str| match item.get(key) {
+        Some(serde_json::Value::Number(value)) => value.as_i64().map(|id| id.to_string()),
+        Some(serde_json::Value::String(value)) if value.chars().all(|c| c.is_ascii_digit()) => {
+            Some(value.clone())
+        }
+        _ => None,
+    };
+    let id = numeric("id").or_else(|| numeric("songid"))?;
+    let mid = {
         let mid = text("mid");
         if mid.is_empty() { text("songmid") } else { mid }
     };
@@ -1095,7 +1183,7 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
         let name = text("name");
         if name.is_empty() { text("songname") } else { name }
     };
-    if id.is_empty() || title.is_empty() {
+    if title.is_empty() {
         return None;
     }
     let artist = item
@@ -1108,7 +1196,8 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
                 .collect::<Vec<_>>()
                 .join("、")
         })
-        .unwrap_or_default();
+        .filter(|name: &String| !name.is_empty())
+        .unwrap_or_else(|| "未知歌手".to_owned());
     let duration_ms = item
         .get("interval")
         .and_then(serde_json::Value::as_i64)
@@ -1120,24 +1209,28 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let cover = if album_mid.is_empty() {
+        String::new()
+    } else {
+        format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg")
+    };
+    let web_url = if mid.is_empty() {
+        String::new()
+    } else {
+        format!("https://y.qq.com/n/ryqq/songDetail/{mid}")
+    };
     Some(Song {
         id,
-        songmid: String::new(),
+        songmid: mid,
         title,
         artist,
         duration_ms: duration_ms.max(0) as u64,
-        cover: String::new(),
-        web_url: String::new(),
+        cover,
+        web_url,
         requested_by: String::new(),
         requester_id: String::new(),
         priority: false,
         play_mode: default_play_mode(),
+        autoplay: true,
     })
-        .map(|mut song: Song| {
-            song.songmid = song.id.clone();
-            if !album_mid.is_empty() && song.cover.is_empty() {
-                song.cover = format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg");
-            }
-            song
-        })
 }
