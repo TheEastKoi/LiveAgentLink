@@ -42,12 +42,33 @@ pub struct SongIntent {
 
 /// 唱歌类前缀优先匹配，否则「唱」会被当成普通动词。
 const SING_PREFIXES: &[&str] = &[
-    "来唱一首", "来唱一首歌", "唱一首", "唱首歌", "唱个歌", "唱一个", "唱一下", "来唱", "唱",
+    "来唱一首",
+    "来唱一首歌",
+    "唱一首",
+    "唱首歌",
+    "唱个歌",
+    "唱一个",
+    "唱一下",
+    "来唱",
+    "唱",
 ];
 
 const LISTEN_PREFIXES: &[&str] = &[
-    "点一首", "点首歌", "点个歌", "点首", "点歌", "来一首", "来首", "放一首", "放首", "播一首", "播首",
-    "听一首", "听首", "想听", "听听",
+    "点一首",
+    "点首歌",
+    "点个歌",
+    "点首",
+    "点歌",
+    "来一首",
+    "来首",
+    "放一首",
+    "放首",
+    "播一首",
+    "播首",
+    "听一首",
+    "听首",
+    "想听",
+    "听听",
 ];
 
 /// 解析一条弹幕。返回 `None` 表示这条消息不是在点歌。
@@ -133,53 +154,6 @@ fn strip_brackets(text: &str) -> String {
         .to_owned()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn intent(text: &str) -> SongIntent {
-        parse_song_intent(text).unwrap_or_else(|| panic!("未解析出点歌意图：{text}"))
-    }
-
-    #[test]
-    fn parses_listen_prefixes() {
-        assert_eq!(intent("点歌 晴天").mode, SongMode::Listen);
-        assert_eq!(intent("点歌 晴天").title, "晴天");
-        assert_eq!(intent("来一首 晴天").mode, SongMode::Listen);
-        assert_eq!(intent("点首晴天").title, "晴天");
-        assert_eq!(intent("放一首 晴天").title, "晴天");
-    }
-
-    #[test]
-    fn parses_sing_prefixes() {
-        assert_eq!(intent("唱一首 晴天").mode, SongMode::Sing);
-        assert_eq!(intent("唱 晴天").mode, SongMode::Sing);
-        assert_eq!(intent("来唱一首晴天").title, "晴天");
-    }
-
-    #[test]
-    fn splits_artist_hint() {
-        let parsed = intent("点歌 周杰伦 晴天");
-        assert_eq!(parsed.title, "晴天");
-        assert_eq!(parsed.artist.as_deref(), Some("周杰伦"));
-
-        let dashed = intent("点歌 周杰伦 - 晴天");
-        assert_eq!(dashed.title, "晴天");
-        assert_eq!(dashed.artist.as_deref(), Some("周杰伦"));
-    }
-
-    #[test]
-    fn strips_brackets() {
-        assert_eq!(intent("点歌 《晴天》").title, "晴天");
-    }
-
-    #[test]
-    fn ignores_normal_chat() {
-        assert!(parse_song_intent("今天天气不错").is_none());
-        assert!(parse_song_intent("唱歌真好听").is_none());
-    }
-}
-
 /// 用配置里的自定义关键词解析（空列表回落到内置关键词）。
 pub fn parse_song_intent_with(
     text: &str,
@@ -229,4 +203,51 @@ fn match_prefix<'a>(
     keywords
         .into_iter()
         .find_map(|keyword| text.strip_prefix(&keyword).map(|rest| (keyword, rest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(text: &str) -> SongIntent {
+        parse_song_intent(text).unwrap_or_else(|| panic!("未解析出点歌意图：{text}"))
+    }
+
+    #[test]
+    fn parses_listen_prefixes() {
+        assert_eq!(intent("点歌 晴天").mode, SongMode::Listen);
+        assert_eq!(intent("点歌 晴天").title, "晴天");
+        assert_eq!(intent("来一首 晴天").mode, SongMode::Listen);
+        assert_eq!(intent("点首晴天").title, "晴天");
+        assert_eq!(intent("放一首 晴天").title, "晴天");
+    }
+
+    #[test]
+    fn parses_sing_prefixes() {
+        assert_eq!(intent("唱一首 晴天").mode, SongMode::Sing);
+        assert_eq!(intent("唱 晴天").mode, SongMode::Sing);
+        assert_eq!(intent("来唱一首晴天").title, "晴天");
+    }
+
+    #[test]
+    fn splits_artist_hint() {
+        let parsed = intent("点歌 周杰伦 晴天");
+        assert_eq!(parsed.title, "晴天");
+        assert_eq!(parsed.artist.as_deref(), Some("周杰伦"));
+
+        let dashed = intent("点歌 周杰伦 - 晴天");
+        assert_eq!(dashed.title, "晴天");
+        assert_eq!(dashed.artist.as_deref(), Some("周杰伦"));
+    }
+
+    #[test]
+    fn strips_brackets() {
+        assert_eq!(intent("点歌 《晴天》").title, "晴天");
+    }
+
+    #[test]
+    fn ignores_normal_chat() {
+        assert!(parse_song_intent("今天天气不错").is_none());
+        assert!(parse_song_intent("唱歌真好听").is_none());
+    }
 }

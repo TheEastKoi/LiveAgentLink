@@ -835,10 +835,7 @@ fn song_playlist_len(state: State<'_, AppState>) -> usize {
 }
 
 #[tauri::command]
-async fn song_playlist_play(
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<bool, String> {
+async fn song_playlist_play(state: State<'_, AppState>, app: AppHandle) -> Result<bool, String> {
     if state.songs.playlist_len() == 0 {
         return Err("歌单为空，请先读取歌单".to_owned());
     }
@@ -872,7 +869,6 @@ fn song_playlist_stop(state: State<'_, AppState>) -> bool {
 fn song_playlist_playing(state: State<'_, AppState>) -> bool {
     state.songs.playlist_playing()
 }
-
 
 #[tauri::command]
 fn skip_song(state: State<'_, AppState>, app: AppHandle) -> Result<SongSnapshot, String> {
@@ -1345,10 +1341,11 @@ async fn tick_assistant(
     app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     let song_config = state.assistant.config();
-    if state
-        .songs
-        .tick(now_ms(), song_config.song_min_play_sec, song_config.song_full_play)
-    {
+    if state.songs.tick(
+        now_ms(),
+        song_config.song_min_play_sec,
+        song_config.song_full_play,
+    ) {
         start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
     }
     // 歌单连播：没人点歌时自动补下一首
@@ -2714,7 +2711,10 @@ mod acting_binding_tests {
         raw.insert("notAChannel".to_string(), "ParamFoo".to_string());
         let cleaned = clean_acting_bindings(raw);
         assert_eq!(cleaned.len(), 1);
-        assert_eq!(cleaned.get("mouthForm").map(String::as_str), Some("ParamMouthForm"));
+        assert_eq!(
+            cleaned.get("mouthForm").map(String::as_str),
+            Some("ParamMouthForm")
+        );
         assert_eq!(ACTING_CHANNELS.len(), 17);
     }
 }

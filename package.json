@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "test": "tsx --test \"tests/*.test.mjs\"",
     "check:extension": "node --check extension/background.js && node --check extension/options.js && node --check extension/content/bridge.js && node --check extension/content/inject.js",
+    "check:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "check": "npm run build && npm test && npm run check:extension && npm run check:rust",
     "tauri": "tauri",
     "mock": "node mock/live-mock.cjs"
   },

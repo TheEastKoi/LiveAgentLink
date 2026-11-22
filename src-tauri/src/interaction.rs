@@ -43,15 +43,17 @@ pub const EMOTIONS: &[&str] = &[
 ];
 
 /// AI 语义表演允许值（与前端 ActingChannel 解耦：AI 只输出语义）。
-pub const GAZE_INTENTS: &[&str] = &[
-    "audience", "center", "left", "right", "up", "down", "away",
-];
+pub const GAZE_INTENTS: &[&str] = &["audience", "center", "left", "right", "up", "down", "away"];
 pub const GESTURE_INTENTS: &[&str] = &[
-    "none", "nod", "shake", "tiltLeft", "tiltRight", "lowerHead", "lookThinking",
+    "none",
+    "nod",
+    "shake",
+    "tiltLeft",
+    "tiltRight",
+    "lowerHead",
+    "lookThinking",
 ];
-pub const BEAT_ACTIONS: &[&str] = &[
-    "nod", "glanceLeft", "glanceRight", "blink", "emphasize",
-];
+pub const BEAT_ACTIONS: &[&str] = &["nod", "glanceLeft", "glanceRight", "blink", "emphasize"];
 
 /// 组装好的生成请求：system/user 之外，携带输出契约（纯文本或 JSON）与是否只生成表演。
 pub struct GenerationRequest {
@@ -130,11 +132,9 @@ impl PerformanceArbiter {
                 .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
         });
         let acting = performance.acting.clone().map(|mut plan| {
-            if self
-                .last_gesture
-                .as_ref()
-                .is_some_and(|(last, at)| last == &plan.gesture && now - at < PERFORMANCE_COOLDOWN_MS)
-                && !plan.gesture.is_empty()
+            if self.last_gesture.as_ref().is_some_and(|(last, at)| {
+                last == &plan.gesture && now - at < PERFORMANCE_COOLDOWN_MS
+            }) && !plan.gesture.is_empty()
                 && plan.gesture != "none"
             {
                 plan.gesture = "none".to_owned();
@@ -1434,6 +1434,9 @@ mod tests {
         assert_eq!(plan.gesture, "nod");
         assert!(plan.beats.len() <= 8);
         assert!(plan.beats.iter().all(|b| (0.0..=1.0).contains(&b.at)));
-        assert!(plan.beats.iter().all(|b| BEAT_ACTIONS.contains(&b.action.as_str())));
+        assert!(plan
+            .beats
+            .iter()
+            .all(|b| BEAT_ACTIONS.contains(&b.action.as_str())));
     }
 }

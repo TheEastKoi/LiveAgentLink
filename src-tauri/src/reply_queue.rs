@@ -31,11 +31,9 @@ impl TaskSource {
     pub fn default_priority(self) -> TaskPriority {
         match self {
             TaskSource::Host => TaskPriority::P0,
-            TaskSource::Gift
-            | TaskSource::Follow
-            | TaskSource::Member
-            | TaskSource::Song
- => TaskPriority::P1,
+            TaskSource::Gift | TaskSource::Follow | TaskSource::Member | TaskSource::Song => {
+                TaskPriority::P1
+            }
             TaskSource::Chat | TaskSource::LevelUp => TaskPriority::P2,
             TaskSource::Like | TaskSource::ChatReadback | TaskSource::System => TaskPriority::P3,
             TaskSource::Warmup => TaskPriority::P4,

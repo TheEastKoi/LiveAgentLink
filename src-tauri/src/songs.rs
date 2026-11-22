@@ -521,7 +521,8 @@ impl SongManager {
             return Ok(id);
         }
         let body = response.text().await.unwrap_or_default();
-        extract_disstid(&body).ok_or_else(|| "分享链接里没有歌单 id，请改用歌单页面的链接".to_owned())
+        extract_disstid(&body)
+            .ok_or_else(|| "分享链接里没有歌单 id，请改用歌单页面的链接".to_owned())
     }
 
     /// 从 QQ 音乐歌单（disstid）拉取歌曲列表。
@@ -800,7 +801,6 @@ mod lyric_tests {
         assert!(!lines[0].text.is_empty());
     }
 }
-
 
 fn song_from_item(item: &serde_json::Value) -> Song {
     Song {
@@ -1150,7 +1150,16 @@ pub fn extract_disstid(text: &str) -> Option<String> {
     if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Some(trimmed.to_owned());
     }
-    for marker in ["/playlist/", "disstid=", "disstid%3D", "\"disstid\":", "\"disstid\" :", "\"dissid\":", "\"dissid\" :", "disstid%22%3A"] {
+    for marker in [
+        "/playlist/",
+        "disstid=",
+        "disstid%3D",
+        "\"disstid\":",
+        "\"disstid\" :",
+        "\"dissid\":",
+        "\"dissid\" :",
+        "disstid%22%3A",
+    ] {
         if let Some(index) = text.find(marker) {
             let rest = &text[index + marker.len()..];
             let rest = rest.trim_start_matches(['"', ' ', ':']);
@@ -1165,7 +1174,12 @@ pub fn extract_disstid(text: &str) -> Option<String> {
 
 /// 兼容新旧两种 QQ 音乐歌单条目结构。
 fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
-    let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
     // QQ 音乐进程只认数字 id（/playbysongid），mid 仅供页面链接与封面使用。
     let numeric = |key: &str| match item.get(key) {
         Some(serde_json::Value::Number(value)) => value.as_i64().map(|id| id.to_string()),
@@ -1177,11 +1191,19 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
     let id = numeric("id").or_else(|| numeric("songid"))?;
     let mid = {
         let mid = text("mid");
-        if mid.is_empty() { text("songmid") } else { mid }
+        if mid.is_empty() {
+            text("songmid")
+        } else {
+            mid
+        }
     };
     let title = {
         let name = text("name");
-        if name.is_empty() { text("songname") } else { name }
+        if name.is_empty() {
+            text("songname")
+        } else {
+            name
+        }
     };
     if title.is_empty() {
         return None;
