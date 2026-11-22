@@ -650,7 +650,7 @@ fn save_motion3(
         .get("Duration")
         .and_then(|value| value.as_f64())
         .unwrap_or(0.0);
-    if !(duration > 0.0) {
+    if duration <= 0.0 || !duration.is_finite() {
         return Err("动作时长必须大于 0".to_owned());
     }
     let curve_count = meta
