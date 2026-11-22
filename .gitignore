@@ -11,3 +11,5 @@ live2D/*/psd/
 *.log
 .dev/
 .l2d-edge-profile/
+.codegraph/
+.dsh-vision-router/
