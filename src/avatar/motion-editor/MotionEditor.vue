@@ -7,6 +7,7 @@ import { modelFileUrl } from "../link";
 import type { Live2dModelInfo, Live2dUiState } from "../../types";
 import type { AvatarLive2DModel } from "../live2d";
 import { collectEditableParams, type EditableParam } from "./core/params";
+import { captureFaceFromVideo } from "./capture/face";
 import {
   keyframesToSegments,
   parseMotion3,
@@ -44,6 +45,9 @@ const interpolation = ref<Motion3SegmentKind>("bezier");
 const playhead = ref(0);
 const playing = ref(false);
 const actionName = ref("神之动作");
+const videoInput = ref<HTMLInputElement>();
+const captureBusy = ref(false);
+const captureProgress = ref(0);
 const modelHost = ref<HTMLDivElement>();
 const error = ref("");
 
@@ -352,6 +356,56 @@ async function exportMotion(): Promise<void> {
   }
 }
 
+async function onVideoPicked(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  captureBusy.value = true;
+  captureProgress.value = 0;
+  const url = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.src = url;
+  video.muted = true;
+  video.playsInline = true;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      video.onloadedmetadata = () => resolve();
+      video.onerror = () => reject(new Error("视频解码失败"));
+    });
+    video.width = video.videoWidth;
+    video.height = video.videoHeight;
+    const result = await captureFaceFromVideo(video, {
+      onProgress: (ratio) => {
+        captureProgress.value = ratio;
+      },
+    });
+    const known = new Set(params.value.map((param) => param.id));
+    const next: EditCurve[] = [];
+    for (const [id, samples] of Object.entries(result.curves)) {
+      if (!known.has(id) || !samples.length) continue;
+      next.push({ id, name: id, keys: samples });
+    }
+    if (!next.length) {
+      ElMessage.warning("没有识别到可用的参数，换一段正脸视频试试");
+      return;
+    }
+    curves.value = next;
+    selectedId.value = next[0]?.id ?? "";
+    selectedKey.value = null;
+    duration.value = Math.max(0.2, Math.round(result.duration * 100) / 100);
+    playhead.value = 0;
+    actionName.value = `${actionName.value || "视频"}动作`;
+    ElMessage.success(`已从 ${result.frames} 帧中提取 ${next.length} 条曲线`);
+  } catch (captureError) {
+    ElMessage.error(`视频动捕失败：${String(captureError)}`);
+  } finally {
+    URL.revokeObjectURL(url);
+    captureBusy.value = false;
+    captureProgress.value = 0;
+  }
+}
+
 onMounted(async () => {
   try {
     state.value = await api.getLive2dState();
@@ -395,6 +449,10 @@ onBeforeUnmount(() => {
           <el-option label="阶跃" value="stepped" />
         </el-select>
         <el-switch v-model="loop" size="small" active-text="循环" />
+        <el-button size="small" :loading="captureBusy" @click="videoInput?.click()">
+          {{ captureBusy ? `识别中 ${Math.round(captureProgress * 100)}%` : "视频动捕" }}
+        </el-button>
+        <input ref="videoInput" type="file" accept="video/*" class="motion-file-input" @change="onVideoPicked" />
         <el-button type="primary" size="small" @click="exportMotion">导出动作</el-button>
       </div>
     </div>
@@ -468,6 +526,9 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.motion-file-input {
+  display: none;
 }
 .motion-unit {
   color: #6b7690;
