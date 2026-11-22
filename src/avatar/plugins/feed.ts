@@ -1,7 +1,8 @@
 import { inject, reactive, type InjectionKey } from "vue";
 import { emit } from "@tauri-apps/api/event";
 
-import { currentLinkage, triggerExpression, triggerMotion } from "../link";
+import { currentLinkage } from "../link";
+import { pluginContext } from "./context";
 
 /**
  * 功能插件数据总线：直播事件（弹幕/礼物/AI 回复）→ 插件画布组件。
@@ -125,12 +126,12 @@ export async function dispatchGiftChoreography(giftName: string): Promise<void> 
     const mappings = (decor.pluginConfig?.mappings ?? []) as GiftMapping[];
     for (const mapping of mappings) {
       if (!mapping.action || mapping.gift?.trim().toLowerCase() !== name) continue;
-      if (mapping.actionType === "motion") {
-        await triggerMotion(mapping.action);
-      } else {
-        // force 绕过 2.5s 限流（礼物连击不应丢），autoRevert 几秒后淡回默认表情
-        await triggerExpression(mapping.action, true, true);
-      }
+      // 统一走插件出口：无文本只做表演，与触发器共用同一套限流与回落规则
+      await pluginContext.perform(
+        mapping.actionType === "motion"
+          ? { motion: mapping.action }
+          : { expression: mapping.action },
+      );
     }
   }
 }

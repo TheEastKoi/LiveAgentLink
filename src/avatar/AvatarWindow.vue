@@ -8,6 +8,7 @@ import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 import { api } from "../api";
 import { modelFileUrl, normalizeLinkage, normalizeWindowRatio, ratioAspect, stemOf } from "./link";
 import { pluginStageComponent } from "./plugins/registry";
+import { providePluginContext } from "./plugins/context";
 import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
 import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
@@ -46,6 +47,9 @@ const modelView = ref<ModelView | null>(null);
 const ratioMode = ref<WindowRatioId>("16:9");
 const actingSettings = ref<ActingSettings>(defaultActingSettings());
 const actingController = new AvatarActingController(actingSettings.value);
+
+// 插件与行为触发器共用同一个出口（perform / burst / subtitle）
+providePluginContext();
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
 let singingAt = 0;
 /** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */

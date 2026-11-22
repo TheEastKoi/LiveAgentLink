@@ -1,11 +1,8 @@
-import { emit } from "@tauri-apps/api/event";
-
 import { api } from "../../api";
 import { assistantConfig } from "../../live-assistant/config-store";
-import { triggerExpression, triggerMotion } from "../link";
+import { pluginContext } from "../plugins/context";
 import { pushSubtitle } from "../plugins/feed";
 import {
-  behaviorId,
   type BehaviorHost,
   type BehaviorStep,
   type BehaviorStepContext,
@@ -57,37 +54,18 @@ function songQueryOf(step: BehaviorStep, trigger: BehaviorTrigger, context: Beha
 export function createBehaviorHost(): BehaviorHost {
   return {
     async perform(step) {
-      const text = (step.text ?? "").trim();
       const performance = performanceOf(step);
-      if (text) {
-        await api.enqueueHostMessage({
-          text,
-          insertMode: "next",
-          outputPolicy: { publicScreen: false, subtitle: true, tts: true, avatar: true },
-          performanceChoice: "manual",
-          performance,
-        });
-        return;
-      }
-      const taskId = behaviorId("behavior");
-      if (performance.acting) {
-        await emit("avatar-acting-plan", { taskId, acting: performance.acting });
-      }
-      if (performance.expression) {
-        await triggerExpression(performance.expression, true, true);
-      }
-      if (performance.motion) {
-        await triggerMotion(performance.motion);
-      }
+      await pluginContext.perform(
+        (step.text ?? "").trim()
+          ? { ...performance, text: step.text }
+          : performance,
+      );
     },
     async burst(step) {
-      await emit("avatar-effect-burst", {
-        effect: step.effect || "confetti",
-        durationMs: step.durationMs ?? 2400,
-      });
+      await pluginContext.burst(step.effect || "confetti", step.durationMs ?? 2400);
     },
     async subtitle(step) {
-      await pushSubtitle(step.text ?? "", "ai");
+      await pluginContext.subtitle(step.text ?? "", "ai");
     },
     async song(step, trigger, context) {
       const query = songQueryOf(step, trigger, context);

@@ -204,3 +204,4 @@ for (const plugin of BUILTIN_PLUGINS) {
 }
 
 export { pluginRegistry };
+export { pluginContext, usePluginContext } from "./context";

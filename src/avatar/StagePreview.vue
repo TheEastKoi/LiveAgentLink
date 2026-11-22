@@ -4,6 +4,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { startAvatarBurst, startAvatarEffect } from "./effects";
 import { pluginStageComponent } from "./plugins/registry";
+import { providePluginContext } from "./plugins/context";
 import { stemOf } from "./link";
 import { api } from "../api";
 import type { AvatarDecoration, ModelView } from "./link";
@@ -49,6 +50,9 @@ let visibilityObserver: IntersectionObserver | null = null;
 let live2dApi: typeof import("./live2d") | null = null;
 let actingSettings: ActingSettings = defaultActingSettings();
 const actingController = new AvatarActingController(actingSettings);
+
+// 与皮套窗口共用同一个插件出口，预览与直播表演走同一条路径
+providePluginContext();
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
 /** TTS 口型：与皮套窗口同一套事件与平滑曲线，250ms 未更新自动失效 */
 let mouthValue = 0;
