@@ -34,7 +34,7 @@ import {
   type Live2dLinkage,
   type WindowRatioId,
 } from "./avatar/link";
-import type { ActingSettings } from "./avatar/acting/types";
+import type { ActingChannel, ActingSettings } from "./avatar/acting/types";
 import {
   DEFAULT_BEHAVIOR_SETTINGS,
   STEP_LABELS,
@@ -218,6 +218,57 @@ async function saveAiAllow(): Promise<void> {
     ElMessage.error(String(error));
   }
 }
+// 每皮肤拟人参数手动绑定：channel -> 参数 id；留空表示按标准参数名自动匹配
+const ACTING_CHANNEL_LABELS: { channel: ActingChannel; label: string }[] = [
+  { channel: "mouthForm", label: "嘴形" },
+  { channel: "gazeX", label: "视线 X" },
+  { channel: "gazeY", label: "视线 Y" },
+  { channel: "eyeOpenL", label: "左眼开合" },
+  { channel: "eyeOpenR", label: "右眼开合" },
+  { channel: "browY_L", label: "左眉高" },
+  { channel: "browY_R", label: "右眉高" },
+  { channel: "browAngle_L", label: "左眉角" },
+  { channel: "browAngle_R", label: "右眉角" },
+  { channel: "browForm_L", label: "左眉形" },
+  { channel: "browForm_R", label: "右眉形" },
+  { channel: "headYaw", label: "头部左右" },
+  { channel: "headPitch", label: "头部俯仰" },
+  { channel: "headRoll", label: "头部倾斜" },
+  { channel: "bodyYaw", label: "身体左右" },
+  { channel: "bodyRoll", label: "身体倾斜" },
+  { channel: "breath", label: "呼吸" },
+];
+/** 皮套窗口加载模型后回报的参数 id 清单（绑定下拉用） */
+const actingCatalog = ref<string[]>([]);
+const actingBindings = reactive<Record<string, string>>({});
+const bindingsOpen = ref(false);
+async function loadActingBindings(): Promise<void> {
+  if (!currentModel.value) return;
+  try {
+    const bindings = await api.getActingBindings(currentModel.value.id);
+    for (const entry of ACTING_CHANNEL_LABELS) {
+      actingBindings[entry.channel] = bindings[entry.channel] ?? "";
+    }
+  } catch {
+    for (const entry of ACTING_CHANNEL_LABELS) actingBindings[entry.channel] = "";
+  }
+}
+watch(currentModel, () => void loadActingBindings(), { immediate: true });
+async function saveActingBindings(): Promise<void> {
+  if (!currentModel.value) return;
+  const payload: Record<string, string> = {};
+  for (const entry of ACTING_CHANNEL_LABELS) {
+    const value = (actingBindings[entry.channel] ?? "").trim();
+    if (value) payload[entry.channel] = value;
+  }
+  try {
+    await api.saveActingBindings(currentModel.value.id, payload);
+    // 通知两个渲染窗口立即生效，无需重新加载模型
+    await emit("avatar-acting-bindings", payload);
+  } catch (error) {
+    ElMessage.error(String(error));
+  }
+}
 const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
 const blacklist = ref("");
 const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
@@ -299,6 +350,7 @@ const ruleDraft = ref<TriggerRule>({
 let unlistenAvatarVisibility: UnlistenFn | undefined;
 let unlistenAvatarSize: UnlistenFn | undefined;
 let unlistenAvatarStageRequest: UnlistenFn | undefined;
+let unlistenActingCatalog: UnlistenFn | undefined;
 let unlistenMockLog: UnlistenFn | undefined;
 
 /** 本地弹幕模拟服务（mock）：进程由 Rust 侧托管，这里只管开关与日志 */
@@ -1589,6 +1641,13 @@ onMounted(async () => {
     // 皮套窗口可能错过比例切换事件，这里补推一次当前尺寸模式
     void pushWindowRatio(currentRatio.value);
   });
+  // 皮套窗口加载模型后回报参数清单，绑定面板据此列出可选项
+  unlistenActingCatalog = await listen<{ modelId: string; ids: string[] }>(
+    "avatar-param-catalog",
+    (event) => {
+      actingCatalog.value = event.payload.ids;
+    },
+  );
   await refreshMockState();
   mockPort.value = mockState.port || 8790;
   // mock 也可能被外部脚本启停，轮询让开关状态保持一致
@@ -1607,6 +1666,7 @@ onBeforeUnmount(() => {
   unlistenAvatarVisibility?.();
   unlistenAvatarSize?.();
   unlistenAvatarStageRequest?.();
+  unlistenActingCatalog?.();
 });
 </script>
 
@@ -2583,6 +2643,33 @@ onBeforeUnmount(() => {
                   <el-checkbox v-model="linkageDraft.acting.channels.body" @change="saveLinkage">身体</el-checkbox>
                   <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="saveLinkage">呼吸</el-checkbox>
                 </div>
+              </div>
+              <div class="linkage-row">
+                <div>
+                  <strong>参数绑定</strong>
+                </div>
+                <div class="binding-head">
+                  <span class="binding-hint">默认按标准参数名自动匹配，皮肤命名不同时才需手动指定</span>
+                  <el-button size="small" plain @click="bindingsOpen = !bindingsOpen">
+                    {{ bindingsOpen ? "收起" : "手动绑定" }}
+                  </el-button>
+                </div>
+              </div>
+              <div v-if="bindingsOpen" class="binding-list">
+                <label v-for="entry in ACTING_CHANNEL_LABELS" :key="entry.channel" class="binding-row">
+                  <span>{{ entry.label }}</span>
+                  <el-select
+                    v-model="actingBindings[entry.channel]"
+                    size="small"
+                    clearable
+                    filterable
+                    placeholder="自动"
+                    :disabled="!actingCatalog.length"
+                    @change="saveActingBindings"
+                  >
+                    <el-option v-for="id in actingCatalog" :key="id" :value="id" :label="id" />
+                  </el-select>
+                </label>
               </div>
               <div class="linkage-row">
                 <div>

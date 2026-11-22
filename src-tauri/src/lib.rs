@@ -485,6 +485,88 @@ fn get_ai_performance_allow(
         .unwrap_or_default())
 }
 
+/// 可手动绑定的语义通道白名单，前后端共用同一套命名。
+const ACTING_CHANNELS: [&str; 17] = [
+    "mouthForm",
+    "gazeX",
+    "gazeY",
+    "eyeOpenL",
+    "eyeOpenR",
+    "browY_L",
+    "browY_R",
+    "browAngle_L",
+    "browAngle_R",
+    "browForm_L",
+    "browForm_R",
+    "headYaw",
+    "headPitch",
+    "headRoll",
+    "bodyYaw",
+    "bodyRoll",
+    "breath",
+];
+
+/// 只保留白名单通道，并丢弃空值（空表 = 全部走标准自动匹配）。
+fn clean_acting_bindings(
+    bindings: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut cleaned = std::collections::HashMap::new();
+    for (channel, parameter_id) in bindings {
+        if !ACTING_CHANNELS.contains(&channel.as_str()) {
+            continue;
+        }
+        let parameter_id = parameter_id.trim().to_owned();
+        if parameter_id.is_empty() {
+            continue;
+        }
+        cleaned.insert(channel, parameter_id);
+    }
+    cleaned
+}
+
+/// 保存某皮肤的拟人通道→参数 id 手动绑定（空表 = 全部走标准自动匹配）。
+#[tauri::command]
+fn save_acting_bindings(
+    model_id: String,
+    bindings: std::collections::HashMap<String, String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cleaned = clean_acting_bindings(bindings);
+    let mut saved = live2d_saved_state(&state);
+    let root = saved
+        .as_object_mut()
+        .ok_or_else(|| "live2d_state 不是对象".to_string())?;
+    let slot = root
+        .entry("actingBindings")
+        .or_insert_with(|| serde_json::json!({}));
+    if !slot.is_object() {
+        *slot = serde_json::json!({});
+    }
+    let map = slot.as_object_mut().expect("actingBindings 已确保为对象");
+    map.insert(
+        model_id,
+        serde_json::to_value(cleaned).map_err(|error| error.to_string())?,
+    );
+    state
+        .repository
+        .save_json_setting("live2d_state", &saved)
+        .map_err(|error| error.to_string())
+}
+
+/// 读取某皮肤的拟人参数绑定（未配置 = 空表）。
+#[tauri::command]
+fn get_acting_bindings(
+    model_id: String,
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<String, String> {
+    let saved = live2d_saved_state(&state);
+    saved
+        .get("actingBindings")
+        .and_then(|value| value.get(&model_id))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn cancel_reply_task(task_id: String, state: State<'_, AppState>) -> Result<(), String> {
     state
@@ -2569,6 +2651,8 @@ pub fn run() {
             report_avatar_catalog,
             save_ai_performance_allow,
             get_ai_performance_allow,
+            get_acting_bindings,
+            save_acting_bindings,
             process_assistant_event,
             test_assistant_ai,
             list_ai_models,
@@ -2615,4 +2699,22 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod acting_binding_tests {
+    use super::{clean_acting_bindings, ACTING_CHANNELS};
+    use std::collections::HashMap;
+
+    #[test]
+    fn keeps_whitelisted_channels_and_drops_empty_values() {
+        let mut raw = HashMap::new();
+        raw.insert("mouthForm".to_string(), "  ParamMouthForm  ".to_string());
+        raw.insert("gazeX".to_string(), "   ".to_string());
+        raw.insert("notAChannel".to_string(), "ParamFoo".to_string());
+        let cleaned = clean_acting_bindings(raw);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned.get("mouthForm").map(String::as_str), Some("ParamMouthForm"));
+        assert_eq!(ACTING_CHANNELS.len(), 17);
+    }
 }

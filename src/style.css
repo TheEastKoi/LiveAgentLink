@@ -2489,6 +2489,40 @@ button {
   white-space: nowrap;
 }
 
+/* 拟人参数手动绑定：默认收起，展开后两列 */
+.binding-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.binding-hint {
+  color: #8a94a8;
+  font-size: 12px;
+}
+
+.binding-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px 18px;
+  padding: 12px 0 4px 8px;
+  border-top: 1px dashed #eef1f7;
+}
+
+.binding-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.binding-row > span {
+  color: #6b7690;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 /* 话题预设配置（AI 互动页） */
 .topic-grid {
   display: flex;

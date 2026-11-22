@@ -2,7 +2,7 @@ import type { AvatarLive2DModel } from "../live2d";
 import { emotionBaseline, allChannels } from "./emotions";
 import { GestureLayer } from "./gestures";
 import { IdleLayer } from "./idle";
-import { buildActingProfile, denormalize, readParameter, toModelOffset } from "./parameters";
+import { buildActingProfile, denormalize, readModelParameters, readParameter, toModelOffset } from "./parameters";
 import type {
   ActingChannel,
   ActingController,
@@ -33,6 +33,8 @@ const STATIC_PLAN_DURATION_MS = 4000;
 export class AvatarActingController implements ActingController {
   private model: AvatarLive2DModel | null = null;
   private profile: ActingModelProfile | null = null;
+  private modelId: string | null = null;
+  private overrides: Partial<Record<ActingChannel, string>> = {};
   private settings: ActingSettings;
   private idle: IdleLayer;
   private gestures = new GestureLayer();
@@ -203,9 +205,30 @@ export class AvatarActingController implements ActingController {
     this.settings = settings;
   }
 
-  /** 扫描当前模型并重建 profile */
-  rebuildProfile(modelId: string, model: AvatarLive2DModel): void {
-    this.setModel(model, buildActingProfile(modelId, model));
+  /** 扫描当前模型并重建 profile（overrides 为每皮肤手动绑定） */
+  rebuildProfile(
+    modelId: string,
+    model: AvatarLive2DModel,
+    overrides: Partial<Record<ActingChannel, string>> = {},
+  ): void {
+    this.modelId = modelId;
+    this.overrides = overrides;
+    this.setModel(model, buildActingProfile(modelId, model, overrides));
+  }
+
+  /** 换绑后原地重建，不重新加载模型 */
+  applyBindings(overrides: Partial<Record<ActingChannel, string>>): void {
+    if (!this.model || !this.modelId) {
+      this.overrides = overrides;
+      return;
+    }
+    this.rebuildProfile(this.modelId, this.model, overrides);
+  }
+
+  /** 当前模型的全部参数 id，供绑定面板下拉 */
+  parameterIds(): string[] {
+    if (!this.model) return [];
+    return readModelParameters(this.model).map((param) => param.id);
   }
 
   /** 当前已绑定通道数，用于 UI 展示能力状态 */

@@ -5,6 +5,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { startAvatarBurst, startAvatarEffect } from "./effects";
 import { pluginStageComponent } from "./plugins/registry";
 import { stemOf } from "./link";
+import { api } from "../api";
 import type { AvatarDecoration, ModelView } from "./link";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type { AvatarLive2DModel } from "./live2d";
@@ -158,6 +159,11 @@ async function bindPreviewEvents(): Promise<void> {
     await listen<ActingSettings>("avatar-acting-settings", (event) => {
       actingSettings = event.payload;
       actingController.updateSettings(event.payload);
+    }),
+  );
+  unlistenFns.push(
+    await listen<Record<string, string>>("avatar-acting-bindings", (event) => {
+      actingController.applyBindings(event.payload);
     }),
   );
   unlistenFns.push(
@@ -342,7 +348,12 @@ async function loadModel(): Promise<void> {
     live2d.enableHighPrecisionMask(next);
     live2d.preserveHiDpiBacking(next);
     // 预览窗口也接入微表情控制器
-    actingController.rebuildProfile(info.id, next);
+    const bindings = await api.getActingBindings(info.id).catch(() => ({}));
+    if (token !== loadToken) {
+      next.destroy();
+      return;
+    }
+    actingController.rebuildProfile(info.id, next, bindings);
     actingController.updateSettings(actingSettings);
     const cubismModel = next.model;
     if (cubismModel) {

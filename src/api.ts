@@ -154,6 +154,11 @@ export const api = {
   prepareSingAudio: (songmid: string, raw?: boolean) =>
     invoke<{ file: string; converted: boolean }>("prepare_sing_audio", { songmid, raw }),
   getLive2dState: () => invoke<Live2dUiState>("get_live2d_state"),
+  /** 每皮肤拟人参数手动绑定：channel -> 参数 id（空 = 标准自动匹配） */
+  getActingBindings: (modelId: string) =>
+    invoke<Record<string, string>>("get_acting_bindings", { modelId }),
+  saveActingBindings: (modelId: string, bindings: Record<string, string>) =>
+    invoke<void>("save_acting_bindings", { modelId, bindings }),
   saveLive2dState: (currentModelId: string, linkage: unknown) =>
     invoke<void>("save_live2d_state", { currentModelId, linkage }),
   setLive2dRoot: (path: string) =>

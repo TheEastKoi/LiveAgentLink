@@ -292,8 +292,19 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     enableHighPrecisionMask(next);
     preserveHiDpiBacking(next);
     // 微表情控制器在 motion/expression/physics/pose 求值后、model.update 提交前注入参数
-    actingController.rebuildProfile(info.id, next);
+    // 先取该皮肤的手动参数绑定，再据此建立 profile
+    const bindings = await api.getActingBindings(info.id).catch(() => ({}));
+    if (token !== loadToken) {
+      next.destroy();
+      canvas.remove();
+      return;
+    }
+    actingController.rebuildProfile(info.id, next, bindings);
     actingController.updateSettings(actingSettings.value);
+    await emit("avatar-param-catalog", {
+      modelId: info.id,
+      ids: actingController.parameterIds(),
+    });
     const cubismModel = next.model;
     if (cubismModel) {
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
@@ -516,6 +527,9 @@ onMounted(async () => {
     }),
     await listen<WindowRatioId>("avatar-window-ratio", (event) => {
       ratioMode.value = normalizeWindowRatio(event.payload);
+    }),
+    await listen<Record<string, string>>("avatar-acting-bindings", (event) => {
+      actingController.applyBindings(event.payload);
     }),
     await listen("avatar-reset", resetPose),
     await listen<ActingSettings>("avatar-acting-settings", (event) => {
