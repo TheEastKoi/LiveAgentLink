@@ -1,0 +1,12 @@
+{
+  "name": "live2d-motion",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Live2D 动作编排 CLI：与前端面板共用 src/avatar/motion-editor/core 的编解码逻辑",
+  "type": "module",
+  "scripts": {
+    "probe": "tsx src/cli.ts probe",
+    "roundtrip": "tsx src/cli.ts roundtrip",
+    "bake": "tsx src/cli.ts bake"
+  }
+}

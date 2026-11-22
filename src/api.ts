@@ -159,6 +159,12 @@ export const api = {
     invoke<Record<string, string>>("get_acting_bindings", { modelId }),
   saveActingBindings: (modelId: string, bindings: Record<string, string>) =>
     invoke<void>("save_acting_bindings", { modelId, bindings }),
+  /** 动作编排：读取皮肤的 cdi3 参数表与已有动作名 */
+  readMotionEditorModel: (modelId: string) =>
+    invoke<{ cdi: unknown; motions: string[] }>("read_motion_editor_model", { modelId }),
+  /** 动作编排：把 motion3 JSON 写入皮肤 Animation 目录，返回相对路径 */
+  saveMotion3: (modelId: string, name: string, json: string) =>
+    invoke<string>("save_motion3", { modelId, name, json }),
   saveLive2dState: (currentModelId: string, linkage: unknown) =>
     invoke<void>("save_live2d_state", { currentModelId, linkage }),
   setLive2dRoot: (path: string) =>

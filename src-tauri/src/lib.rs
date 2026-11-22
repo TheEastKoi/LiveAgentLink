@@ -567,6 +567,116 @@ fn get_acting_bindings(
         .unwrap_or_default()
 }
 
+/// 解析皮肤目录，并拒绝越界路径。
+fn live2d_model_dir(state: &AppState, model_id: &str) -> Result<std::path::PathBuf, String> {
+    if model_id.trim().is_empty() || model_id.contains("..") || model_id.contains(':') {
+        return Err("皮肤 ID 不合法".to_owned());
+    }
+    let root = state
+        .live2d_root
+        .read()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let dir = root.join(model_id.replace('\\', "/"));
+    if !dir.is_dir() {
+        return Err(format!("皮肤目录不存在：{}", dir.to_string_lossy()));
+    }
+    Ok(dir)
+}
+
+/// 动作编排：读取皮肤的 cdi3 参数表与已有动作列表。
+#[tauri::command]
+fn read_motion_editor_model(
+    model_id: String,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    let mut cdi: Option<serde_json::Value> = None;
+    for entry in std::fs::read_dir(&dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.ends_with(".cdi3.json"))
+                .unwrap_or(false)
+        {
+            let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+            cdi = serde_json::from_str(&text).ok();
+            break;
+        }
+    }
+    let mut motions: Vec<String> = Vec::new();
+    let animation = dir.join("Animation");
+    if let Ok(entries) = std::fs::read_dir(&animation) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(".motion3.json") {
+                    motions.push(name.trim_end_matches(".motion3.json").to_owned());
+                }
+            }
+        }
+    }
+    motions.sort();
+    Ok(serde_json::json!({ "cdi": cdi, "motions": motions }))
+}
+
+/// 动作编排：把 motion3.json 写入皮肤的 Animation 目录。
+#[tauri::command]
+fn save_motion3(
+    model_id: String,
+    name: String,
+    json: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    let clean = name.trim().trim_end_matches(".motion3.json");
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains(':')
+    {
+        return Err("动作名不能为空，且不能包含路径分隔符".to_owned());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&json).map_err(|error| format!("动作 JSON 解析失败：{error}"))?;
+    let meta = value
+        .get("Meta")
+        .and_then(|meta| meta.as_object())
+        .ok_or_else(|| "动作 JSON 缺少 Meta".to_owned())?;
+    let duration = meta
+        .get("Duration")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0);
+    if !(duration > 0.0) {
+        return Err("动作时长必须大于 0".to_owned());
+    }
+    let curve_count = meta
+        .get("CurveCount")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+    let curves = value
+        .get("Curves")
+        .and_then(|value| value.as_array())
+        .map(|curves| curves.len() as i64)
+        .unwrap_or(0);
+    if curve_count != curves {
+        return Err(format!(
+            "CurveCount({curve_count}) 与 Curves 数量({curves}) 不一致"
+        ));
+    }
+    let animation = dir.join("Animation");
+    if !animation.is_dir() {
+        std::fs::create_dir_all(&animation).map_err(|error| error.to_string())?;
+    }
+    let target = animation.join(format!("{clean}.motion3.json"));
+    let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())?;
+    Ok(format!("Animation/{clean}.motion3.json"))
+}
+
 #[tauri::command]
 fn cancel_reply_task(task_id: String, state: State<'_, AppState>) -> Result<(), String> {
     state
@@ -2650,6 +2760,8 @@ pub fn run() {
             get_ai_performance_allow,
             get_acting_bindings,
             save_acting_bindings,
+            read_motion_editor_model,
+            save_motion3,
             process_assistant_event,
             test_assistant_ai,
             list_ai_models,

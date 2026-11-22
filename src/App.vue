@@ -56,6 +56,7 @@ import { dispatchGiftChoreography, mainFeed, pluginFeedKey, pushDanmaku } from "
 import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
+import MotionEditor from "./avatar/motion-editor/MotionEditor.vue";
 import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
@@ -74,7 +75,7 @@ function newId(): string {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 /** Live2D 页内子 tab：皮肤管理 / 直播互动（互动玩法 + AI 联动等商业互动） */
-const live2dSection = ref<"skin" | "interaction">("skin");
+const live2dSection = ref<"skin" | "interaction" | "motion">("skin");
 
 const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "assistant", label: "直播弹幕助手", short: "LIVE" },
@@ -2233,6 +2234,13 @@ onBeforeUnmount(() => {
           >
             直播互动
           </button>
+          <button
+            type="button"
+            :class="{ active: live2dSection === 'motion' }"
+            @click="live2dSection = 'motion'"
+          >
+            动作编排
+          </button>
         </div>
         <div v-show="live2dSection === 'skin'">
         <div class="live2d-grid">
@@ -2310,7 +2318,7 @@ onBeforeUnmount(() => {
           </section>
         </div>
         </div>
-        <div v-show="live2dSection !== 'skin'" class="interaction-stack">
+        <div v-show="live2dSection === 'interaction'" class="interaction-stack">
         <div class="live2d-grid">
           <section class="panel">
             <div class="panel-header">
@@ -2750,6 +2758,10 @@ onBeforeUnmount(() => {
           </section>
         </div>
         </div>
+        <div v-show="live2dSection === 'motion'" class="motion-stack">
+          <MotionEditor />
+        </div>
+
         <div v-show="live2dSection === 'skin'" class="live2d-row-gap">
         <div class="live2d-grid">
           <section class="panel">
