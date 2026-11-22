@@ -321,11 +321,13 @@ fn parse_acting_plan(value: &Value) -> Option<ActingPlan> {
                     let at = item
                         .get("at")
                         .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
                         .unwrap_or_default()
                         .clamp(0.0, 1.0);
                     let strength = item
                         .get("strength")
                         .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
                         .unwrap_or(0.5)
                         .clamp(0.0, 1.0);
                     Some(ActingBeat {
@@ -340,8 +342,35 @@ fn parse_acting_plan(value: &Value) -> Option<ActingPlan> {
     Some(ActingPlan {
         gaze,
         gesture,
-        beats,
+        beats: sanitize_beats(beats),
     })
+}
+
+/// 节拍归一化：按时间排序、200ms 内合并（保留更强者）、最多 8 条。
+///
+/// AI 返回的节拍可能密度过高、时间乱序或出现非有限数，这里统一收敛，
+/// 保证渲染侧拿到的计划是有限、有序、可控长度的。
+fn sanitize_beats(mut beats: Vec<ActingBeat>) -> Vec<ActingBeat> {
+    const MAX_BEATS: usize = 8;
+    const MERGE_WINDOW: f64 = 0.2;
+
+    beats.retain(|beat| beat.at.is_finite() && beat.strength.is_finite());
+    beats.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut merged: Vec<ActingBeat> = Vec::with_capacity(beats.len().min(MAX_BEATS));
+    for beat in beats {
+        match merged.last_mut() {
+            Some(last) if beat.at - last.at < MERGE_WINDOW => {
+                if beat.strength > last.strength {
+                    last.strength = beat.strength;
+                    last.action = beat.action;
+                }
+            }
+            _ => merged.push(beat),
+        }
+    }
+    merged.truncate(MAX_BEATS);
+    merged
 }
 
 pub struct Interaction {
@@ -1340,5 +1369,71 @@ mod tests {
         })
         .await
         .expect("failed via public output");
+    }
+
+    fn beat(at: f64, action: &str, strength: f64) -> ActingBeat {
+        ActingBeat {
+            at,
+            action: action.to_owned(),
+            strength,
+        }
+    }
+
+    #[test]
+    fn sanitize_beats_sorts_merges_and_caps() {
+        // 乱序 + 200ms 内密集 + 超过 8 条
+        let raw = vec![
+            beat(0.90, "nod", 0.4),
+            beat(0.10, "blink", 0.3),
+            beat(0.15, "nod", 0.9),
+            beat(0.50, "glanceLeft", 0.5),
+            beat(0.55, "glanceRight", 0.2),
+            beat(0.60, "emphasize", 0.6),
+            beat(0.65, "nod", 0.2),
+            beat(0.70, "blink", 0.3),
+            beat(0.75, "nod", 0.4),
+            beat(0.80, "glanceLeft", 0.5),
+            beat(0.85, "glanceRight", 0.6),
+            beat(0.95, "emphasize", 0.7),
+        ];
+        let out = sanitize_beats(raw);
+        assert!(out.len() <= 8, "节拍最多 8 条，实际 {}", out.len());
+        assert!(
+            out.windows(2).all(|pair| pair[0].at <= pair[1].at),
+            "输出必须按时间升序"
+        );
+        // 0.10 与 0.15 合并，保留更强者（nod/0.9）
+        assert_eq!(out[0].at, 0.10);
+        assert_eq!(out[0].action, "nod");
+        assert_eq!(out[0].strength, 0.9);
+        assert!(out.iter().all(|b| (0.0..=1.0).contains(&b.at)));
+    }
+
+    #[test]
+    fn parse_acting_plan_guards_beats() {
+        let raw = serde_json::json!({
+            "gaze": "left",
+            "gesture": "nod",
+            "beats": [
+                { "at": 0.5, "action": "nod", "strength": 0.5 },
+                { "at": 0.52, "action": "blink", "strength": 0.8 },
+                { "at": 1.6, "action": "nod", "strength": 1.4 },
+                { "at": -0.2, "action": "nod", "strength": 0.3 },
+                { "at": 0.1, "action": "dance", "strength": 0.5 },
+                { "at": 0.2, "action": "nod", "strength": 0.5 },
+                { "at": 0.3, "action": "nod", "strength": 0.5 },
+                { "at": 0.4, "action": "nod", "strength": 0.5 },
+                { "at": 0.6, "action": "nod", "strength": 0.5 },
+                { "at": 0.7, "action": "nod", "strength": 0.5 },
+                { "at": 0.8, "action": "nod", "strength": 0.5 },
+                { "at": 0.9, "action": "nod", "strength": 0.5 }
+            ]
+        });
+        let plan = parse_acting_plan(&raw).expect("acting 可解析");
+        assert_eq!(plan.gaze, "left");
+        assert_eq!(plan.gesture, "nod");
+        assert!(plan.beats.len() <= 8);
+        assert!(plan.beats.iter().all(|b| (0.0..=1.0).contains(&b.at)));
+        assert!(plan.beats.iter().all(|b| BEAT_ACTIONS.contains(&b.action.as_str())));
     }
 }
