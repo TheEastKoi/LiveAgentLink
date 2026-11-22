@@ -22,7 +22,7 @@ interface CaptureOptions {
 
 const WASM_BASE = "/mediapipe/wasm";
 const MODEL_URL = "/mediapipe/models/face_landmarker.task";
-const BUNDLE_URL = "/mediapipe/vision_bundle.mjs";
+const BUNDLE_URL = "/mediapipe/vision_bundle.js";
 
 const HEAD_SCALE = 30;
 const MAX_KEYS = 240;
