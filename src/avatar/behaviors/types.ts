@@ -207,6 +207,7 @@ export function normalizeBehaviorStep(raw: unknown): BehaviorStep | null {
     step.durationMs = clampNum(value.durationMs, 400, 15000, 2400);
   } else if (kind === "song") {
     step.songName = cleanText(value.songName).slice(0, 100);
+    step.songMode = value.songMode === "sing" ? "sing" : value.songMode === "listen" ? "listen" : undefined;
   } else {
     step.text = cleanText(value.text).slice(0, 200);
   }

@@ -1660,6 +1660,20 @@ button {
   font-weight: 400;
 }
 
+.behavior-detail-head > .el-button {
+  margin-left: auto;
+}
+
+.behavior-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.behavior-file-input {
+  display: none;
+}
+
 .behavior-item {
   position: relative;
   border: 1px solid #eef1f7;

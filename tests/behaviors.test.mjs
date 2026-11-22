@@ -157,3 +157,32 @@ test("停用的旧礼物插件不参与迁移", () => {
   ];
   assert.equal(migrateGiftMappings(decorations).length, 0);
 });
+
+test("导出再导入的配置保持触发器与步骤内容", () => {
+  const settings = {
+    enabled: true,
+    triggers: [
+      {
+        id: "t1",
+        kind: "keyword",
+        label: "点歌",
+        match: "点歌",
+        enabled: true,
+        cooldownSec: 5,
+        intervalSec: 0,
+        steps: [
+          { id: "s1", kind: "song", songName: "", songMode: "listen", delayMs: 0 },
+          { id: "s2", kind: "subtitle", text: "点歌中", delayMs: 0 },
+        ],
+      },
+    ],
+  };
+  const restored = normalizeBehaviorSettings(JSON.parse(JSON.stringify(settings)));
+  assert.equal(restored.triggers.length, 1);
+  const trigger = restored.triggers[0];
+  assert.equal(trigger.match, "点歌");
+  assert.equal(trigger.steps.length, 2);
+  assert.equal(trigger.steps[0].songMode, "listen");
+  assert.equal(trigger.steps[1].text, "点歌中");
+  assert.equal(trigger.cooldownSec, 5);
+});

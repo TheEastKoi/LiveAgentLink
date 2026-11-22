@@ -41,6 +41,7 @@ import {
   TRIGGER_LABELS,
   createBehaviorStep,
   createBehaviorTrigger,
+  normalizeBehaviorSettings,
   type BehaviorStepKind,
   type BehaviorTrigger,
   type TriggerKind,
@@ -787,6 +788,7 @@ const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
 ];
 const activeBehaviorCategory = ref<TriggerKind | "song">("gift");
 const behaviorEditingId = ref("");
+const behaviorImportInput = ref<HTMLInputElement>();
 /** 右侧展开编辑的触发器：点「编辑」向下展开 */
 const editingTrigger = computed(
   () => linkageDraft.behaviors.triggers.find((item) => item.id === behaviorEditingId.value) ?? null,
@@ -822,6 +824,38 @@ function addBehaviorTrigger(kind: TriggerKind): void {
   linkageDraft.behaviors.triggers.push(trigger);
   behaviorEditingId.value = trigger.id;
   saveLinkage();
+}
+
+/** 导出当前触发器配置，方便备份或换机器 */
+function exportBehaviors(): void {
+  const blob = new Blob([JSON.stringify(linkageDraft.behaviors, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "live2d-behaviors.json";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+/** 导入时整体替换，normalize 负责补齐字段与各项上限 */
+async function importBehaviors(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text()) as unknown;
+    const next = normalizeBehaviorSettings(parsed);
+    linkageDraft.behaviors = next;
+    behaviorEditingId.value = "";
+    syncBehaviorTimers();
+    await saveLinkage();
+    ElMessage.success(`已导入 ${next.triggers.length} 条触发器`);
+  } catch {
+    ElMessage.error("导入失败：文件不是有效的触发器配置");
+  }
 }
 
 function removeBehaviorTrigger(id: string): void {
@@ -2326,6 +2360,17 @@ onBeforeUnmount(() => {
                       plain
                       @click="addBehaviorTrigger(activeBehaviorCategory)"
                     >+ 新建{{ activeBehaviorLabel }}</el-button>
+                    <div v-if="activeBehaviorCategory !== 'song'" class="behavior-file-actions">
+                      <el-button size="small" plain @click="exportBehaviors">导出</el-button>
+                      <el-button size="small" plain @click="behaviorImportInput?.click()">导入</el-button>
+                      <input
+                        ref="behaviorImportInput"
+                        type="file"
+                        accept="application/json,.json"
+                        class="behavior-file-input"
+                        @change="importBehaviors"
+                      />
+                    </div>
                     <div id="song-enable-slot" v-show="activeBehaviorCategory === 'song'" class="song-enable-slot"></div>
                   </div>
                   <!-- 弹幕点歌：配置与队列由 LiveAssistant Teleport 进来 -->
