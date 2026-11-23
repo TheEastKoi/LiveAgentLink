@@ -99,6 +99,39 @@ export function collectEditableParams(cdi: unknown): EditableParam[] {
   return result;
 }
 
+/**
+ * 模型的全部参数（过滤分隔符/水印这类非参数项）。
+ * 用于动捕映射的目标候选：手臂等参数不在左侧可编排白名单里，但仍可作为映射目标。
+ */
+export function collectAllParams(cdi: unknown): EditableParam[] {
+  const params: CdiParameter[] =
+    cdi && typeof cdi === "object" && Array.isArray((cdi as { Parameters?: CdiParameter[] }).Parameters)
+      ? ((cdi as { Parameters: CdiParameter[] }).Parameters ?? [])
+      : [];
+  const groups: CdiGroup[] =
+    cdi && typeof cdi === "object" && Array.isArray((cdi as { ParameterGroups?: CdiGroup[] }).ParameterGroups)
+      ? ((cdi as { ParameterGroups: CdiGroup[] }).ParameterGroups ?? [])
+      : [];
+  const groupName = new Map<string, string>();
+  for (const group of groups) {
+    if (group.Id) {
+      groupName.set(group.Id, group.Name ?? group.Id);
+    }
+  }
+
+  const result: EditableParam[] = [];
+  const seen = new Set<string>();
+  for (const param of params) {
+    const id = param.Id ?? "";
+    if (!id || seen.has(id)) continue;
+    // Divider*/Paramshuiyin* 是模型作者放的分隔线与水印开关，不是可驱动参数。
+    if (/^Divider/i.test(id) || /^Paramshuiyin/i.test(id)) continue;
+    seen.add(id);
+    result.push({ id, name: param.Name ?? id, group: param.GroupId ? (groupName.get(param.GroupId) ?? "") : "" });
+  }
+  return result;
+}
+
 /** 已导出曲线中是否混入了不可编辑参数（用于导出前校验与提示）。 */
 export function findUneditableCurves(curves: Motion3Curve[]): string[] {
   const allowed = new Set(STANDARD_EDITABLE);

@@ -1,7 +1,7 @@
 /**
- * 视频动捕：用 MediaPipe FaceLandmarker 逐帧读取人脸，映射成 Live2D 控制器参数曲线。
- *
- * 只做「素材 → 关键帧」这一步，不碰渲染：输出归一化时间的关键帧，交给编辑器换算成 motion3。
+ * 视频动捕（人脸）：用 MediaPipe FaceLandmarker 逐帧读取人脸，输出特征原始量时间序列
+ * （头部三轴角度为弧度，眼/嘴/眉为 0~1 或 -1~1）。
+ * 特征 → 参数的映射由 capture/mapping.ts 负责，这里只产出特征原始量。
  * MediaPipe 运行时与模型放在 public/mediapipe，运行时按 URL 动态加载，不打进主包。
  */
 export interface CaptureSample {
@@ -12,6 +12,7 @@ export interface CaptureSample {
 export interface CaptureResult {
   duration: number;
   frames: number;
+  /** 特征 key（headX/eyeL/...）→ 归一化时间样本。 */
   curves: Record<string, CaptureSample[]>;
 }
 
@@ -23,12 +24,26 @@ interface CaptureOptions {
 const WASM_BASE = "/mediapipe/wasm";
 const MODEL_URL = "/mediapipe/models/face_landmarker.task";
 const BUNDLE_URL = "/mediapipe/vision_bundle.js";
-
-const HEAD_SCALE = 30;
 const MAX_KEYS = 240;
 
-function clamp(value: number, min: number, max: number): number {
+/** 动捕采样帧率：滤波器按固定 dt 设计，导出供转换层使用。 */
+export const CAPTURE_FPS = 15;
+
+export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** 均匀抽稀到 max 个点，首尾必保留。 */
+export function decimate(samples: CaptureSample[], max = MAX_KEYS): CaptureSample[] {
+  if (samples.length <= max) {
+    return samples;
+  }
+  const step = (samples.length - 1) / (max - 1);
+  const result: CaptureSample[] = [];
+  for (let index = 0; index < max; index += 1) {
+    result.push(samples[Math.round(index * step)]);
+  }
+  return result;
 }
 
 function blend(blendshapes: { categories: Array<{ categoryName: string; score: number }> }[] | undefined): Record<string, number> {
@@ -52,40 +67,11 @@ function headAngles(matrix: ArrayLike<number> | undefined): { yaw: number; pitch
   return { yaw, pitch, roll };
 }
 
-/** 均匀抽稀，保留首尾。 */
-function decimate(samples: CaptureSample[]): CaptureSample[] {
-  if (samples.length <= MAX_KEYS) {
-    return samples;
-  }
-  const step = samples.length / MAX_KEYS;
-  const result: CaptureSample[] = [];
-  for (let index = 0; index < MAX_KEYS; index += 1) {
-    result.push(samples[Math.min(samples.length - 1, Math.floor(index * step))]);
-  }
-  const last = samples[samples.length - 1];
-  if (result[result.length - 1] !== last) {
-    result.push(last);
-  }
-  return result;
-}
-
-/** 指数平滑，抑制逐帧抖动。 */
-class Smooth {
-  private value: number | null = null;
-
-  constructor(private readonly alpha = 0.45) {}
-
-  push(next: number): number {
-    this.value = this.value === null ? next : this.value + (next - this.value) * this.alpha;
-    return this.value;
-  }
-}
-
 export async function captureFaceFromVideo(
   video: HTMLVideoElement,
   options: CaptureOptions = {},
 ): Promise<CaptureResult> {
-  const fps = options.fps ?? 15;
+  const fps = options.fps ?? CAPTURE_FPS;
   const duration = video.duration;
   if (!Number.isFinite(duration) || duration <= 0) {
     throw new Error("视频没有可用的时长，换一个文件试试");
@@ -126,17 +112,6 @@ export async function captureFaceFromVideo(
   }
 
   const curves: Record<string, CaptureSample[]> = {};
-  const smooth = {
-    yaw: new Smooth(),
-    pitch: new Smooth(),
-    roll: new Smooth(),
-    eyeL: new Smooth(),
-    eyeR: new Smooth(),
-    mouthOpen: new Smooth(),
-    mouthForm: new Smooth(),
-    browL: new Smooth(),
-    browR: new Smooth(),
-  };
   const push = (id: string, t: number, value: number) => {
     (curves[id] ??= []).push({ t, value });
   };
@@ -163,23 +138,25 @@ export async function captureFaceFromVideo(
       const mouthForm = clamp((shapes.mouthSmileLeft ?? 0) - (shapes.mouthFrownLeft ?? 0), -1, 1);
       const browL = clamp((shapes.browInnerUp ?? 0) * 0.6 + (shapes.browOuterUpLeft ?? 0) * 0.4, 0, 1);
       const browR = clamp((shapes.browInnerUp ?? 0) * 0.6 + (shapes.browOuterUpRight ?? 0) * 0.4, 0, 1);
-      push("ParamAngleX", t, clamp(smooth.yaw.push(head.yaw) * HEAD_SCALE, -30, 30));
-      push("ParamAngleY", t, clamp(smooth.pitch.push(head.pitch) * HEAD_SCALE, -30, 30));
-      push("ParamAngleZ", t, clamp(smooth.roll.push(head.roll) * HEAD_SCALE, -30, 30));
-      push("ParamEyeLOpen", t, smooth.eyeL.push(eyeL));
-      push("ParamEyeROpen", t, smooth.eyeR.push(eyeR));
-      push("ParamMouthOpenY", t, smooth.mouthOpen.push(mouthOpen));
-      push("ParamMouthForm", t, smooth.mouthForm.push(mouthForm));
-      push("ParamBrowLY", t, smooth.browL.push(browL));
-      push("ParamBrowRY", t, smooth.browR.push(browR));
+      // 原始量直出：平滑（One Euro）与惯性在转换层按映射设置统一施加。
+      push("headX", t, head.yaw);
+      push("headY", t, head.pitch);
+      push("headZ", t, head.roll);
+      push("eyeL", t, clamp(eyeL, 0, 1));
+      push("eyeR", t, clamp(eyeR, 0, 1));
+      push("mouthOpen", t, mouthOpen);
+      push("mouthForm", t, mouthForm);
+      push("browL", t, browL);
+      push("browR", t, browR);
+      push("squintL", t, clamp(shapes.eyeSquintLeft ?? 0, 0, 1));
+      push("squintR", t, clamp(shapes.eyeSquintRight ?? 0, 0, 1));
+      push("cheekPuff", t, clamp(shapes.cheekPuff ?? 0, 0, 1));
+      push("tongueOut", t, clamp(shapes.tongueOut ?? 0, 0, 1));
       options.onProgress?.((frame + 1) / (total + 1));
     }
   } finally {
     landmarker.close();
   }
 
-  for (const id of Object.keys(curves)) {
-    curves[id] = decimate(curves[id]);
-  }
   return { duration, frames: total + 1, curves };
 }

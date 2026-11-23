@@ -1,6 +1,6 @@
 # 开发日志 / 换机交接
 
-> 最后更新：2026-11-23（动作编排工具完成）
+> 最后更新：2026-11-23（A4：时间轴高级编辑）
 > 分支：`feature/ai-acting-controller`（基于 `main`，已推送）
 > 远端：`git@gitee.com:the-east-koi/live-agent-link.git`
 
@@ -86,10 +86,17 @@ E:\models\start-breeze.bat
 - 入口：Live2D → **动作编排**（第三子标签）
 - 面板：`src/avatar/motion-editor/MotionEditor.vue`
 - 编解码：`src/avatar/motion-editor/core/motion3.ts`（段格式与 Cubism 一致，导出重算三个计数）
-- 可编排参数：`core/params.ts`（过滤物理参数，当前模型 86 项）
+- 可编排参数：`core/params.ts`（过滤物理参数，当前模型 86 项；`collectAllParams` 提供全量参数供映射目标选择）
 - 视频动捕：`capture/face.ts`（MediaPipe FaceLandmarker，本地资源在 `public/mediapipe/`）
+- 全身动捕：`capture/pose.ts` + `capture/pose-math.ts`（MediaPipe PoseLandmarker，手臂/身体特征纯函数可单测；`drawPosePreview` 骨架预览叠加在模型预览区，可见点亮色/不可见灰色）
+- 动捕映射：`capture/mapping.ts`（特征→目标参数/增益/反向/惯性，按皮肤存 localStorage；面板「动捕映射」按钮打开；支持模板导出/导入 JSON）
+- 动捕滤波：`capture/filter.ts`（One Euro 去抖 + 弹簧-阻尼惯性，转换层统一施加；capture/face.ts、capture/pose.ts 只出原始量）
+- 时间轴编辑：框选（轨道空白拖动）、多帧成组拖动、复制/粘贴（剪贴板对齐播放头、可跨曲线）、批量删除；属性面板仅单选时显示
+- 导出后自动刷新动作列表（`loadLive2dState(true)`，无需手动重新扫描）
 - 后端：`read_motion_editor_model` / `save_motion3`（`src-tauri/src/lib.rs`）
 - CLI：`tools/live2d-motion/`（`probe` / `roundtrip` / `bake`，tsx 直跑，零依赖）
+
+姿态模型文件：`public/mediapipe/models/pose_landmarker.task`（lite，约 5.5MB；Google 源不可达时可用 hf-mirror 的 litert-community/MediaPipe-PoseLandmarker-Lite 替代下载）
 
 CLI 用法示例：
 
@@ -133,7 +140,8 @@ fe1db8f test(acting): 补拟人控制器单测与节拍解析防护
 
 ## 4. 待办 / 待确认
 
-- **动作编排**：视频动捕与「导出后立即出现在动作列表」需要真机实测（无 Tauri 的浏览器预览里参数列表为空属正常）。
+- **动作编排**：视频动捕（人脸 + 全身）与「导出后立即出现在动作列表」需要真机实测（无 Tauri 的浏览器预览里参数列表为空属正常）。
+- **全身动捕映射调参**：手臂默认目标 LArm/RArm/LForearm/RForearm，增益 0.35、钳制 ±35（小臂 0~45）是拍脑袋初值，需按鲸鱼娘实际效果在「动捕映射」里校准；左右方向反了就用「反向」开关。
 - **CLI 未覆盖视频输入**：目前只有 `probe`/`roundtrip`/`bake`；若要让 CLI 吃视频，建议复用面板导出的关键帧 JSON，避免在 Node 侧引入 MediaPipe 原生依赖。
 - **应用日志未落盘**：后端目前没有日志文件，出问题只能靠复现；建议后续加滚动日志。
 - **参数绑定的折叠状态不记忆**：每次进页面默认收起。
