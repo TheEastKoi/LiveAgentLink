@@ -9,6 +9,7 @@ import {
   keyframesToSegments,
   segmentsToKeyframes,
   msToNormalized,
+  sampleCurve,
 } from "../src/avatar/motion-editor/core/motion3.ts";
 import { collectEditableParams, findUneditableCurves } from "../src/avatar/motion-editor/core/params.ts";
 
@@ -121,4 +122,109 @@ test("导出前能识别混入的不可编排曲线", () => {
     { target: "Parameter", id: "SkirtX2", segments: [0, 0] },
   ]);
   assert.deepEqual(bad, ["FrontHairX1", "SkirtX2"]);
+});
+
+
+test("sampleCurve 按线性、贝塞尔、阶跃与反阶跃采样", () => {
+  const linear = { target: "Parameter", id: "P", segments: [0, 0, 0, 1, 10] };
+  assert.equal(sampleCurve(linear, -1), 0);
+  assert.equal(sampleCurve(linear, 0.5), 5);
+  assert.equal(sampleCurve(linear, 2), 10);
+
+  const bezier = {
+    target: "Parameter",
+    id: "P",
+    segments: [0, 0, 1, 1 / 3, 0, 2 / 3, 10, 1, 10],
+  };
+  assert.ok(Math.abs(sampleCurve(bezier, 0.5) - 5) < 1e-5);
+
+  const stepped = { target: "Parameter", id: "P", segments: [0, 2, 2, 1, 8] };
+  assert.equal(sampleCurve(stepped, 0.5), 2);
+  assert.equal(sampleCurve(stepped, 1), 2);
+
+  const inverse = { target: "Parameter", id: "P", segments: [0, 2, 3, 1, 8] };
+  assert.equal(sampleCurve(inverse, 0.5), 2);
+  assert.equal(sampleCurve(inverse, 1), 8);
+});
+
+test("parseMotion3 拒绝缺 Id、非数字、截断与错误计数", () => {
+  assert.throws(() => parseMotion3({ Curves: [{ Segments: [0, 0] }] }), /缺少 Id/);
+  assert.throws(
+    () => parseMotion3({ Curves: [{ Id: "P", Segments: [0, Number.NaN] }] }),
+    /非数字/,
+  );
+  assert.throws(
+    () => parseMotion3({ Curves: [{ Id: "P", Segments: [0, 0, 1, 0.2, 0] }] }),
+    /截断/,
+  );
+  assert.throws(
+    () => parseMotion3({
+      Meta: { TotalPointCount: 99 },
+      Curves: [{ Id: "P", Segments: [0, 0, 0, 1, 1] }],
+    }),
+    /TotalPointCount 不一致/,
+  );
+});
+
+test("serializeMotion3 拒绝无法形成动画段的单帧曲线", () => {
+  assert.throws(
+    () => serializeMotion3({
+      version: 3,
+      meta: {
+        duration: 1,
+        fps: 60,
+        loop: false,
+        areBeziersRestricted: false,
+        curveCount: 1,
+        totalSegmentCount: 0,
+        totalPointCount: 1,
+        userDataCount: 0,
+        totalUserDataSize: 0,
+      },
+      curves: [{ target: "Parameter", id: "P", segments: [0, 0] }],
+    }),
+    /没有关键帧/,
+  );
+});
+
+test("关键帧编码钳制负时间、保留秒时间并保留淡入淡出元数据", () => {
+  const segments = keyframesToSegments([
+    { t: -0.5, value: 1 },
+    { t: 1.5, value: 2 },
+  ]);
+  assert.deepEqual(segments, [0, 1, 0, 1.5, 2]);
+  const doc = parseMotion3({
+    Meta: { Duration: 2 },
+    Curves: [{ Id: "P", FadeInTime: 0.2, FadeOutTime: 0.3, Segments: segments }],
+  });
+  const out = serializeMotion3(doc);
+  assert.equal(out.Curves[0].FadeInTime, 0.2);
+  assert.equal(out.Curves[0].FadeOutTime, 0.3);
+});
+
+test("IDLE 秒时间与归一化时间轴互转不丢关键帧", () => {
+  const raw = JSON.parse(readFileSync(IDLE_MOTION, "utf8"));
+  const doc = parseMotion3(raw);
+  const converted = doc.curves.map((curve) => {
+    const timelineKeys = segmentsToKeyframes(curve.segments).map((key) => ({
+      ...key,
+      t: key.t / doc.meta.duration,
+    }));
+    assert.ok(timelineKeys.every((key) => key.t >= 0 && key.t <= 1.000001));
+    return keyframesToSegments(
+      timelineKeys.map((key) => ({ ...key, t: key.t * doc.meta.duration })),
+      "linear",
+    );
+  });
+  const counts = converted.reduce(
+    (total, segments) => {
+      const current = countSegments(segments);
+      total.segments += current.segments;
+      total.points += current.points;
+      return total;
+    },
+    { segments: 0, points: 0 },
+  );
+  assert.deepEqual(counts, { segments: 518, points: 539 });
+  assert.equal(converted[0].at(-2), doc.meta.duration);
 });

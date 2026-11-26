@@ -8,7 +8,7 @@
 //     1 Bezier        → [1, c1t, c1v, c2t, c2v, t, v]
 //     2 Stepped       → [2, t, v]
 //     3 InverseStepped→ [3, t, v]
-//   时间 t 归一化到 0..1（相对 Meta.Duration）。
+//   时间 t 使用秒，通常范围为 0..Meta.Duration；编辑器时间轴才归一化到 0..1。
 // Meta 的三个计数必须与段内容一致，否则 Cubism 解析会拒绝：
 //   TotalPointCount = CurveCount + 3 × 贝塞尔段数 + 1 × 其余段数
 
@@ -50,7 +50,7 @@ export interface Motion3Document {
 }
 
 export interface Motion3Keyframe {
-  /** 归一化时间 0..1 */
+  /** 秒，与 motion3.json Segments 的时间单位一致。 */
   t: number;
   value: number;
 }
@@ -221,7 +221,7 @@ export function serializeMotion3(document: Motion3Document): Record<string, unkn
   };
 }
 
-/** 把关键帧（归一化时间）编码成 Segments。贝塞尔用 1/3、2/3 处的水平切线近似。 */
+/** 把关键帧（秒）编码成 Segments。贝塞尔用 1/3、2/3 处的水平切线近似。 */
 export function keyframesToSegments(
   keyframes: Motion3Keyframe[],
   kind: Motion3SegmentKind = "linear",
@@ -230,7 +230,7 @@ export function keyframesToSegments(
     return [];
   }
   const sorted = [...keyframes]
-    .map((frame) => ({ t: Math.min(1, Math.max(0, frame.t)), value: frame.value }))
+    .map((frame) => ({ t: Math.max(0, frame.t), value: frame.value }))
     .sort((a, b) => a.t - b.t);
   const first = sorted[0];
   const segments: number[] = [first.t, first.value];
@@ -288,13 +288,13 @@ export function msToNormalized(ms: number, durationMs: number): number {
   return Math.min(1, Math.max(0, ms / durationMs));
 }
 
-/** 采样某条曲线在归一化时间 t 处的值（线性/贝塞尔/阶跃），超出范围取端点。 */
+/** 采样某条曲线在秒时间 t 处的值（线性/贝塞尔/阶跃），超出范围取端点。 */
 export function sampleCurve(curve: Motion3Curve, t: number): number {
   const segments = curve.segments;
   if (segments.length < 2) {
     return 0;
   }
-  const time = Math.min(1, Math.max(0, t));
+  const time = Math.max(0, t);
   let currentT = segments[0];
   let currentV = segments[1];
   if (time <= currentT) {

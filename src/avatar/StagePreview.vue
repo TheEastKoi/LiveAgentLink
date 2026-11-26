@@ -319,6 +319,8 @@ async function loadModel(): Promise<void> {
   live2dApi = live2d;
   if (token !== loadToken) return;
   const source = await live2d.prepareModelSource(state, info);
+  // 皮肤管理只是小尺寸预览；保留直播窗口原画质，避免同一套 8K 贴图再吃一份显存。
+  source.textureMaxDimension = 2048;
   if (token !== loadToken) return;
   destroyModel();
   const canvas = document.createElement("canvas");

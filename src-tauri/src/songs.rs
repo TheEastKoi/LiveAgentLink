@@ -1,4 +1,8 @@
-use std::{path::Path, process::Command, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,10 +25,77 @@ pub struct Song {
     /// 是否来自歌单连播（观众点歌会把它顶掉）
     #[serde(default)]
     pub autoplay: bool,
+    /// 本地演唱音源路径；非空时不走 QQ 音乐下载
+    #[serde(default)]
+    pub local_path: String,
 }
 
 fn default_play_mode() -> String {
     "listen".to_owned()
+}
+
+const LOCAL_AUDIO_EXTENSIONS: [&str; 7] = ["wav", "flac", "mp3", "m4a", "aac", "mflac", "mp4"];
+
+/// 从用户选择的本地文件构造演唱队列项。songmid 使用路径+大小+修改时间生成，
+/// 同一文件后续会命中转换缓存，但重复选择仍会被队列判重。
+pub fn local_sing_song(input: &str) -> Result<Song, String> {
+    let path = Path::new(input.trim());
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    if !LOCAL_AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        return Err("本地音源仅支持 WAV、FLAC、MP3、M4A、AAC 或普通 mflac 容器".to_owned());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("无法读取本地音源：{error}"))?;
+    let metadata =
+        std::fs::metadata(&canonical).map_err(|error| format!("无法读取本地音源：{error}"))?;
+    if metadata.len() == 0 {
+        return Err("本地音源文件为空".to_owned());
+    }
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .map(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let title = canonical
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("本地音源")
+        .to_owned();
+    let fingerprint = format!(
+        "{}|{}|{}|{}",
+        canonical.display(),
+        metadata.len(),
+        modified_ms,
+        extension
+    );
+    let digest = format!("{:x}", md5::compute(fingerprint.as_bytes()));
+    let songmid = format!("local-{digest}");
+    Ok(Song {
+        id: songmid.clone(),
+        songmid,
+        title,
+        artist: "本地音源".to_owned(),
+        duration_ms: 0,
+        cover: String::new(),
+        web_url: String::new(),
+        requested_by: String::new(),
+        requester_id: String::new(),
+        priority: false,
+        play_mode: "sing".to_owned(),
+        autoplay: false,
+        local_path: canonical.to_string_lossy().into_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -43,6 +114,7 @@ impl Song {
             priority: false,
             play_mode: "listen".to_owned(),
             autoplay: false,
+            local_path: String::new(),
         }
     }
 }
@@ -253,6 +325,85 @@ pub fn sing_cache_name(songmid: &str, converted: bool) -> String {
     }
 }
 
+/// 本地音源目录支持的音频扩展名（与 pick_local_sing_source 的文件过滤保持一致）。
+pub const LOCAL_SOURCE_EXTS: [&str; 6] = ["wav", "flac", "mp3", "m4a", "aac", "mflac"];
+
+/// 本地音源对应的 AI 成品路径：与音源同目录、同主名，加 `_AI.wav` 后缀。
+/// 转换完成后成品存到这里，下次同一首歌直接从目录复用，不再走引擎。
+pub fn cover_path_for(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    source.with_file_name(format!("{stem}_AI.wav"))
+}
+
+/// 音源目录里的一个可演唱文件。
+#[derive(serde::Serialize, Clone)]
+pub struct LocalSourceInfo {
+    pub path: String,
+    pub name: String,
+    /// 目录里是否已有对应的 AI 成品（可直接播放，无需重新转换）。
+    pub converted: bool,
+}
+
+/// 扫描本地音源目录：列出支持的音频文件（`_AI.wav` 成品除外），按文件名排序。
+pub fn list_local_sources(dir: &Path) -> Result<Vec<LocalSourceInfo>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("读取音源目录失败:{error}"))?;
+    let mut sources = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let extension = match path.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) => extension.to_lowercase(),
+            None => continue,
+        };
+        if !LOCAL_SOURCE_EXTS.contains(&extension.as_str()) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if stem.ends_with("_ai") {
+            continue;
+        }
+        sources.push(LocalSourceInfo {
+            path: path.to_string_lossy().into_owned(),
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            converted: cover_path_for(&path).is_file(),
+        });
+    }
+    sources.sort_by_key(|source| source.name.to_lowercase());
+    Ok(sources)
+}
+
+/// 本地原唱缓存保留真实扩展名；经 SVC 转换后统一为 WAV。
+fn local_sing_cache_name(songmid: &str, local_path: &str, converted: bool) -> String {
+    if converted {
+        return format!("{songmid}.svc.wav");
+    }
+    let extension = Path::new(local_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("bin")
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    let extension = if extension.is_empty() {
+        "bin".to_owned()
+    } else {
+        extension
+    };
+    format!("{songmid}.{extension}")
+}
+
 /// 准备一首歌曲的演唱音频：缓存命中直接复用，否则解析 QQ 试听地址下载，
 /// 配置了演唱引擎时再做 SVC 音色转换，结果落盘缓存。
 pub async fn prepare_sing(
@@ -264,7 +415,11 @@ pub async fn prepare_sing(
         return Err("这首歌缺少 songmid，无法准备演唱音频".to_owned());
     }
     let use_svc = !svc.base_url.trim().is_empty();
-    let file_name = sing_cache_name(&song.songmid, use_svc);
+    let file_name = if song.local_path.is_empty() {
+        sing_cache_name(&song.songmid, use_svc)
+    } else {
+        local_sing_cache_name(&song.songmid, &song.local_path, use_svc)
+    };
     let target = cache.join(&file_name);
     if target.is_file()
         && target
@@ -282,6 +437,53 @@ pub async fn prepare_sing(
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|error| error.to_string())?;
+
+    if !song.local_path.is_empty() {
+        // 目录优先：同目录已有 AI 成品（<歌名>_AI.wav）时直接复用，不再走引擎
+        if use_svc {
+            let cover = cover_path_for(Path::new(&song.local_path));
+            if cover.is_file()
+                && cover
+                    .metadata()
+                    .map(|meta| meta.len() > 0)
+                    .unwrap_or(false)
+            {
+                let bytes =
+                    std::fs::read(&cover).map_err(|error| format!("读取 AI 成品失败:{error}"))?;
+                std::fs::write(&target, &bytes)
+                    .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+                return Ok(SingAudio {
+                    file: file_name,
+                    converted: true,
+                });
+            }
+        }
+        let source_bytes = std::fs::read(&song.local_path)
+            .map_err(|error| format!("读取本地音源失败：{error}"))?;
+        if source_bytes.is_empty() {
+            return Err("本地音源文件为空".to_owned());
+        }
+        if !use_svc {
+            std::fs::write(&target, &source_bytes)
+                .map_err(|error| format!("写入本地音源缓存失败：{error}"))?;
+            return Ok(SingAudio {
+                file: file_name,
+                converted: false,
+            });
+        }
+        let converted = convert_with_svc(&client, svc, source_bytes).await?;
+        std::fs::write(&target, &converted).map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+        // 成品存回音源目录，下次直接复用；保存失败不阻断本次播放
+        let cover = cover_path_for(Path::new(&song.local_path));
+        if let Err(error) = std::fs::write(&cover, &converted) {
+            eprintln!("save AI cover to source folder failed: {error}");
+        }
+        return Ok(SingAudio {
+            file: file_name,
+            converted: true,
+        });
+    }
+
     let source_path = cache.join(sing_cache_name(&song.songmid, false));
     let source_bytes = if source_path.is_file()
         && source_path
@@ -327,23 +529,14 @@ pub async fn prepare_sing(
     })
 }
 
-/// QQ 音乐 vkey 解析：拿到可直接播放的试听地址（purl 为空 = VIP 不可试听）
+/// QQ 音乐 vkey 解析：拿到可直接播放的试听地址。
+/// 旧 UrlGetVkey 已会返回 500003；网页端使用 GetVkeyServer/CgiGetVkey，
+/// 且必须带 comm、filename 与 loginflag。匿名不可用的 VIP 曲目会返回 104003。
 async fn resolve_qq_play_url(client: &reqwest::Client, songmid: &str) -> Result<String, String> {
-    let body = serde_json::json!({
-        "req_0": {
-            "module": "vkey.GetVkey",
-            "method": "UrlGetVkey",
-            "param": {
-                "guid": "1234567890",
-                "songmid": [songmid],
-                "songtype": [0],
-                "uin": "0",
-                "platform": "20"
-            }
-        }
-    });
+    let body = qq_play_url_request(songmid);
     let data: serde_json::Value = client
         .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .header("Referer", "https://y.qq.com/")
         .json(&body)
         .send()
         .await
@@ -351,14 +544,168 @@ async fn resolve_qq_play_url(client: &reqwest::Client, songmid: &str) -> Result<
         .json()
         .await
         .map_err(|error| format!("解析试听地址失败:{error}"))?;
-    let purl = data
-        .pointer("/req_0/data/midurlinfo/0/purl")
+    let request_data = data.pointer("/req_0/data");
+    let info = request_data.and_then(|value| value.pointer("/midurlinfo/0"));
+    let purl = info
+        .and_then(|value| value.get("purl"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     if purl.is_empty() {
-        return Err("这首歌无试听权限（可能是 VIP 专享），无法演唱".to_owned());
+        let result = info
+            .and_then(|value| value.get("result"))
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| {
+                data.pointer("/req_0/code")
+                    .and_then(serde_json::Value::as_i64)
+            })
+            .unwrap_or_default();
+        return Err(if result == 104003 {
+            "这首歌无试听权限（可能是 VIP 专享），无法演唱".to_owned()
+        } else {
+            format!("QQ 音乐未返回可用试听地址（错误码 {result}）")
+        });
     }
+    if purl.starts_with("https://") || purl.starts_with("http://") {
+        return Ok(purl.to_owned());
+    }
+    // 实测部分 sip 节点会对有效 purl 返回 404，ws.stream 节点兼容性更好；
+    // check_sing_source 还会实际请求一次，失败可继续尝试其他候选。
     Ok(format!("http://ws.stream.qqmusic.qq.com/{purl}"))
+}
+
+fn qq_play_url_request(songmid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "comm": { "uin": 0, "format": "json", "ct": 24, "cv": 0 },
+        "req_0": {
+            "module": "vkey.GetVkeyServer",
+            "method": "CgiGetVkey",
+            "param": {
+                "filename": [format!("C400{songmid}.m4a")],
+                "guid": "9667980348",
+                "songmid": [songmid],
+                "songtype": [0],
+                "uin": "0",
+                "loginflag": 1,
+                "platform": "20"
+            }
+        }
+    })
+}
+
+/// 通过文件头识别常见音频容器；本地 `.mflac` 若实际是 QQ 加密格式会在这里失败，
+/// 而不是把无法解码的数据继续交给 RVC。
+fn sniff_audio_extension(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"RIFF") {
+        "wav"
+    } else if bytes.starts_with(b"fLaC") {
+        "flac"
+    } else if bytes.starts_with(b"ID3")
+        || bytes.first().is_some_and(|byte| {
+            *byte == 0xFF && bytes.get(1).is_some_and(|byte| *byte & 0xE0 == 0xE0)
+        })
+    {
+        "mp3"
+    } else {
+        "m4a"
+    }
+}
+
+/// 把下载或本地的 M4A/AAC/WAV/FLAC/MP3 解码成 RVC 能稳定读取的 16-bit PCM WAV。
+/// Applio 的精简环境未必安装 FFmpeg，不能直接把扩展名改成 .wav 后交给它。
+fn decode_audio_to_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use symphonia::core::{
+        audio::SampleBuffer,
+        codecs::{DecoderOptions, CODEC_TYPE_NULL},
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::{MediaSourceStream, MediaSourceStreamOptions},
+        meta::MetadataOptions,
+        probe::Hint,
+    };
+
+    let source = std::io::Cursor::new(bytes.to_vec());
+    let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    hint.with_extension(sniff_audio_extension(bytes));
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|error| format!("识别下载音频失败：{error}"))?;
+    let mut format = probed.format;
+    let (track_id, codec_params) = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .map(|track| (track.id, track.codec_params.clone()))
+        .ok_or_else(|| "下载音频中没有可解码的音轨".to_owned())?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|error| format!("创建音频解码器失败：{error}"))?;
+    let mut sample_rate = 0_u32;
+    let mut channel_count = 0_usize;
+    let mut samples = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(format!("读取音频数据失败：{error}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                sample_rate = spec.rate;
+                channel_count = spec.channels.count();
+                let mut buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+                buffer.copy_interleaved_ref(decoded);
+                samples.extend_from_slice(buffer.samples());
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(format!("解码下载音频失败：{error}")),
+        }
+    }
+    if samples.is_empty() || sample_rate == 0 || channel_count == 0 {
+        return Err("下载音频解码后没有有效声音数据".to_owned());
+    }
+
+    let channels = u16::try_from(channel_count).map_err(|_| "音频声道数异常".to_owned())?;
+    let data_len = u32::try_from(samples.len() * std::mem::size_of::<i16>())
+        .map_err(|_| "解码后的音频过大".to_owned())?;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(wav)
 }
 
 /// 演唱引擎（Applio/RVC 适配层，so-vits-svc 兼容协议）：POST {base}/wav，表单字段 spk / f0_up_key + wav 文件，返回 wav
@@ -367,6 +714,7 @@ async fn convert_with_svc(
     svc: &SingConfig,
     wav_bytes: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let wav_bytes = decode_audio_to_wav(&wav_bytes)?;
     let base = svc.base_url.trim().trim_end_matches('/');
     let part = reqwest::multipart::Part::bytes(wav_bytes)
         .file_name("sing.wav")
@@ -413,7 +761,29 @@ impl SongManager {
         })
     }
 
-    /// 返回按匹配度排序的候选（最多 5 首），用于重试与「猜你想点」提示。
+    /// 唱歌入队前确认音源可用，避免不可试听曲目进入队列后被静默跳过。
+    pub async fn check_sing_source(&self, song: &Song) -> Result<(), String> {
+        if song.songmid.is_empty() {
+            return Err("这首歌缺少 songmid，无法准备演唱音频".to_owned());
+        }
+        let url = resolve_qq_play_url(&self.http, &song.songmid).await?;
+        // 有些候选会返回 purl，但 CDN 实际为 404；只请求响应头/首段，不下载整首歌。
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-1023")
+            .header(reqwest::header::REFERER, "https://y.qq.com/")
+            .send()
+            .await
+            .map_err(|error| format!("检查试听音频失败：{error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("试听音频下载返回 {}", response.status()));
+        }
+        Ok(())
+    }
+
+    /// 返回按匹配度排序的候选（最多 12 首）。唱歌会逐个验证试听可用性，
+    /// 热门 VIP 原唱常排在前面，需要给后面的可试听版本留机会。
     pub async fn search_candidates(
         &self,
         title: &str,
@@ -474,7 +844,7 @@ impl SongManager {
             .into_iter()
             .filter(|(_, score)| *score >= 0.45)
             .map(|(song, _)| song)
-            .take(5)
+            .take(12)
             .collect())
     }
 
@@ -660,7 +1030,8 @@ impl SongManager {
         if state.queue.len() >= 30 {
             return Err("点歌队列已满 30 首".to_owned());
         }
-        if song.duration_ms == 0 {
+        // 本地文件的播放时长由浏览器音频自然结束决定，duration 保持 0，避免被统一切歌规则提前截断。
+        if song.duration_ms == 0 && song.local_path.is_empty() {
             song.duration_ms = 240_000;
         }
         if state.current.is_none() {
@@ -851,6 +1222,7 @@ fn song_from_item(item: &serde_json::Value) -> Song {
         priority: false,
         play_mode: default_play_mode(),
         autoplay: false,
+        local_path: String::new(),
     }
 }
 
@@ -1142,6 +1514,147 @@ mod tests {
         assert_eq!(sing_cache_name("001abc", true), "001abc.svc.wav");
         assert_eq!(sing_cache_name("", true), "");
     }
+
+    #[test]
+    fn qq_play_url_request_uses_vkey_server_with_required_fields() {
+        let body = super::qq_play_url_request("001abc");
+        assert_eq!(
+            body.pointer("/req_0/module")
+                .and_then(|value| value.as_str()),
+            Some("vkey.GetVkeyServer")
+        );
+        assert_eq!(
+            body.pointer("/req_0/method")
+                .and_then(|value| value.as_str()),
+            Some("CgiGetVkey")
+        );
+        assert_eq!(
+            body.pointer("/req_0/param/filename/0")
+                .and_then(|value| value.as_str()),
+            Some("C400001abc.m4a")
+        );
+        assert_eq!(
+            body.pointer("/req_0/param/loginflag")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert!(body.pointer("/comm").is_some());
+    }
+
+    #[test]
+    fn local_sing_song_keeps_natural_duration() {
+        let path = std::env::temp_dir().join(format!(
+            "liveagent-local-source-{}-测试.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"fake-audio").unwrap();
+        let song = local_sing_song(path.to_str().unwrap()).unwrap();
+        assert!(song.songmid.starts_with("local-"));
+        assert_eq!(song.duration_ms, 0);
+        assert_eq!(song.play_mode, "sing");
+        assert!(!song.local_path.is_empty());
+        let _ = std::fs::remove_file(&path);
+        assert!(local_sing_song("not-a-supported-song.txt").is_err());
+    }
+
+    #[test]
+    fn sniff_audio_extension_detects_common_containers() {
+        assert_eq!(sniff_audio_extension(b"RIFF....WAVE"), "wav");
+        assert_eq!(sniff_audio_extension(b"fLaC...."), "flac");
+        assert_eq!(sniff_audio_extension(&[0xFF, 0xFB, 0x90, 0x00]), "mp3");
+        assert_eq!(sniff_audio_extension(b"ID3...."), "mp3");
+        assert_eq!(sniff_audio_extension(b"....ftypM4A "), "m4a");
+    }
+
+    #[test]
+    fn cover_path_uses_ai_suffix_next_to_source() {
+        let source = Path::new(r"E:\music\song.mp3");
+        assert_eq!(
+            cover_path_for(source),
+            Path::new(r"E:\music\song_AI.wav")
+        );
+    }
+
+    #[test]
+    fn list_local_sources_filters_and_marks_converted() {
+        let dir = std::env::temp_dir().join(format!("liveagent-src-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.mp3"), b"x").unwrap();
+        std::fs::write(dir.join("a.flac"), b"x").unwrap();
+        std::fs::write(dir.join("c.txt"), b"x").unwrap();
+        std::fs::write(dir.join("a_AI.wav"), b"x").unwrap();
+        std::fs::write(dir.join("note.md"), b"x").unwrap();
+
+        let sources = list_local_sources(&dir).expect("list sources");
+        let names: Vec<&str> = sources.iter().map(|source| source.name.as_str()).collect();
+        assert_eq!(names, vec!["a.flac", "b.mp3"]);
+        assert!(sources[0].converted);
+        assert!(!sources[1].converted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prepares_local_sing_reuses_cover_from_source_folder() {
+        // 目录里已有 _AI.wav 成品时，即使引擎不可达也必须直接成功
+        let dir = std::env::temp_dir().join(format!("liveagent-src-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.mp3"), b"fake").unwrap();
+        std::fs::write(dir.join("song_AI.wav"), b"RIFFfakecover").unwrap();
+
+        let song = local_sing_song(&dir.join("song.mp3").to_string_lossy()).expect("local song");
+        let cache = std::env::temp_dir().join(format!("liveagent-cover-cache-{}", std::process::id()));
+        let svc = SingConfig {
+            base_url: "http://127.0.0.1:9".to_owned(), // 不可达
+            spk: "maobailing_rvc".to_owned(),
+            pitch: 0,
+        };
+        let prepared = prepare_sing(&song, &svc, &cache)
+            .await
+            .expect("reuse cover without engine");
+        assert!(prepared.converted);
+        assert_eq!(
+            std::fs::read(cache.join(&prepared.file)).unwrap(),
+            b"RIFFfakecover"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    #[ignore = "本机端到端诊断，需要 Applio 引擎和 LIVEAGENT_TEST_LOCAL_WAV"]
+    async fn prepares_local_sing_with_live_engine() {
+        let path = std::env::var("LIVEAGENT_TEST_LOCAL_WAV").expect("test local wav");
+        let song = local_sing_song(&path).expect("local song");
+        let cache =
+            std::env::temp_dir().join(format!("liveagent-local-sing-cache-{}", std::process::id()));
+        let svc = SingConfig {
+            base_url: "http://127.0.0.1:1145".to_owned(),
+            spk: "maobailing_rvc".to_owned(),
+            pitch: 0,
+        };
+        let prepared = prepare_sing(&song, &svc, &cache)
+            .await
+            .expect("prepare local sing");
+        assert!(prepared.converted);
+        assert!(cache.join(prepared.file).is_file());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    #[ignore = "本机真实 M4A 解码诊断，需要 LIVEAGENT_TEST_M4A"]
+    fn decodes_local_m4a_fixture() {
+        let input = std::env::var("LIVEAGENT_TEST_M4A").expect("test input");
+        let output = std::env::var("LIVEAGENT_TEST_WAV").expect("test output");
+        let bytes = std::fs::read(input).expect("read fixture");
+        let wav = super::decode_audio_to_wav(&bytes).expect("decode m4a");
+        assert!(wav.starts_with(b"RIFF"));
+        assert!(wav.len() > 44);
+        std::fs::write(output, wav).expect("write decoded wav");
+    }
 }
 
 /// 从文本中提取歌单 id：支持 `disstid=123`、`"disstid":123`、`"dissid":"123"` 与纯数字。
@@ -1254,5 +1767,6 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
         priority: false,
         play_mode: default_play_mode(),
         autoplay: true,
+        local_path: String::new(),
     })
 }

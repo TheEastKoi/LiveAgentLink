@@ -833,6 +833,7 @@ async fn request_song(
     user_id: String,
     nickname: String,
     mode: Option<String>,
+    local_path: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<SongSnapshot, String> {
@@ -840,6 +841,29 @@ async fn request_song(
     state.songs.set_playlist_playing(false);
     // 歌单那首可能只是补进队列还没真正播放，先清掉，否则同名点歌会被判重复
     state.songs.drop_current_if_autoplay();
+
+    if let Some(path) = local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let requested_mode = mode
+            .as_deref()
+            .and_then(song_intent::SongMode::parse)
+            .unwrap_or(song_intent::SongMode::Sing);
+        if requested_mode != song_intent::SongMode::Sing {
+            return Err("本地音源仅支持 AI 演唱模式".to_owned());
+        }
+        let mut song = songs::local_sing_song(path)?;
+        song.requester_id = user_id.clone();
+        song.requested_by = nickname.clone();
+        let snapshot = state.songs.add_song(song, now_ms())?;
+        if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
+            start_song_playback(&app, state.inner(), &snapshot)?;
+        }
+        return Ok(snapshot);
+    }
+
     let song_config = state.assistant.config();
     let listen_keywords = split_keywords(&song_config.song_listen_keywords);
     let sing_keywords = split_keywords(&song_config.song_sing_keywords);
@@ -865,6 +889,24 @@ async fn request_song(
         {
             last_error = format!("「{}」的音源时长异常", song.title);
             continue;
+        }
+        if mode == song_intent::SongMode::Sing {
+            // 指定歌手时不拿其他歌手的版本静默替代。
+            if let Some(expected_artist) = artist.as_deref() {
+                if !song
+                    .artist
+                    .to_lowercase()
+                    .contains(&expected_artist.to_lowercase())
+                {
+                    continue;
+                }
+            }
+            // 旧实现等入队后才解析音源，失败又被前端直接切歌，看起来像按钮无效。
+            // 入队前先检查；未指定歌手时自动尝试搜索候选中可试听的版本。
+            if let Err(error) = state.songs.check_sing_source(&song).await {
+                last_error = error;
+                continue;
+            }
         }
         song.play_mode = mode.as_str().to_owned();
         song.requester_id = user_id.clone();
@@ -1008,6 +1050,7 @@ fn start_song_playback(
                 "title": current.title,
                 "artist": current.artist,
                 "requestedBy": current.requested_by,
+                "localPath": current.local_path,
             }),
         );
         return Ok(());
@@ -1031,6 +1074,39 @@ fn start_song_playback(
             Ok(())
         }
     }
+}
+
+/// 选择本地演唱音源。rfd 会打开系统原生文件对话框，不会经过浏览器的临时文件路径。
+#[tauri::command]
+async fn pick_local_sing_source() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        Ok(rfd::FileDialog::new()
+            .set_title("选择本地演唱音源")
+            .add_filter("音频文件", &["wav", "flac", "mp3", "m4a", "aac", "mflac"])
+            .pick_file()
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| format!("打开文件选择窗口失败：{error}"))?
+}
+
+/// 选择本地音源目录（目录模式：列目录挑歌，AI 成品存回目录复用）。
+#[tauri::command]
+async fn pick_local_sing_dir() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        Ok(rfd::FileDialog::new()
+            .set_title("选择本地音源目录")
+            .pick_folder()
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| format!("打开目录选择窗口失败:{error}"))?
+}
+
+/// 列出音源目录里的可演唱文件及成品状态（供测试唱歌界面快速换歌）。
+#[tauri::command]
+fn list_local_sing_sources(dir: String) -> Result<Vec<songs::LocalSourceInfo>, String> {
+    songs::list_local_sources(std::path::Path::new(&dir))
 }
 
 /// 检查演唱引擎连通性（Applio/RVC 适配层 /control/model/change/info），返回可用说话人列表
@@ -2775,6 +2851,9 @@ pub fn run() {
             remove_audience,
             clear_audience,
             request_song,
+            pick_local_sing_source,
+            pick_local_sing_dir,
+            list_local_sing_sources,
             song_suggest,
             song_playlist_load,
             song_playlist_clear,

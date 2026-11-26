@@ -74,9 +74,28 @@ const modelHost = ref<HTMLDivElement>();
 const error = ref("");
 
 let player: AvatarLive2DModel | null = null;
+let previewAspect = 0.5;
+let previewResizeObserver: ResizeObserver | null = null;
+let previewVisibilityObserver: IntersectionObserver | null = null;
+const previewVisible = ref(true);
 let loadToken = 0;
-let raf = 0;
+let playbackTimer = 0;
 let lastTick = 0;
+
+function stopPlaybackTimer(): void {
+  if (playbackTimer) window.clearInterval(playbackTimer);
+  playbackTimer = 0;
+  lastTick = 0;
+}
+
+function startPlaybackTimer(): void {
+  stopPlaybackTimer();
+  if (!playing.value || !previewVisible.value) return;
+  lastTick = performance.now();
+  // WebView2 在窗口恢复后可能不再交付此前注册的 RAF；固定 30Hz 定时器更可靠，
+  // 同时用真实时间差推进，避免定时器抖动导致舞蹈速度忽快忽慢。
+  playbackTimer = window.setInterval(tick, 1000 / 30);
+}
 
 const modelInfo = computed<Live2dModelInfo | undefined>(() =>
   state.value?.models.find((item) => item.id === modelId.value),
@@ -101,6 +120,23 @@ watch(
   },
   { deep: true },
 );
+
+// 编辑器不跑空闲动画循环；拖动播放头或改关键帧后，主动提交一帧真实预览。
+// 页面隐藏时既不做 WebGL 重绘，也不跑高频时间轴，回来后从当前位置继续。
+watch(
+  [playhead, curves],
+  () => {
+    if (previewVisible.value) player?.update();
+  },
+  { deep: true },
+);
+
+watch(previewVisible, (visible) => {
+  stopPlaybackTimer();
+  if (!visible) return;
+  fitPreview();
+  if (playing.value) startPlaybackTimer();
+});
 
 /**
  * 把一路动捕结果按当前映射配置换算成参数曲线：
@@ -153,12 +189,16 @@ function segmentsOf(curve: EditCurve): Motion3Curve {
   return {
     target: "Parameter",
     id: curve.id,
-    segments: keyframesToSegments(curve.keys, interpolation.value),
+    // 时间轴使用归一化时间，motion3.json 的 Segments 使用秒。
+    segments: keyframesToSegments(
+      curve.keys.map((key) => ({ ...key, t: key.t * duration.value })),
+      interpolation.value,
+    ),
   };
 }
 
 function valueAt(curve: EditCurve, t: number): number {
-  return sampleCurve(segmentsOf(curve), t);
+  return sampleCurve(segmentsOf(curve), t * duration.value);
 }
 
 function addCurve(param: EditableParam): void {
@@ -351,31 +391,31 @@ function applyPreview(): void {
   }
 }
 
-function tick(now: number): void {
-  if (!playing.value) return;
+function tick(): void {
+  if (!playing.value || !previewVisible.value) return;
+  const now = performance.now();
   const delta = lastTick ? (now - lastTick) / 1000 : 0;
   lastTick = now;
   const span = Math.max(0.1, duration.value);
   playhead.value += delta / span;
   if (playhead.value >= 1) {
     if (loop.value) {
-      playhead.value = 0;
+      playhead.value %= 1;
     } else {
       playhead.value = 1;
       playing.value = false;
+      stopPlaybackTimer();
     }
   }
-  raf = requestAnimationFrame(tick);
 }
 
 function togglePlay(): void {
   playing.value = !playing.value;
   if (playing.value) {
     if (playhead.value >= 1) playhead.value = 0;
-    lastTick = 0;
-    raf = requestAnimationFrame(tick);
+    startPlaybackTimer();
   } else {
-    cancelAnimationFrame(raf);
+    stopPlaybackTimer();
   }
 }
 
@@ -400,6 +440,38 @@ async function loadEditor(modelKey: string): Promise<void> {
   await loadPreview(info);
 }
 
+/** 定位/尺寸变化必须拿到真实新帧，不能受 30 FPS 限帧影响。 */
+function renderPreviewNow(): void {
+  if (!player) return;
+  const unthrottled = (player as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate;
+  if (unthrottled) unthrottled();
+  else player.update();
+}
+
+/** 按预览区真实尺寸渲染，避免默认 300×150 画布被 CSS 放大后整人发糊。 */
+function fitPreview(): void {
+  const mount = modelHost.value;
+  const canvas = mount?.querySelector<HTMLCanvasElement>("canvas.motion-canvas");
+  if (!mount || !canvas || !player) return;
+  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+  const width = Math.round(mount.clientWidth * dpr);
+  const height = Math.round(mount.clientHeight * dpr);
+  if (width <= 0 || height <= 0) return;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+    player.resize();
+  }
+  player.scale = Math.min(1, ((width / height) * 0.98) / previewAspect);
+  player.x = width / 2;
+  player.y = 0;
+  // centerModel 要逐像素扫描画面；先强制出零位帧，避免 resize 后扫到空白画布。
+  renderPreviewNow();
+  player.centerModel();
+  // centerModel 只负责定位；再提交一次，把定位后的完整图层立即画回画布。
+  renderPreviewNow();
+}
+
 async function loadPreview(info: Live2dModelInfo): Promise<void> {
   const mount = modelHost.value;
   if (!mount || !state.value) return;
@@ -407,6 +479,8 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
   destroyPreview();
   const live2d = await import("../live2d");
   const source = await live2d.prepareModelSource(state.value, info);
+  // 编排画布最多只有几百 CSS 像素高，2048 贴图已足够清晰，避免 8K 原图拖垮整个客户端。
+  source.textureMaxDimension = 2048;
   if (token !== loadToken) return;
   const canvas = document.createElement("canvas");
   canvas.className = "motion-canvas";
@@ -433,8 +507,16 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
       canvas.remove();
       return;
     }
+    // 保留模型自身的 draw order，并启用遮罩缓冲，避免五官、头发和尾巴越层。
     live2d.enableHighPrecisionMask(next);
     live2d.preserveHiDpiBacking(next);
+    // 上游 updateCamera 会在旧矩阵上重复缩放/平移；手动逐帧预览必须先从单位矩阵算起，
+    // 否则每次 applyPreview 都会让角色持续漂移，最终飞出画布，看起来像“人物不动了”。
+    const baseCameraUpdate = next.updateCamera.bind(next);
+    next.updateCamera = () => {
+      next.viewMatrix.loadIdentity();
+      baseCameraUpdate();
+    };
     const cubismModel = next.model;
     if (cubismModel) {
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
@@ -443,15 +525,35 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
         baseModelUpdate();
       };
     }
-    live2d.limitFrameRate(next, 30);
     player = next;
+    previewVisible.value = true;
+    previewAspect = live2d.modelAspect(next);
+    // 首帧先完整绘制并居中，再限制后续手动预览帧率，避免高刷屏反复全量重绘。
+    fitPreview();
+    live2d.limitFrameRate(next, 30);
+    previewResizeObserver = new ResizeObserver(() => {
+      fitPreview();
+      // 尺寸变化必须立即得到新帧，不能被限帧窗口吞掉。
+      live2d.renderNow(next);
+    });
+    previewResizeObserver.observe(mount);
+    previewVisibilityObserver = new IntersectionObserver(([entry]) => {
+      previewVisible.value = entry?.isIntersecting ?? false;
+    });
+    previewVisibilityObserver.observe(mount);
   } catch (loadError) {
     canvas.remove();
+    console.error("Live2D 模型加载失败", loadError);
     error.value = `模型加载失败：${String(loadError)}`;
   }
 }
 
 function destroyPreview(): void {
+  previewResizeObserver?.disconnect();
+  previewResizeObserver = null;
+  previewVisibilityObserver?.disconnect();
+  previewVisibilityObserver = null;
+  previewVisible.value = false;
   player?.destroy();
   player = null;
   const mount = modelHost.value;
@@ -469,13 +571,20 @@ async function importMotion(name: string): Promise<void> {
     curves.value = doc.curves.map((curve) => ({
       id: curve.id,
       name: curve.id,
-      keys: segmentsToKeyframes(curve.segments),
+      // 文件中的秒时间转成时间轴使用的归一化时间，避免末帧全部落到 100% 之外。
+      keys: segmentsToKeyframes(curve.segments).map((key) => ({
+        ...key,
+        t: doc.meta.duration > 0 ? key.t / doc.meta.duration : 0,
+      })),
     }));
     duration.value = doc.meta.duration;
     fps.value = doc.meta.fps;
     loop.value = doc.meta.loop;
     actionName.value = name;
     selectedId.value = curves.value[0]?.id ?? "";
+    selection.value = [];
+    // 动作载入会触发参数提交；同步重建零位，避免预览沿用上一次的偏移画面。
+    fitPreview();
     ElMessage.success(`已载入动作 ${name}（${curves.value.length} 条曲线）`);
   } catch (importError) {
     ElMessage.error(`载入动作失败：${String(importError)}`);
@@ -509,7 +618,10 @@ async function exportMotion(): Promise<void> {
     curves: curves.value.map((curve) => ({
       target: "Parameter",
       id: curve.id,
-      segments: keyframesToSegments(curve.keys, interpolation.value),
+      segments: keyframesToSegments(
+        curve.keys.map((key) => ({ ...key, t: key.t * duration.value })),
+        interpolation.value,
+      ),
     })),
   };
   try {
@@ -650,7 +762,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(raf);
+  stopPlaybackTimer();
   destroyPreview();
 });
 </script>
@@ -823,7 +935,8 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
   gap: 14px;
-  min-height: 320px;
+  height: clamp(480px, 58vh, 720px);
+  min-height: 480px;
 }
 .motion-params {
   display: flex;
@@ -833,7 +946,8 @@ onBeforeUnmount(() => {
 }
 .motion-param-list {
   overflow: auto;
-  max-height: 340px;
+  flex: 1;
+  min-height: 0;
   border: 1px solid #eef1f7;
   border-radius: 10px;
   padding: 6px;
@@ -874,7 +988,7 @@ onBeforeUnmount(() => {
   border-radius: 12px;
   background: #f7f8fc;
   overflow: hidden;
-  min-height: 320px;
+  min-height: 0;
 }
 .motion-canvas-host {
   position: absolute;

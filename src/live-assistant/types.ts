@@ -395,6 +395,14 @@ export interface AssistantConfig {
   configVersion: number;
 }
 
+/** 本地音源目录里的一个可演唱文件 */
+export interface LocalSourceInfo {
+  path: string;
+  name: string;
+  /** 目录里是否已有对应的 AI 成品（可直接播放，无需重新转换） */
+  converted: boolean;
+}
+
 export function createDefaultAssistantConfig(): AssistantConfig {
   return {
     roomUrl: "",
@@ -571,6 +579,8 @@ export interface Song {
   requestedBy: string;
   requesterId: string;
   priority: boolean;
+  /** 本地音源路径；非空表示不通过 QQ 音乐下载 */
+  localPath?: string;
 }
 
 export interface SongSnapshot {

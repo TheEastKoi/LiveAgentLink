@@ -13,6 +13,8 @@ import { modelFileUrl, stemOf } from "./link";
 export interface AvatarModelSource {
   settings: Record<string, unknown>;
   fileUrl: (rel: string) => string;
+  /** 可选的预览贴图最长边；不设置时保持直播窗口原始画质。 */
+  textureMaxDimension?: number;
 }
 
 /**
@@ -47,10 +49,53 @@ export async function prepareModelSource(
  */
 export class AvatarLive2DModel extends Live2DCubismModel {
   private readonly source: AvatarModelSource;
+  private animationFrame = 0;
+  private animationActive = false;
 
   constructor(canvas: HTMLCanvasElement, options: Live2DModelOptions, source: AvatarModelSource) {
     super(canvas, options);
     this.source = source;
+    const upstreamDestroy = this.destroy.bind(this);
+    this.destroy = (destroyCubism = false) => {
+      this.setAnimationActive(false);
+      upstreamDestroy(destroyCubism);
+    };
+  }
+
+  /**
+   * 上游循环只检查一次 autoAnimate，已注册的 RAF 在后台仍会一直运行；
+   * 每次恢复还会新增一条循环。这里保存真实句柄，确保可取消且同实例最多一条。
+   */
+  public animationLoop = (): void => {
+    const internal = this as unknown as { autoAnimate: boolean };
+    if (!internal.autoAnimate) {
+      this.animationActive = false;
+      this.update();
+      return;
+    }
+    if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
+    this.animationActive = true;
+    const loop = () => {
+      if (!this.animationActive) {
+        this.animationFrame = 0;
+        return;
+      }
+      this.update();
+      this.animationFrame = window.requestAnimationFrame(loop);
+    };
+    loop();
+  };
+
+  public setAnimationActive(active: boolean): void {
+    const internal = this as unknown as { autoAnimate: boolean };
+    internal.autoAnimate = active;
+    if (active) {
+      if (!this.animationActive) this.animationLoop();
+      return;
+    }
+    this.animationActive = false;
+    if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
+    this.animationFrame = 0;
   }
 
   /**
@@ -84,9 +129,10 @@ export class AvatarLive2DModel extends Live2DCubismModel {
       return response.arrayBuffer();
     };
     const fetchOptional = async (getFileName: () => string): Promise<ArrayBuffer | null> => {
-      const name = getFileName();
-      if (!name) return null;
       try {
+        // 部分模型没有 Pose/UserData；上游 getter 在字段缺失时也可能直接抛错。
+        const name = getFileName();
+        if (!name) return null;
         return await fetchBuffer(name);
       } catch {
         return null;
@@ -130,7 +176,7 @@ export class AvatarLive2DModel extends Live2DCubismModel {
       if (!response.ok) {
         throw new Error(`模型贴图 ${rel} 读取失败（HTTP ${response.status}）`);
       }
-      textureImages.push(await decodeTextureImage(await response.blob(), rel));
+      textureImages.push(await decodeTextureImage(await response.blob(), rel, this.source.textureMaxDimension));
     }
 
     this.buffers = {
@@ -154,18 +200,12 @@ export class AvatarLive2DModel extends Live2DCubismModel {
  *    半尺寸通常能过；贴图坐标是归一化 UV，缩小后模型照常渲染，只是略糊。
  * 返回类型保持 HTMLImageElement 以兼容上游 buffers 类型，实际可能是 ImageBitmap（texImage2D 均接受）。
  */
-async function decodeTextureImage(blob: Blob, rel: string): Promise<HTMLImageElement> {
+async function decodeTextureImage(
+  blob: Blob,
+  rel: string,
+  maxDimension?: number,
+): Promise<HTMLImageElement> {
   const attempts: string[] = [];
-  try {
-    const image = new Image();
-    image.src = URL.createObjectURL(blob);
-    await image.decode();
-    URL.revokeObjectURL(image.src);
-    return image;
-  } catch (error) {
-    attempts.push(`img.decode: ${error instanceof Error ? error.message : String(error)}`);
-  }
-
   const pngSize = (() => {
     // PNG 头固定布局：16-19 宽、20-23 高（大端）
     try {
@@ -179,6 +219,34 @@ async function decodeTextureImage(blob: Blob, rel: string): Promise<HTMLImageEle
       return Promise.resolve(null);
     }
   })();
+  const size = await pngSize;
+
+  // 编排预览不需要把 8192×8192 原图完整驻留内存；按最长边等比解码，UV 和图层关系不变。
+  if (maxDimension && size && Math.max(size.width, size.height) > maxDimension) {
+    const scale = maxDimension / Math.max(size.width, size.height);
+    try {
+      const bitmap = await createImageBitmap(blob, {
+        resizeWidth: Math.max(1, Math.round(size.width * scale)),
+        resizeHeight: Math.max(1, Math.round(size.height * scale)),
+        resizeQuality: "high",
+        premultiplyAlpha: "premultiply",
+      });
+      console.warn(`[live2d] 预览贴图 ${rel} 已缩至 ${bitmap.width}×${bitmap.height}`);
+      return bitmap as unknown as HTMLImageElement;
+    } catch (error) {
+      attempts.push(`预览缩图: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  try {
+    const image = new Image();
+    image.src = URL.createObjectURL(blob);
+    await image.decode();
+    URL.revokeObjectURL(image.src);
+    return image;
+  } catch (error) {
+    attempts.push(`img.decode: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   // 注意：Live2D 模型是预乘 alpha 渲染（UNPACK_PREMULTIPLY_ALPHA_WEBGL 对 ImageBitmap 源不生效，
   // 预乘必须在解码时做进去），否则半透明辉光材质（尾巴等）颜色失真
@@ -190,7 +258,6 @@ async function decodeTextureImage(blob: Blob, rel: string): Promise<HTMLImageEle
     attempts.push(`createImageBitmap: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const size = await pngSize;
   if (size) {
     for (let scale = 2; scale <= 16; scale *= 2) {
       try {
@@ -241,21 +308,9 @@ export function renderNow(model: AvatarLive2DModel): void {
   (model as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
 }
 
-const pausedModels = new WeakSet<AvatarLive2DModel>();
-
 /** 暂停/恢复渲染循环（窗口隐藏、预览不可见时用，避免后台空烧 CPU） */
 export function setAnimating(model: AvatarLive2DModel, animating: boolean): void {
-  const internal = model as unknown as { autoAnimate: boolean; animationLoop?: () => void };
-  if (animating) {
-    if (!pausedModels.has(model)) return;
-    pausedModels.delete(model);
-    internal.autoAnimate = true;
-    internal.animationLoop?.();
-    return;
-  }
-  if (pausedModels.has(model)) return;
-  pausedModels.add(model);
-  internal.autoAnimate = false;
+  model.setAnimationActive(animating);
 }
 
 /** 模型画布逻辑宽高比（canvasinfo），用于按窗口尺寸适配缩放 */

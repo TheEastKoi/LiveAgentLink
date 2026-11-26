@@ -132,11 +132,11 @@ function cmdBake(): void {
     throw new Error(`${target} 已存在，加 --force 覆盖`);
   }
 
-  const durationMs = spec.duration * 1000;
   const kind = spec.interpolate ?? "linear";
   const curves: Motion3Curve[] = spec.curves.map((curve) => {
     const keyframes = curve.keys.map((key) => ({
-      t: typeof key.ms === "number" ? key.ms / durationMs : (key.t ?? 0),
+      // 对外 spec 使用毫秒或归一化时间；motion3.json 内部统一使用秒。
+      t: typeof key.ms === "number" ? key.ms / 1000 : (key.t ?? 0) * spec.duration,
       value: key.value,
     }));
     return { target: "Parameter", id: curve.id, segments: keyframesToSegments(keyframes, kind) };

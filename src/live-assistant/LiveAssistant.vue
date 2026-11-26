@@ -29,6 +29,7 @@ import {
   type AudienceRecord,
   type BridgeInfo,
   type DecodedFrame,
+  type LocalSourceInfo,
   type NewsTopicSnapshot,
   type PageEnvelope,
   type ReplyResult,
@@ -277,6 +278,62 @@ const songState = ref<SongSnapshot>({ current: null, queue: [], elapsedMs: 0, la
 const songQuery = ref("晴天");
 const songTestMode = ref<"listen" | "sing">("listen");
 const songBusy = ref(false);
+const songLocalPath = ref("");
+const songLocalName = computed(() => songLocalPath.value.split(/[\\/]/).filter(Boolean).pop() || "");
+const LOCAL_DIR_KEY = "liveagent.songLocalDir";
+/** 本地音源目录：目录模式下从里面挑歌，AI 成品（_AI.wav）也存回这里复用 */
+const songLocalDir = ref("");
+const songLocalDirName = computed(() => songLocalDir.value.split(/[\\/]/).filter(Boolean).pop() || "");
+const songLocalFiles = ref<LocalSourceInfo[]>([]);
+function persistLocalDir(): void {
+  try {
+    if (songLocalDir.value) localStorage.setItem(LOCAL_DIR_KEY, songLocalDir.value);
+    else localStorage.removeItem(LOCAL_DIR_KEY);
+  } catch {
+    /* 存储不可用时忽略 */
+  }
+}
+
+async function pickLocalSingDir(): Promise<void> {
+  try {
+    const dir = await api.pickLocalSingDir();
+    if (dir) await useLocalSingDir(dir);
+  } catch (error) {
+    ElMessage.error(String(error));
+  }
+}
+
+async function useLocalSingDir(dir: string): Promise<void> {
+  songLocalDir.value = dir;
+  persistLocalDir();
+  await refreshLocalSingFiles();
+}
+
+async function refreshLocalSingFiles(): Promise<void> {
+  if (!songLocalDir.value) {
+    songLocalFiles.value = [];
+    return;
+  }
+  try {
+    songLocalFiles.value = await api.listLocalSingSources(songLocalDir.value);
+    if (!songLocalFiles.value.some((file) => file.path === songLocalPath.value)) {
+      songLocalPath.value = songLocalFiles.value[0]?.path ?? "";
+    }
+  } catch (error) {
+    ElMessage.error(String(error));
+  }
+}
+
+function selectLocalFile(path: string): void {
+  songLocalPath.value = path;
+}
+
+function clearLocalSingDir(): void {
+  songLocalDir.value = "";
+  songLocalFiles.value = [];
+  songLocalPath.value = "";
+  persistLocalDir();
+}
 const playlistBusy = ref(false);
 const playlistCount = ref(0);
 const playlistPlaying = ref(false);
@@ -578,14 +635,21 @@ function exportEvents(): void {
 }
 
 async function requestSong(mode?: "listen" | "sing"): Promise<void> {
-  if (!songQuery.value.trim()) return;
+  const localPath = songTestMode.value === "sing" ? songLocalPath.value : "";
+  if (!localPath.trim() && !songQuery.value.trim()) return;
   if (playlistPlaying.value) {
     playlistPlaying.value = false;
     void api.stopSongPlaylist().catch(() => undefined);
   }
   songBusy.value = true;
   try {
-    songState.value = await api.requestSong(songQuery.value, "local-host", "主播测试", mode);
+    songState.value = await api.requestSong(
+      songQuery.value,
+      "local-host",
+      "主播测试",
+      mode,
+      localPath.trim() || undefined,
+    );
   } catch (error) {
     ElMessage.error(String(error));
   } finally {
@@ -642,6 +706,8 @@ interface SingSongPayload {
   /** true = 仅播原唱（player 模式拉起 QQ 音乐失败时的回退） */
   raw?: boolean;
   reason?: string;
+  /** 本地音源路径；时长由音频自然结束驱动 */
+  localPath?: string;
 }
 const singPlaying = ref(false);
 const singPreparing = ref(false);
@@ -725,16 +791,21 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
       : payload.raw
         ? "原唱播放中（未检测到 QQ 音乐客户端，软件内播放）"
         : "原唱播放中（未配置演唱引擎）";
-    const done = new Promise<void>((resolve) => {
+    const done = new Promise<void>((resolve, reject) => {
       audio.onended = () => resolve();
-      audio.onerror = () => resolve();
+      audio.onerror = () => reject(new Error("音频加载或解码失败"));
     });
     pumpSingMouth(generation);
-    await audio.play().catch(() => undefined);
+    await audio.play();
     await done;
+    // 本地音源没有可靠的歌词/元数据时长，自然播完后由前端推进队列。
+    if (payload.localPath && generation === singGeneration) void skipSong();
   } catch (error) {
     if (generation === singGeneration) {
-      // 播不了就切下一首，避免队列卡死
+      const detail = String(error);
+      singStatus.value = "演唱音频准备失败";
+      ElMessage.error(`无法演唱《${payload.title}》：${detail}`);
+      // 提示真实原因后再切下一首，避免队列卡死或按钮看似无效。
       void skipSong();
     }
   } finally {
@@ -819,6 +890,12 @@ onMounted(async () => {
     void api.songPlaylistPlaying().then((on) => { playlistPlaying.value = on; }).catch(() => undefined);
   void loadLive2dState();
   void initPerformanceAckLoop();
+  try {
+    const savedDir = localStorage.getItem(LOCAL_DIR_KEY);
+    if (savedDir) void useLocalSingDir(savedDir);
+  } catch {
+    /* 忽略 */
+  }
   try {
     const [saved, bridgeInfo, savedSongs] = await Promise.all([
       api.getAssistantConfig(),
@@ -1052,7 +1129,7 @@ onBeforeUnmount(() => {
         </div><div class="settings-form">
           <label><span class="song-field-name">点歌关键词</span><el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label>
           <label><span class="song-field-name">点唱关键词</span><el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label>
-        </div><h3 class="song-group-title">QQ 音乐歌单</h3><div class="room-input song-playlist-row"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><el-button class="song-playlist-play" :type="playlistPlaying ? 'warning' : 'primary'" @click="togglePlaylistPlayback">{{ playlistPlaying ? "❚❚" : "▶" }}</el-button></div><h3 class="song-group-title">测试歌曲</h3><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div></div></section>
+        </div><h3 class="song-group-title">QQ 音乐歌单</h3><div class="room-input song-playlist-row"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><el-button class="song-playlist-play" :type="playlistPlaying ? 'warning' : 'primary'" @click="togglePlaylistPlayback">{{ playlistPlaying ? "❚❚" : "▶" }}</el-button></div><h3 class="song-group-title">测试歌曲</h3><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div><div v-if="songTestMode === 'sing'" class="song-local-row"><el-button size="small" @click="pickLocalSingDir">选择本地音源目录</el-button><span v-if="songLocalDirName" class="song-local-name" :title="songLocalDir">{{ songLocalDirName }}<template v-if="songLocalFiles.length">（{{ songLocalFiles.length }} 首）</template></span><span v-else class="song-local-hint">未选择时使用 QQ 音乐音源</span><el-button v-if="songLocalDir" text size="small" @click="refreshLocalSingFiles">刷新</el-button><el-button v-if="songLocalDir" text size="small" type="danger" @click="clearLocalSingDir">清除</el-button></div><div v-if="songTestMode === 'sing' && songLocalFiles.length" class="song-local-files"><button v-for="item in songLocalFiles" :key="item.path" type="button" class="song-local-chip" :class="{ active: item.path === songLocalPath }" :title="item.path" @click="selectLocalFile(item.path)">{{ item.name }}<span v-if="item.converted" class="chip-done" title="已有 AI 成品，将直接播放">✓</span></button></div></div></section>
         <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
       </div>
     </Teleport>

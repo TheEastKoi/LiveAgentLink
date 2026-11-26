@@ -2713,6 +2713,78 @@ button {
   flex: none;
 }
 
+.song-settings .song-local-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.song-settings .song-local-row .el-button {
+  flex: none;
+}
+
+.song-settings .song-local-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #39445c;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.song-settings .song-local-hint {
+  flex: 1;
+  min-width: 0;
+  color: #8b94a8;
+  font-size: 12px;
+}
+
+.song-settings .song-local-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.song-settings .song-local-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  padding: 3px 10px;
+  overflow: hidden;
+  border: 1px solid #d8deea;
+  border-radius: 999px;
+  background: #f6f8fc;
+  color: #39445c;
+  cursor: pointer;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.song-settings .song-local-chip:hover {
+  border-color: #4c7dff;
+  color: #2f5fe0;
+}
+
+.song-settings .song-local-chip.active {
+  border-color: #4c7dff;
+  background: #eaf0ff;
+  color: #2f5fe0;
+  font-weight: 600;
+}
+
+.song-settings .song-local-chip .chip-done {
+  color: #2ba471;
+  font-weight: 700;
+}
+
 .song-settings .playlist-count {
   margin: 6px 0 0;
   color: #6b7690;
