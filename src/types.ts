@@ -92,3 +92,21 @@ export interface Live2dUiState {
   linkage: unknown;
   models: Live2dModelInfo[];
 }
+
+/** Live3D 模型文件条目；与 Live2D 模型目录 ID 不通用。 */
+export interface Live3dModelInfo {
+  id: string;
+  name: string;
+  modelFile: string;
+  motions: string[];
+  performances: string[];
+}
+
+/** Live3D 独立持久化状态；active 只决定直播窗口渲染模式。 */
+export interface Live3dUiState {
+  root: string;
+  bridgeBase: string;
+  currentModelId: string;
+  active: boolean;
+  models: Live3dModelInfo[];
+}

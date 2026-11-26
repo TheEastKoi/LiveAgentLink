@@ -57,12 +57,14 @@ import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import MotionEditor from "./avatar/motion-editor/MotionEditor.vue";
+import Live3DPanel from "./avatar/live3d/Live3DPanel.vue";
+import { activateLive2dMode } from "./avatar/live3d/link";
 import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
 import type { AppSettings, BreezeVoiceInfo, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
 
-type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "rules" | "logs";
+type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "live3d" | "rules" | "logs";
 
 /**
  * 生成随机 ID。devUrl 是 http://192.168.x.x:1420 这类非安全上下文，
@@ -82,6 +84,7 @@ const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "ai", label: "AI 配置", short: "AI" },
   { id: "voice", label: "语音与变声", short: "TTS" },
   { id: "live2d", label: "Live2D", short: "2D" },
+  { id: "live3d", label: "Live3D", short: "3D" },
   { id: "logs", label: "运行日志", short: "LOG" },
 ];
 const activeTab = ref<TabId>("assistant");
@@ -583,6 +586,8 @@ function stopSpeech(): void {
 
 async function openAvatarWindow(): Promise<void> {
   try {
+    // 此入口属于 Live2D；Live3D 发送表演时只调用 openAvatarWindow，不经过这里。
+    await activateLive2dMode();
     // 切换场景后 300ms 内就点开窗口时，持久化还没发生；皮套窗口是拉取式的，
     // 必须先落盘，否则它会拉到上一个场景的旧配置。
     await flushLinkageSave();
@@ -698,6 +703,7 @@ async function applyRoot(): Promise<void> {
 async function selectSkin(id: string): Promise<void> {
   selectingSkin.value = id;
   try {
+    await activateLive2dMode();
     await persistLive2d(id, currentLinkage());
     await loadAvatarModel(id);
     // 换装只更新皮套窗口的模型；窗口是否打开由「打开直播窗口」按钮决定，不在这里自动唤起
@@ -2583,7 +2589,7 @@ onBeforeUnmount(() => {
                           </button>
                         </div>
                       </div>
-                    
+
                       </div>
                     </div>
                   </template>
@@ -3583,6 +3589,9 @@ onBeforeUnmount(() => {
         </div>
         </div>
       </div>
+
+      <!-- Live3D 是独立主工作区：离开即卸载 WebGL，不进入 Live2D 的保活容器。 -->
+      <Live3DPanel v-if="activeTab === 'live3d'" />
 
       <template v-if="activeTab === 'rules'">
         <div class="rules-toolbar">

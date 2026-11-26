@@ -15,14 +15,18 @@
     "mock": "node mock/live-mock.cjs"
   },
   "dependencies": {
+    "@pixiv/three-vrm": "^3.6.0",
+    "@pixiv/three-vrm-animation": "^3.6.0",
     "@tauri-apps/api": "^2.12.4",
     "element-plus": "^2.14.7",
     "live2d-renderer": "^0.6.6",
     "live2dcubismcore": "^1.0.2",
+    "three": "^0.187.0",
     "vue": "^3.5.44"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-vue": "^6.0.10",
     "tsx": "^4.23.15",
     "typescript": "~5.9.3",

@@ -1716,7 +1716,10 @@ pub async fn chat_completion(
         return Err("请填写 AI API Key".to_owned());
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(if web_search {
+        .timeout(std::time::Duration::from_secs(if max_tokens >= 2_000 {
+            // 动作 JSON、资讯整理等大输出比普通弹幕回复慢，避免尚未生成完就被 20 秒截断。
+            90
+        } else if web_search {
             45
         } else {
             20

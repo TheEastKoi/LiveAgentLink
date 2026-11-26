@@ -37,6 +37,19 @@ body.avatar-mode {
   display: block;
 }
 
+/* Live3D 与 Live2D 共用角色层；离开三维模式时组件会完全卸载。 */
+.avatar-live3d-renderer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  min-height: 0;
+  pointer-events: none;
+}
+
+.avatar-live3d-renderer .live3d-stage {
+  min-height: 0;
+}
+
 /* 直播间装扮图层：位置/尺寸为窗口百分比，zIndex 由用户控制（<10 在角色下层，>10 在上层） */
 .avatar-decor {
   position: absolute;

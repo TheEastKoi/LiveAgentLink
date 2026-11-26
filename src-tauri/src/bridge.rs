@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 
 use crate::{
     live2d::SharedLive2dRoot,
+    live3d::SharedLive3dRoot,
     protocol::{self, DecodeResult},
     AppState,
 };
@@ -94,6 +95,7 @@ pub struct BridgeService {
     notify: std::sync::Arc<Notify>,
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
     live2d_root: SharedLive2dRoot,
+    live3d_root: SharedLive3dRoot,
     sing_root: std::path::PathBuf,
     result_hook: std::sync::Arc<Mutex<Option<ResultHook>>>,
 }
@@ -103,6 +105,7 @@ impl BridgeService {
         app: AppHandle,
         token: String,
         live2d_root: SharedLive2dRoot,
+        live3d_root: SharedLive3dRoot,
         sing_root: std::path::PathBuf,
     ) -> Self {
         Self {
@@ -115,6 +118,7 @@ impl BridgeService {
             notify: std::sync::Arc::new(Notify::new()),
             room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
             live2d_root,
+            live3d_root,
             sing_root,
             result_hook: std::sync::Arc::new(Mutex::new(None)),
         }
@@ -168,6 +172,7 @@ impl BridgeService {
                 .route("/v1/commands", get(take_command))
                 .route("/v1/results", post(receive_result))
                 .route("/live2d/{*path}", get(serve_live2d))
+                .route("/live3d/{*path}", get(serve_live3d))
                 .route("/sing/{*path}", get(serve_sing))
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
                 .with_state(service);
@@ -353,6 +358,18 @@ async fn serve_live2d(
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
     let root = match service.live2d_root.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return static_not_found(),
+    };
+    serve_static_file(&root, &rel, true).await
+}
+
+/// Live3D 静态路由与 Live2D 根目录完全分离，VRM/VRMA/GLB 按二进制返回。
+async fn serve_live3d(
+    State(service): State<BridgeService>,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
+    let root = match service.live3d_root.read() {
         Ok(guard) => guard.clone(),
         Err(_) => return static_not_found(),
     };

@@ -110,6 +110,12 @@ test("可编排参数只保留控制器类，物理参数被排除", () => {
   assert.ok(ids.has("ParamAngleX"));
   assert.ok(ids.has("ParamBodyAngleX"));
   assert.ok(ids.has("ParamEyeBallX"));
+  assert.ok(ids.has("Param41"), "右臂小臂编辑器输入应可编排");
+  assert.ok(ids.has("Param60"), "左臂小臂编辑器输入应可编排");
+  assert.ok(ids.has("HipAngleX"), "胯部控制器应可编排");
+  assert.ok(!ids.has("RArm"), "手臂物理输出不应出现在可编排列表");
+  assert.ok(!ids.has("LEGAngleZ2"), "腿部物理输出不应出现在可编排列表");
+  assert.ok(!ids.has("Param33"), "辅助物理输出不应出现在可编排列表");
   assert.ok(!ids.has("FrontHairX1"), "头发物理参数不应出现在可编排列表");
   assert.ok(!ids.has("SkirtX1"), "裙子物理参数不应出现在可编排列表");
   assert.ok(ids.size >= 10 && ids.size <= 120, `可编排参数数量应在合理区间，实际 ${ids.size}`);

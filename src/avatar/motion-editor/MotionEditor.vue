@@ -6,7 +6,24 @@ import { api } from "../../api";
 import { loadLive2dState, modelFileUrl } from "../link";
 import type { Live2dModelInfo, Live2dUiState } from "../../types";
 import type { AvatarLive2DModel } from "../live2d";
-import { collectAllParams, collectEditableParams, type EditableParam } from "./core/params";
+import {
+  collectAllParams,
+  collectEditableParams,
+  describeMotionParam,
+  motionParamCategory,
+  motionParamLabel,
+  type EditableParam,
+} from "./core/params";
+import ParameterPalette from "./ParameterPalette.vue";
+import AiMotionDialog from "./AiMotionDialog.vue";
+import {
+  parseAiMotionPlan,
+  referenceMotionForMode,
+  type AiMotionChatMessage,
+  type AiMotionGeneratePayload,
+  type AiMotionParameter,
+} from "./core/ai-motion";
+import { createParameterPreset, type MotionPresetKind } from "./core/presets";
 import { captureFaceFromVideo, CAPTURE_FPS, decimate, type CaptureSample } from "./capture/face";
 import { capturePoseFromVideo, drawPosePreview } from "./capture/pose";
 import { inertiaSamples, smoothSamples } from "./capture/filter";
@@ -49,7 +66,6 @@ const allParams = ref<EditableParam[]>([]);
 const captureSettings = ref<CaptureSettings>({ filter: { minCutoff: 1.2, beta: 0.8 }, mappings: [] });
 const mappingVisible = ref(false);
 const motions = ref<string[]>([]);
-const search = ref("");
 const curves = ref<EditCurve[]>([]);
 const selectedId = ref("");
 const selection = ref<number[]>([]);
@@ -70,6 +86,10 @@ const captureCanvas = ref<HTMLCanvasElement>();
 const capturePreview = ref(false);
 const captureBusy = ref(false);
 const captureProgress = ref(0);
+const aiVisible = ref(false);
+const aiBusy = ref(false);
+const aiMessages = ref<AiMotionChatMessage[]>([]);
+const aiDraftReady = ref(false);
 const modelHost = ref<HTMLDivElement>();
 const error = ref("");
 
@@ -90,7 +110,7 @@ function stopPlaybackTimer(): void {
 
 function startPlaybackTimer(): void {
   stopPlaybackTimer();
-  if (!playing.value || !previewVisible.value) return;
+  if (!playing.value) return;
   lastTick = performance.now();
   // WebView2 在窗口恢复后可能不再交付此前注册的 RAF；固定 30Hz 定时器更可靠，
   // 同时用真实时间差推进，避免定时器抖动导致舞蹈速度忽快忽慢。
@@ -100,15 +120,6 @@ function startPlaybackTimer(): void {
 const modelInfo = computed<Live2dModelInfo | undefined>(() =>
   state.value?.models.find((item) => item.id === modelId.value),
 );
-
-const filteredParams = computed(() => {
-  const keyword = search.value.trim().toLowerCase();
-  if (!keyword) return params.value;
-  return params.value.filter(
-    (param) =>
-      param.id.toLowerCase().includes(keyword) || param.name.toLowerCase().includes(keyword),
-  );
-});
 
 const selectedCurve = computed(() => curves.value.find((curve) => curve.id === selectedId.value));
 
@@ -121,21 +132,22 @@ watch(
   { deep: true },
 );
 
-// 编辑器不跑空闲动画循环；拖动播放头或改关键帧后，主动提交一帧真实预览。
-// 页面隐藏时既不做 WebGL 重绘，也不跑高频时间轴，回来后从当前位置继续。
+// 编辑器不跑空闲动画循环；播放、拖动播放头或改关键帧时，主动提交真实预览帧。
+// 手动播放已经由 30Hz 定时器限速，这里必须绕过模型的 30fps 限帧：两套同频计时
+// 会持续互相吞帧，造成 AI 草稿和现有动作的时间轴推进、人物却完全不渲染。
+// 不用 IntersectionObserver 拦截播放：WebView2 会把实际可见的预览误判为不可见。
 watch(
   [playhead, curves],
   () => {
-    if (previewVisible.value) player?.update();
+    renderPreviewNow();
   },
   { deep: true },
 );
 
 watch(previewVisible, (visible) => {
-  stopPlaybackTimer();
   if (!visible) return;
   fitPreview();
-  if (playing.value) startPlaybackTimer();
+  if (playing.value && !playbackTimer) startPlaybackTimer();
 });
 
 /**
@@ -201,21 +213,84 @@ function valueAt(curve: EditCurve, t: number): number {
   return sampleCurve(segmentsOf(curve), t * duration.value);
 }
 
+const presetKind = ref<MotionPresetKind>("swing");
+
+function playPresetFromStart(): void {
+  playhead.value = 0;
+  playing.value = true;
+  startPlaybackTimer();
+}
+
 function addCurve(param: EditableParam): void {
   if (curves.value.some((curve) => curve.id === param.id)) {
     selectedId.value = param.id;
+    selection.value = [];
     return;
   }
+  const runtime = aiParameterCatalog().find((item) => item.id === param.id);
   curves.value.push({
     id: param.id,
-    name: param.name || param.id,
-    keys: [
-      { t: 0, value: 0 },
-      { t: 1, value: 0 },
-    ],
+    name: motionParamLabel(param),
+    keys: createParameterPreset({
+      id: param.id,
+      category: motionParamCategory(param),
+      min: runtime?.min,
+      max: runtime?.max,
+      defaultValue: runtime?.defaultValue,
+    }, "swing"),
   });
   selectedId.value = param.id;
   selection.value = [];
+  presetKind.value = "swing";
+  playPresetFromStart();
+}
+
+function applySelectedPreset(): void {
+  const curve = selectedCurve.value;
+  if (!curve) return;
+  const parameter = params.value.find((param) => param.id === curve.id);
+  const runtime = aiParameterCatalog().find((item) => item.id === curve.id);
+  if (!parameter || !runtime) {
+    ElMessage.warning("该轨道不在当前可编辑参数目录中，不能套用部位预设");
+    return;
+  }
+  curve.keys = createParameterPreset(runtime, presetKind.value);
+  selection.value = [];
+  playPresetFromStart();
+}
+
+function resetCharacter(): void {
+  playing.value = false;
+  stopPlaybackTimer();
+  playhead.value = 0;
+  selection.value = [];
+  player?.resetParameters();
+  fitPreview();
+}
+
+function clearMotion(): void {
+  curves.value = [];
+  selectedId.value = "";
+  keyClipboard.value = [];
+  aiDraftReady.value = false;
+  resetCharacter();
+  ElMessage.success("已清除关键帧，人物已恢复初始状态");
+}
+
+function newMotion(): void {
+  curves.value = [];
+  selectedId.value = "";
+  keyClipboard.value = [];
+  duration.value = 6;
+  fps.value = 60;
+  loop.value = false;
+  interpolation.value = "bezier";
+  actionName.value = "未命名动作";
+  aiVisible.value = false;
+  aiMessages.value = [];
+  aiDraftReady.value = false;
+  resetCharacter();
+  ElMessage.success("已新建空白动作，点击左侧部位即可加入预设");
 }
 
 function removeCurve(id: string): void {
@@ -224,6 +299,9 @@ function removeCurve(id: string): void {
     selectedId.value = "";
     selection.value = [];
   }
+  // 被删除轨道也要回默认值，否则人物会停在最后一帧。
+  player?.resetParameters();
+  renderPreviewNow();
 }
 
 function laneRatio(event: PointerEvent | MouseEvent, lane: HTMLElement): number {
@@ -392,7 +470,7 @@ function applyPreview(): void {
 }
 
 function tick(): void {
-  if (!playing.value || !previewVisible.value) return;
+  if (!playing.value) return;
   const now = performance.now();
   const delta = lastTick ? (now - lastTick) / 1000 : 0;
   lastTick = now;
@@ -419,12 +497,130 @@ function togglePlay(): void {
   }
 }
 
+function openAiMotion(): void {
+  if (!modelId.value || !params.value.length) {
+    ElMessage.warning("请先等待当前模型的参数加载完成");
+    return;
+  }
+  aiVisible.value = true;
+  if (!aiMessages.value.length) {
+    aiMessages.value.push({
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text: "告诉我动作的感觉、时长和想活动的部位，也可以添加图片或视频参考。生成后先试播，满意了再导出。",
+    });
+  }
+}
+
+/** 参数目录只包含当前安全白名单；运行时范围用于约束 AI 输出与前端二次校验。 */
+function aiParameterCatalog(): AiMotionParameter[] {
+  const runtime = (player as unknown as {
+    parameters?: {
+      ids: string[];
+      minimumValues: ArrayLike<number>;
+      maximumValues: ArrayLike<number>;
+      defaultValues: ArrayLike<number>;
+    };
+  } | null)?.parameters;
+  return params.value.map((param) => {
+    const index = runtime?.ids.indexOf(param.id) ?? -1;
+    const min = index >= 0 ? runtime?.minimumValues[index] : undefined;
+    const max = index >= 0 ? runtime?.maximumValues[index] : undefined;
+    const defaultValue = index >= 0 ? runtime?.defaultValues[index] : undefined;
+    return {
+      id: param.id,
+      name: motionParamLabel(param),
+      group: param.group,
+      category: motionParamCategory(param),
+      description: describeMotionParam(param),
+      ...(Number.isFinite(min) ? { min } : {}),
+      ...(Number.isFinite(max) ? { max } : {}),
+      ...(Number.isFinite(defaultValue) ? { defaultValue } : {}),
+    };
+  });
+}
+
+async function generateAiMotion(payload: AiMotionGeneratePayload): Promise<void> {
+  if (aiBusy.value || !modelId.value) return;
+  const generatingModel = modelId.value;
+  const catalog = aiParameterCatalog();
+  const referenceMotion = referenceMotionForMode(payload.mode, curves.value, duration.value);
+  const prompt = payload.prompt.trim() || "参考附件中的姿态与动作顺序，创建自然、可循环的动作";
+  aiVisible.value = true;
+  aiBusy.value = true;
+  aiDraftReady.value = false;
+  aiMessages.value.push({
+    id: crypto.randomUUID(),
+    role: "user",
+    text: `${payload.mode === "create" ? "【新建动作】" : "【修改当前】"}${prompt}${payload.attachmentNames.length ? `\n参考附件：${payload.attachmentNames.join("、")}` : ""}`,
+  });
+  try {
+    const raw = await api.generateMotionAi({
+      prompt,
+      parameterCatalog: JSON.stringify(catalog),
+      referenceMotion,
+      images: payload.images,
+    });
+    // 请求期间换皮肤时丢弃旧结果，不能把旧模型曲线写进新模型。
+    if (modelId.value !== generatingModel) return;
+    // 先完整解析和校验，再一次替换草稿；失败时原时间轴完全不动。
+    const plan = parseAiMotionPlan(raw, catalog);
+    const nextCurves = plan.curves.map((curve) => ({
+      id: curve.id,
+      name: motionParamLabel(params.value.find((param) => param.id === curve.id) ?? { id: curve.id, name: curve.id, group: "" }),
+      keys: curve.keys,
+    }));
+    playing.value = false;
+    stopPlaybackTimer();
+    // AI 草稿未包含的参数不能沿用上一次生成结果的最后一帧。
+    player?.resetParameters();
+    curves.value = nextCurves;
+    duration.value = plan.duration;
+    loop.value = plan.loop;
+    interpolation.value = plan.interpolation;
+    actionName.value = plan.name;
+    playhead.value = 0;
+    selectedId.value = nextCurves[0]?.id ?? "";
+    selection.value = [];
+    aiDraftReady.value = true;
+    aiMessages.value.push({
+      id: crypto.randomUUID(),
+      role: "assistant",
+      text: `${plan.summary}\n已生成 ${nextCurves.length} 条曲线，时长 ${plan.duration.toFixed(1)} 秒。${plan.warnings.length ? `\n${plan.warnings.join("；")}` : ""}\n点击“查看并试播”，或继续描述要调整的地方。`,
+    });
+  } catch (generateError) {
+    if (modelId.value !== generatingModel) return;
+    const detail = String(generateError);
+    aiMessages.value.push({
+      id: crypto.randomUUID(),
+      role: "assistant",
+      error: true,
+      text: `生成失败，当前时间轴未修改：${detail}${payload.images.length ? "\n如果当前模型不支持图片输入，请换支持视觉的模型，或移除附件后只用文字生成。" : ""}`,
+    });
+  } finally {
+    if (modelId.value === generatingModel) aiBusy.value = false;
+  }
+}
+
+function previewAiMotion(): void {
+  if (!aiDraftReady.value) return;
+  aiVisible.value = false;
+  playhead.value = 0;
+  playing.value = true;
+  fitPreview();
+  startPlaybackTimer();
+}
+
 async function loadEditor(modelKey: string): Promise<void> {
   modelId.value = modelKey;
   curves.value = [];
   selectedId.value = "";
   params.value = [];
   motions.value = [];
+  aiVisible.value = false;
+  aiBusy.value = false;
+  aiMessages.value = [];
+  aiDraftReady.value = false;
   error.value = "";
   const info = state.value?.models.find((item) => item.id === modelKey);
   if (!info || !state.value) return;
@@ -493,6 +689,15 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
         autoInteraction: false,
         tapInteraction: false,
         randomMotion: false,
+        // 编排预览必须完全由时间轴驱动。模型自带的物理、呼吸、眨眼和指针跟随
+        // 会在 applyPreview 后重写标准头部/身体参数（例如本模型的舞蹈01～03），
+        // 导致时间正常推进而人物保持中立姿势；这些自动层只在编辑器关闭。
+        enableMotion: false,
+        enableExpression: false,
+        enableMovement: false,
+        enablePhysics: false,
+        enableBreath: false,
+        enableEyeblink: false,
         enableLipsync: false,
         zoomEnabled: false,
         enablePan: false,
@@ -517,14 +722,14 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
       next.viewMatrix.loadIdentity();
       baseCameraUpdate();
     };
-    const cubismModel = next.model;
-    if (cubismModel) {
-      const baseModelUpdate = cubismModel.update.bind(cubismModel);
-      cubismModel.update = () => {
-        applyPreview();
-        baseModelUpdate();
-      };
-    }
+    // 上游整帧更新末尾会 loadParameters()，恢复帧开始时保存的参数快照。
+    // 必须在 next.update() 前写入，让快照包含当前关键帧；若只在 cubismModel.update()
+    // 前注入，核心虽然计算了一次新姿势，随后参数仍会被旧快照覆盖，画面看起来不动。
+    const baseUpdate = next.update.bind(next);
+    next.update = () => {
+      applyPreview();
+      baseUpdate();
+    };
     player = next;
     previewVisible.value = true;
     previewAspect = live2d.modelAspect(next);
@@ -568,6 +773,11 @@ async function importMotion(name: string): Promise<void> {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const doc = parseMotion3(await response.json());
+    playing.value = false;
+    stopPlaybackTimer();
+    playhead.value = 0;
+    // 新动作未包含的参数必须回默认值，否则上一个动作的手臂/腿部姿势会残留并叠加。
+    player?.resetParameters();
     curves.value = doc.curves.map((curve) => ({
       id: curve.id,
       name: curve.id,
@@ -696,6 +906,8 @@ async function onVideoPicked(event: Event): Promise<void> {
       ElMessage.warning("没有识别到可用的参数，换一段正脸、上半身的视频试试");
       return;
     }
+    // 动捕结果同样是一份完整新草稿，不能叠加旧动作未覆盖的参数。
+    player?.resetParameters();
     curves.value = next;
     selectedId.value = next[0]?.id ?? "";
     selection.value = [];
@@ -793,6 +1005,9 @@ onBeforeUnmount(() => {
           <el-option label="阶跃" value="stepped" />
         </el-select>
         <el-switch v-model="loop" size="small" active-text="循环" />
+        <el-button size="small" title="新建空白草稿并恢复人物初始状态" @click="newMotion">＋ 新增动作</el-button>
+        <el-button size="small" type="danger" plain title="清除全部轨道和关键帧，恢复人物初始状态" @click="clearMotion">清除</el-button>
+        <el-button type="primary" plain size="small" @click="openAiMotion">✦ AI 创建动作</el-button>
         <el-button size="small" :loading="captureBusy" @click="videoInput?.click()">
           {{ captureBusy ? `识别中 ${Math.round(captureProgress * 100)}%` : "视频动捕" }}
         </el-button>
@@ -802,22 +1017,11 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="motion-body">
-      <aside class="motion-params">
-        <el-input v-model="search" size="small" placeholder="搜索参数" clearable />
-        <div class="motion-param-list">
-          <button
-            v-for="param in filteredParams"
-            :key="param.id"
-            class="motion-param"
-            :class="{ active: curves.some((curve) => curve.id === param.id) }"
-            @click="addCurve(param)"
-          >
-            <span class="motion-param-name">{{ param.name || param.id }}</span>
-            <span class="motion-param-id">{{ param.id }}</span>
-          </button>
-          <p v-if="!filteredParams.length" class="motion-empty">没有匹配的可编排参数</p>
-        </div>
-      </aside>
+      <ParameterPalette
+        :params="params"
+        :active-ids="curves.map((curve) => curve.id)"
+        @select="addCurve"
+      />
       <div class="motion-stage">
         <div ref="modelHost" class="motion-canvas-host"></div>
         <canvas v-show="capturePreview" ref="captureCanvas" class="motion-capture-preview"></canvas>
@@ -828,6 +1032,19 @@ onBeforeUnmount(() => {
       <div class="motion-transport">
         <el-button size="small" @click="togglePlay">{{ playing ? "暂停" : "播放" }}</el-button>
         <span class="motion-time">{{ (playhead * duration).toFixed(2) }}s / {{ duration.toFixed(2) }}s</span>
+        <span class="motion-unit">关键帧预设</span>
+        <el-select
+          v-model="presetKind"
+          size="small"
+          style="width: 118px"
+          :disabled="!selectedCurve"
+          title="替换选中轨道的关键帧并自动试播"
+          @change="applySelectedPreset"
+        >
+          <el-option label="轻微往复" value="swing" />
+          <el-option label="单次动作" value="pulse" />
+          <el-option label="保持静止" value="static" />
+        </el-select>
         <el-button size="small" :disabled="!selectedCurve" @click="addKeyAt(playhead, selectedCurve!)">添加关键帧</el-button>
         <el-button size="small" :disabled="!selection.length" @click="removeSelectedKeys">删除</el-button>
         <el-button size="small" :disabled="!selection.length" @click="copySelectedKeys">复制</el-button>
@@ -859,11 +1076,12 @@ onBeforeUnmount(() => {
               class="motion-key"
               :class="{ active: selectedId === curve.id && isKeySelected(index) }"
               :style="{ left: `${key.t * 100}%` }"
+              :title="`${(key.t * duration).toFixed(2)} 秒 · 参数值 ${key.value}`"
               @pointerdown="startDrag($event, curve, index)"
             ></i>
           </div>
         </div>
-        <p v-if="!curves.length" class="motion-empty motion-empty-wide">左侧点一个参数开始编排；双击轨道添加关键帧，拖动框选批量操作</p>
+        <p v-if="!curves.length" class="motion-empty motion-empty-wide">点击左侧部位会自动加入轻动预设并试播；关键帧记录某时刻的参数值，两点之间自动补间</p>
       </div>
     </div>
     <el-dialog v-model="mappingVisible" title="动捕映射" width="680px">
@@ -909,6 +1127,16 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </el-dialog>
+    <AiMotionDialog
+      :key="modelId"
+      v-model="aiVisible"
+      :busy="aiBusy"
+      :messages="aiMessages"
+      :draft-ready="aiDraftReady"
+      :has-motion="curves.length > 0"
+      @generate="generateAiMotion"
+      @preview="previewAiMotion"
+    />
   </section>
 </template>
 

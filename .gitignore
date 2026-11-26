@@ -1,6 +1,7 @@
 node_modules/
 dist/
 src-tauri/target/
+src-tauri/target-motion-*/
 src-tauri/gen/schemas/
 *.local
 .DS_Store
@@ -13,3 +14,4 @@ live2D/*/psd/
 .l2d-edge-profile/
 .codegraph/
 .dsh-vision-router/
+.diagnostics/

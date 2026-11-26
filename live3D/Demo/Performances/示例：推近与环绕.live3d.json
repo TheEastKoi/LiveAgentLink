@@ -1,0 +1,92 @@
+{
+  "camera": {
+    "keys": [
+      {
+        "azimuth": 0,
+        "distance": 3.4,
+        "elevation": 8,
+        "fov": 35,
+        "id": "example-front",
+        "label": "正面全身",
+        "roll": 0,
+        "target": [
+          0,
+          1,
+          0
+        ],
+        "time": 0,
+        "transition": "smooth"
+      },
+      {
+        "azimuth": 38,
+        "distance": 3.2,
+        "elevation": 8,
+        "fov": 35,
+        "id": "example-right",
+        "label": "右前向中心",
+        "roll": 0,
+        "target": [
+          0,
+          1,
+          0
+        ],
+        "time": 2,
+        "transition": "smooth"
+      },
+      {
+        "azimuth": 20,
+        "distance": 2.05,
+        "elevation": 8,
+        "fov": 32,
+        "id": "example-half",
+        "label": "半身推近",
+        "roll": 0,
+        "target": [
+          0,
+          1.25,
+          0
+        ],
+        "time": 4,
+        "transition": "smooth"
+      },
+      {
+        "azimuth": 90,
+        "distance": 3.4,
+        "elevation": 6,
+        "fov": 35,
+        "id": "example-side",
+        "label": "侧面",
+        "roll": 0,
+        "target": [
+          0,
+          1,
+          0
+        ],
+        "time": 6,
+        "transition": "smooth"
+      },
+      {
+        "azimuth": 0,
+        "distance": 3.4,
+        "elevation": 8,
+        "fov": 35,
+        "id": "example-end",
+        "label": "正面全身",
+        "roll": 0,
+        "target": [
+          0,
+          1,
+          0
+        ],
+        "time": 8,
+        "transition": "smooth"
+      }
+    ]
+  },
+  "duration": 8,
+  "loop": false,
+  "motion": "Dance",
+  "name": "示例：推近与环绕",
+  "summary": "正面开场，右前推近，侧面与背面环绕，最后回正。",
+  "version": 1
+}

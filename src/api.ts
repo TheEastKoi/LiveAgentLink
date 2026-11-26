@@ -5,6 +5,7 @@ import type {
   BreezeVoiceInfo,
   SpeechAudioChunk,
   Live2dUiState,
+  Live3dUiState,
   LiveEvent,
   ProcessResult,
   SpeechAudio,
@@ -168,6 +169,13 @@ export const api = {
   /** 动作编排：读取皮肤的 cdi3 参数表与已有动作名 */
   readMotionEditorModel: (modelId: string) =>
     invoke<{ cdi: unknown; motions: string[] }>("read_motion_editor_model", { modelId }),
+  /** AI 动作设计：仅返回动作 JSON 文本，由前端白名单校验后才替换编辑草稿 */
+  generateMotionAi: (params: {
+    prompt: string;
+    parameterCatalog: string;
+    referenceMotion: string;
+    images: string[];
+  }) => invoke<string>("generate_motion_ai", params),
   /** 动作编排：把 motion3 JSON 写入皮肤 Animation 目录，返回相对路径 */
   saveMotion3: (modelId: string, name: string, json: string) =>
     invoke<string>("save_motion3", { modelId, name, json }),
@@ -175,6 +183,22 @@ export const api = {
     invoke<void>("save_live2d_state", { currentModelId, linkage }),
   setLive2dRoot: (path: string) =>
     invoke<Live2dUiState>("set_live2d_root", { path }),
+  /** Live3D 独立状态与目录；不会修改 live2d_state.linkage。 */
+  getLive3dState: () => invoke<Live3dUiState>("get_live3d_state"),
+  setLive3dRoot: (path: string) => invoke<Live3dUiState>("set_live3d_root", { path }),
+  selectLive3dModel: (modelId: string) =>
+    invoke<Live3dUiState>("select_live3d_model", { modelId }),
+  activateLive2d: () => invoke<void>("activate_live2d"),
+  /** AI 只生成现有动作与镜头草稿，前端校验后才允许试播和保存。 */
+  generateLive3dPerformanceAi: (params: {
+    prompt: string;
+    motionCatalog: string;
+    referencePerformance: string;
+  }) => invoke<string>("generate_live3d_performance_ai", params),
+  saveLive3dPerformance: (modelId: string, name: string, json: string) =>
+    invoke<string>("save_live3d_performance", { modelId, name, json }),
+  readLive3dPerformance: (modelId: string, path: string) =>
+    invoke<string>("read_live3d_performance", { modelId, path }),
   /** 皮套窗口缩放比例约束：null 表示自定义（自由缩放），否则缩放时保持该宽高比 */
   setAvatarAspect: (aspect: number | null) => invoke<void>("set_avatar_aspect", { aspect }),
   /** 打开皮套窗口：不存在则按需创建（透明无边框、置顶），重复调用只是显示并聚焦 */

@@ -8,6 +8,7 @@ mod engagement;
 mod engine;
 mod interaction;
 mod live2d;
+mod live3d;
 mod mock;
 mod news;
 mod protocol;
@@ -50,6 +51,7 @@ struct AppState {
     songs: SongManager,
     tts: TtsService,
     live2d_root: live2d::SharedLive2dRoot,
+    live3d_root: live3d::SharedLive3dRoot,
     /// 直连弹幕客户端（软件直连抖音弹幕服务器，无需浏览器插件）
     danmaku: danmaku::DanmakuHandle,
     /// 直连模式匿名设备 ID（持久化，抖音接口用它区分设备）
@@ -622,6 +624,80 @@ fn read_motion_editor_model(
     Ok(serde_json::json!({ "cdi": cdi, "motions": motions }))
 }
 
+/// AI 动作设计：复用助手模型配置，多模态附件不会被静默丢弃。
+/// 这里只负责生成原始 JSON；参数白名单、关键帧和数值范围仍由前端再次校验。
+#[tauri::command]
+async fn generate_motion_ai(
+    prompt: String,
+    parameter_catalog: String,
+    reference_motion: String,
+    images: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if prompt.trim().is_empty() && images.is_empty() {
+        return Err("请描述动作，或添加图片/视频参考".to_owned());
+    }
+    if prompt.chars().count() > 4_000 {
+        return Err("动作描述不能超过 4000 字".to_owned());
+    }
+    if parameter_catalog.len() > 80_000 || reference_motion.len() > 100_000 {
+        return Err("当前参数或动作参考过大，请减少曲线后重试".to_owned());
+    }
+    if images.len() > 8 {
+        return Err("每次最多发送 8 张视觉参考".to_owned());
+    }
+    for image in &images {
+        let supported = [
+            "data:image/jpeg;base64,",
+            "data:image/png;base64,",
+            "data:image/webp;base64,",
+        ]
+        .iter()
+        .any(|prefix| image.starts_with(prefix));
+        if !supported {
+            return Err("视觉参考必须是 JPEG、PNG 或 WebP 图片".to_owned());
+        }
+        if image.len() > 2_000_000 {
+            return Err("单张视觉参考过大，请压缩后重试".to_owned());
+        }
+    }
+
+    let system = r#"你是 Live2D 动作设计师。根据用户描述与可选的有序图片参考，设计自然、连贯、可编辑的动作。图片是姿态参考，不要声称完成了逐帧动捕。
+只输出一个 JSON 对象，不要 Markdown、代码围栏或解释。格式：
+{"name":"不超过20字的动作名","summary":"简短中文说明","duration":8,"loop":true,"interpolation":"bezier","curves":[{"id":"目录中的参数ID","keys":[{"t":0,"value":0},{"t":1,"value":0}]}]}
+规则：只能使用参数目录中的 id，不得发明独立腿骨或不存在的参数；t 为 0 到 1 的归一化时间，value 必须遵守目录 min/max；每条曲线 2 到 25 个关键帧，关键帧按时间排序；优先生成 4 到 16 条有实际变化的曲线；循环动作的首尾值一致并尽量回到默认值；无参考时 duration 取 4 到 12 秒。若提供当前动作 JSON，用户是在要求修改它，应保留无关曲线并调整相关部分。"#;
+    let user_text = format!(
+        "动作要求：{}\n\n当前模型可用参数目录（唯一白名单）：\n{}\n\n当前动作 JSON（空表示新建；用户要求修改时以此为基础）：\n{}",
+        prompt.trim(),
+        parameter_catalog,
+        if reference_motion.trim().is_empty() { "无" } else { &reference_motion },
+    );
+    let content =
+        if images.is_empty() {
+            serde_json::Value::String(user_text)
+        } else {
+            let mut parts = vec![serde_json::json!({ "type": "text", "text": user_text })];
+            parts.extend(images.into_iter().map(
+                |url| serde_json::json!({ "type": "image_url", "image_url": { "url": url } }),
+            ));
+            serde_json::Value::Array(parts)
+        };
+    let (text, _) = state
+        .assistant
+        .generate_with(
+            60_000,
+            6_000,
+            "",
+            false,
+            vec![
+                serde_json::json!({ "role": "system", "content": system }),
+                serde_json::json!({ "role": "user", "content": content }),
+            ],
+        )
+        .await?;
+    Ok(text)
+}
+
 /// 动作编排：把 motion3.json 写入皮肤的 Animation 目录。
 #[tauri::command]
 fn save_motion3(
@@ -675,6 +751,298 @@ fn save_motion3(
     let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())?;
     Ok(format!("Animation/{clean}.motion3.json"))
+}
+
+// ── Live3D：独立目录、状态和表演文件，不复用 live2d_state ───────────────
+
+fn live3d_saved_state(state: &AppState) -> serde_json::Value {
+    state
+        .repository
+        .load_json_setting("live3d_state")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn build_live3d_ui_state(state: &AppState, bridge: &BridgeService) -> live3d::Live3dUiState {
+    let saved = live3d_saved_state(state);
+    let root = state
+        .live3d_root
+        .read()
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    live3d::Live3dUiState {
+        models: live3d::scan_models(std::path::Path::new(&root)),
+        root,
+        bridge_base: bridge.info().address,
+        current_model_id: saved
+            .get("currentModelId")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        active: saved
+            .get("active")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+#[tauri::command]
+fn get_live3d_state(
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> live3d::Live3dUiState {
+    build_live3d_ui_state(&state, &bridge)
+}
+
+#[tauri::command]
+fn set_live3d_root(
+    path: String,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<live3d::Live3dUiState, String> {
+    let root = std::path::PathBuf::from(path.trim());
+    if !root.is_dir() {
+        return Err("目录不存在，请填写 Live3D 模型根目录的完整路径".to_owned());
+    }
+    *state
+        .live3d_root
+        .write()
+        .map_err(|error| error.to_string())? = root.clone();
+    let mut saved = live3d_saved_state(&state);
+    saved["root"] = serde_json::Value::String(root.to_string_lossy().into_owned());
+    state
+        .repository
+        .save_json_setting("live3d_state", &saved)
+        .map_err(|error| error.to_string())?;
+    Ok(build_live3d_ui_state(&state, &bridge))
+}
+
+fn live3d_model_path(state: &AppState, model_id: &str) -> Result<std::path::PathBuf, String> {
+    let root = state
+        .live3d_root
+        .read()
+        .map_err(|error| error.to_string())?
+        .clone();
+    live3d::model_path(&root, model_id)
+}
+
+#[tauri::command]
+fn select_live3d_model(
+    model_id: String,
+    state: State<'_, AppState>,
+    bridge: State<'_, BridgeService>,
+) -> Result<live3d::Live3dUiState, String> {
+    live3d_model_path(&state, &model_id)?;
+    let mut saved = live3d_saved_state(&state);
+    saved["currentModelId"] = serde_json::Value::String(model_id);
+    saved["active"] = serde_json::Value::Bool(true);
+    state
+        .repository
+        .save_json_setting("live3d_state", &saved)
+        .map_err(|error| error.to_string())?;
+    Ok(build_live3d_ui_state(&state, &bridge))
+}
+
+/// Live2D 入口只改变直播渲染模式，不清空 Live3D 当前模型和编排。
+#[tauri::command]
+fn activate_live2d(state: State<'_, AppState>) -> Result<(), String> {
+    let mut saved = live3d_saved_state(&state);
+    saved["active"] = serde_json::Value::Bool(false);
+    state
+        .repository
+        .save_json_setting("live3d_state", &saved)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn generate_live3d_performance_ai(
+    prompt: String,
+    motion_catalog: String,
+    reference_performance: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if prompt.trim().is_empty() {
+        return Err("请描述想要的动作衔接和镜头".to_owned());
+    }
+    if prompt.chars().count() > 4_000 {
+        return Err("表演描述不能超过 4000 字".to_owned());
+    }
+    if motion_catalog.len() > 40_000 || reference_performance.len() > 100_000 {
+        return Err("动作目录或当前表演参考过大".to_owned());
+    }
+    let system = r#"你是三维虚拟主播的表演导演。你只编排现有动作和三维相机，不生成模型或骨骼动画。
+只输出一个 JSON 对象，不要 Markdown、代码围栏或解释。格式：
+{"name":"不超过20字","summary":"简短中文说明","duration":8,"loop":false,"motion":"动作目录中的名称","camera":{"keys":[{"time":0,"label":"正面全身","azimuth":0,"elevation":8,"distance":3.4,"target":[0,1,0],"fov":35,"roll":0,"transition":"smooth"}]}}
+规则：motion 必须原样使用动作目录中的名称，空串表示待机；镜头关键帧 1 到 12 个，time 为秒且位于 0 到 duration；azimuth 为水平角度，0 是正面，正值向右前方；elevation 为 -60 到 75；distance 为 0.6 到 12；target 是有限三维坐标；fov 为 18 到 70；roll 为 -30 到 30；transition 只能是 smooth、linear 或 cut。首帧 time 必须为 0，末帧应回到自然构图，除非用户明确要求其他结尾。若提供当前表演 JSON，用户是在要求修改，应保留无关设置。"#;
+    let user = format!(
+        "表演要求：{}\n\n当前模型动作目录（motion 唯一白名单）：\n{}\n\n当前表演 JSON（空表示新建）：\n{}",
+        prompt.trim(),
+        motion_catalog,
+        if reference_performance.trim().is_empty() {
+            "无"
+        } else {
+            &reference_performance
+        },
+    );
+    let (text, _) = state
+        .assistant
+        .generate_with(
+            60_000,
+            4_000,
+            "",
+            false,
+            vec![
+                serde_json::json!({ "role": "system", "content": system }),
+                serde_json::json!({ "role": "user", "content": user }),
+            ],
+        )
+        .await?;
+    Ok(text)
+}
+
+fn validate_live3d_performance(value: &serde_json::Value) -> Result<(), String> {
+    if value.get("version").and_then(|value| value.as_u64()) != Some(1) {
+        return Err("Live3D 表演 version 必须为 1".to_owned());
+    }
+    let duration = value
+        .get("duration")
+        .and_then(|value| value.as_f64())
+        .unwrap_or_default();
+    if !duration.is_finite() || !(0.2..=120.0).contains(&duration) {
+        return Err("Live3D 表演时长必须在 0.2 到 120 秒之间".to_owned());
+    }
+    if value
+        .get("motion")
+        .and_then(|value| value.as_str())
+        .is_none_or(|value| value.len() > 240)
+    {
+        return Err("Live3D 表演 motion 无效".to_owned());
+    }
+    let keys = value
+        .pointer("/camera/keys")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "Live3D 表演缺少镜头关键帧".to_owned())?;
+    if keys.is_empty() || keys.len() > 24 {
+        return Err("镜头关键帧数量必须在 1 到 24 之间".to_owned());
+    }
+    for key in keys {
+        let finite = |name: &str| {
+            key.get(name)
+                .and_then(|value| value.as_f64())
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| format!("镜头字段 {name} 必须是有限数值"))
+        };
+        let time = finite("time")?;
+        let elevation = finite("elevation")?;
+        let distance = finite("distance")?;
+        let fov = finite("fov")?;
+        let roll = finite("roll")?;
+        finite("azimuth")?;
+        if !(0.0..=duration).contains(&time)
+            || !(-60.0..=75.0).contains(&elevation)
+            || !(0.6..=12.0).contains(&distance)
+            || !(18.0..=70.0).contains(&fov)
+            || !(-30.0..=30.0).contains(&roll)
+        {
+            return Err("镜头时间或数值超出允许范围".to_owned());
+        }
+        let target = key
+            .get("target")
+            .and_then(|value| value.as_array())
+            .filter(|value| value.len() == 3)
+            .ok_or_else(|| "镜头 target 必须是三维坐标".to_owned())?;
+        if target.iter().any(|value| {
+            value
+                .as_f64()
+                .is_none_or(|value| !value.is_finite() || !(-10.0..=10.0).contains(&value))
+        }) {
+            return Err("镜头 target 坐标无效".to_owned());
+        }
+        if !key
+            .get("transition")
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| ["smooth", "linear", "cut"].contains(&value))
+        {
+            return Err("镜头 transition 无效".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn clean_live3d_performance_name(name: &str) -> Result<String, String> {
+    let clean = name
+        .trim()
+        .strip_suffix(live3d::PERFORMANCE_SUFFIX)
+        .unwrap_or(name.trim());
+    if clean.is_empty()
+        || clean.chars().count() > 60
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains(':')
+    {
+        return Err("表演名不能为空，且不能包含路径分隔符".to_owned());
+    }
+    Ok(clean.to_owned())
+}
+
+#[tauri::command]
+fn save_live3d_performance(
+    model_id: String,
+    name: String,
+    json: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let model = live3d_model_path(&state, &model_id)?;
+    let dir = model
+        .parent()
+        .ok_or_else(|| "Live3D 模型目录无效".to_owned())?;
+    let clean = clean_live3d_performance_name(&name)?;
+    let value: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|error| format!("Live3D 表演 JSON 解析失败：{error}"))?;
+    validate_live3d_performance(&value)?;
+    let performances = dir.join("Performances");
+    std::fs::create_dir_all(&performances).map_err(|error| error.to_string())?;
+    let target = performances.join(format!("{clean}{}", live3d::PERFORMANCE_SUFFIX));
+    let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Performances/{clean}{}",
+        live3d::PERFORMANCE_SUFFIX
+    ))
+}
+
+#[tauri::command]
+fn read_live3d_performance(
+    model_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let model = live3d_model_path(&state, &model_id)?;
+    let dir = model
+        .parent()
+        .ok_or_else(|| "Live3D 模型目录无效".to_owned())?;
+    let relative = live3d::safe_relative(&path)?;
+    if relative
+        .components()
+        .next()
+        .and_then(|part| part.as_os_str().to_str())
+        != Some("Performances")
+        || !path.ends_with(live3d::PERFORMANCE_SUFFIX)
+    {
+        return Err("只能读取当前模型 Performances 目录内的 .live3d.json".to_owned());
+    }
+    let target = dir.join(relative);
+    let metadata = std::fs::metadata(&target).map_err(|error| error.to_string())?;
+    if metadata.len() > 256 * 1024 {
+        return Err("Live3D 表演文件过大".to_owned());
+    }
+    let text = std::fs::read_to_string(&target).map_err(|error| error.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("Live3D 表演 JSON 解析失败：{error}"))?;
+    validate_live3d_performance(&value)?;
+    Ok(text)
 }
 
 #[tauri::command]
@@ -2686,12 +3054,27 @@ pub fn run() {
                         .or_else(live2d::default_root)
                         .unwrap_or_else(|| std::path::PathBuf::from("live2D")),
                 ));
+            let live3d_saved = repository
+                .load_json_setting("live3d_state")
+                .map_err(std::io::Error::other)?;
+            let live3d_root: live3d::SharedLive3dRoot =
+                std::sync::Arc::new(std::sync::RwLock::new(
+                    live3d_saved
+                        .as_ref()
+                        .and_then(|value| value.get("root"))
+                        .and_then(|value| value.as_str())
+                        .map(std::path::PathBuf::from)
+                        .filter(|path| path.is_dir())
+                        .or_else(live3d::default_root)
+                        .unwrap_or_else(|| std::path::PathBuf::from("live3D")),
+                ));
             let sing_root = app.path().app_data_dir()?.join("sing-cache");
             std::fs::create_dir_all(&sing_root).map_err(std::io::Error::other)?;
             let bridge = BridgeService::new(
                 app.handle().clone(),
                 bridge_token,
                 live2d_root.clone(),
+                live3d_root.clone(),
                 sing_root,
             )
             .start()
@@ -2760,6 +3143,7 @@ pub fn run() {
                 songs: SongManager::new().map_err(std::io::Error::other)?,
                 tts,
                 live2d_root,
+                live3d_root,
                 danmaku: danmaku::DanmakuHandle::default(),
                 danmaku_device_id,
                 reply_queue,
@@ -2837,6 +3221,7 @@ pub fn run() {
             get_acting_bindings,
             save_acting_bindings,
             read_motion_editor_model,
+            generate_motion_ai,
             save_motion3,
             process_assistant_event,
             test_assistant_ai,
@@ -2870,6 +3255,13 @@ pub fn run() {
             get_live2d_state,
             save_live2d_state,
             set_live2d_root,
+            get_live3d_state,
+            set_live3d_root,
+            select_live3d_model,
+            activate_live2d,
+            generate_live3d_performance_ai,
+            save_live3d_performance,
+            read_live3d_performance,
             set_avatar_aspect,
             open_avatar_window,
             close_avatar_window,

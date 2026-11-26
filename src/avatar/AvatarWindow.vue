@@ -13,7 +13,10 @@ import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./
 import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarBurst, startAvatarEffect } from "./effects";
-import type { Live2dModelInfo, Live2dUiState } from "../types";
+import type { Live2dModelInfo, Live2dUiState, Live3dModelInfo, Live3dUiState } from "../types";
+import Live3DStage from "./live3d/Live3DStage.vue";
+import { normalizeLive3dPerformance, type Live3dPerformance } from "./live3d/core/performance";
+import type { AvatarRenderMode } from "./live3d/link";
 import type {
   AvatarDecoration,
   AvatarExpressionEvent,
@@ -138,6 +141,79 @@ let cachedState: Live2dUiState | null = null;
 const playback = new AvatarPlayback(() => l2d);
 /** 加载序号：快速连续切换皮肤时，过期的加载结果直接丢弃，避免覆盖新模型 */
 let loadToken = 0;
+
+// Live3D 与 Live2D 共用透明窗口外壳，但角色渲染器严格互斥。
+const renderMode = ref<AvatarRenderMode>("live2d");
+const live3dState = ref<Live3dUiState | null>(null);
+const live3dModel = ref<Live3dModelInfo | null>(null);
+const live3dStage = ref<InstanceType<typeof Live3DStage>>();
+let pendingLive3dPerformance: Live3dPerformance | null = null;
+
+async function loadLive3dModelById(id?: string): Promise<void> {
+  try {
+    const state = await api.getLive3dState();
+    const model = state.models.find((item) => item.id === (id || state.currentModelId)) ?? null;
+    loadToken += 1; // 使仍在加载的 Live2D 结果失效
+    destroyModel();
+    live3dState.value = state;
+    live3dModel.value = model;
+    renderMode.value = "live3d";
+    modelName.value = model?.name ?? "";
+    errorMessage.value = model ? "" : "Live3D 目录里找不到当前模型，请到 Live3D 页重新选择";
+    loadStatus.value = model ? "loading" : "idle";
+    await nextTick();
+  } catch (error) {
+    renderMode.value = "live3d";
+    live3dModel.value = null;
+    loadStatus.value = "error";
+    errorMessage.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function activateRenderMode(mode: AvatarRenderMode): Promise<void> {
+  if (mode === "live3d") {
+    await loadLive3dModelById();
+    return;
+  }
+  pendingLive3dPerformance = null;
+  live3dStage.value?.stop();
+  live3dModel.value = null;
+  renderMode.value = "live2d";
+  await nextTick(); // 卸载 Three.js 并释放 WebGL 后再创建 Cubism 画布
+  await loadInitial();
+}
+
+async function playLive3d(value: Live3dPerformance): Promise<void> {
+  const documentValue = normalizeLive3dPerformance(value);
+  if (renderMode.value !== "live3d") await loadLive3dModelById();
+  if (loadStatus.value !== "ready" || !live3dStage.value) {
+    pendingLive3dPerformance = documentValue;
+    return;
+  }
+  try {
+    await live3dStage.value.play(documentValue);
+  } catch (error) {
+    loadStatus.value = "error";
+    errorMessage.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function onLive3dStatus(status: LoadStatus, message = ""): Promise<void> {
+  if (renderMode.value !== "live3d") return;
+  loadStatus.value = status;
+  errorMessage.value = message;
+  if (status !== "ready" || !pendingLive3dPerformance) return;
+  const pending = pendingLive3dPerformance;
+  pendingLive3dPerformance = null;
+  await nextTick();
+  await playLive3d(pending);
+}
+
+function stopLive3d(): void {
+  pendingLive3dPerformance = null;
+  live3dStage.value?.stop();
+  if (renderMode.value === "live3d" && live3dModel.value) loadStatus.value = "ready";
+}
 
 /** 口型驱动：包进模型 update 的最前面，保证写在动作/表情求值之前（与官方 lipsync 同一时机） */
 function driveMouth(model: AvatarLive2DModel): void {
@@ -377,6 +453,11 @@ async function loadById(id: string): Promise<void> {
 
 async function loadInitial(): Promise<void> {
   try {
+    const live3d = await api.getLive3dState();
+    if (renderMode.value !== "live2d" || live3d.active) {
+      await loadLive3dModelById();
+      return;
+    }
     cachedState = await api.getLive2dState();
     const state = cachedState;
     const current = state.models.find((item) => item.id === state.currentModelId);
@@ -465,6 +546,11 @@ function resetHotkeyParams(): void {
 function resetPose(): void {
   menuOpen.value = false;
   mouthValue = 0;
+  if (renderMode.value === "live3d") {
+    stopLive3d();
+    live3dStage.value?.resetCamera();
+    return;
+  }
   if (!l2d) return;
   // 表情重置走播放控制器：清空表情队列并取消挂起的自动恢复
   playback.applyExpression("");
@@ -493,6 +579,13 @@ onMounted(async () => {
     await listen("avatar-stage-dirty", () => {
       void resyncStage();
     }),
+    await listen<AvatarRenderMode>("avatar-render-mode", (event) => void activateRenderMode(event.payload)),
+    await listen<string>("avatar-load-live3d-model", (event) => void loadLive3dModelById(event.payload)),
+    await listen<{ performance: Live3dPerformance }>("avatar-live3d-performance", (event) => {
+      void playLive3d(event.payload.performance);
+    }),
+    await listen("avatar-live3d-stop", stopLive3d),
+    await listen("avatar-live3d-performance-request", () => emit("avatar-live3d-ready")),
     await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
     await listen<AvatarExpressionEvent | { name: string; autoRevert: boolean }>("avatar-expression", (event) => {
       const payload = event.payload;
@@ -565,6 +658,8 @@ onMounted(async () => {
   // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
   // 隐藏期间错过的 avatar-stage 更新一次性对齐（含场景切换、元素拖动结果）
   await emit("avatar-stage-request");
+  // 主窗口发送表演前等待此握手，避免首次建窗时全局事件尚无监听者。
+  await emit("avatar-live3d-ready");
   syncAspect();
   unlistenFns.push(
     await currentWindow.onFocusChanged(({ payload: focused }) => {
@@ -623,6 +718,15 @@ onBeforeUnmount(() => {
       title="按住拖动移动窗口"
       @pointerdown="startDragging"
     >
+      <Live3DStage
+        v-if="renderMode === 'live3d'"
+        ref="live3dStage"
+        class="avatar-live3d-renderer"
+        :state="live3dState"
+        :model="live3dModel"
+        :chrome="false"
+        @status="onLive3dStatus"
+      />
       <template v-for="decor in decorations" :key="decor.id">
         <img
           v-if="decor.kind === 'image'"
@@ -684,10 +788,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="loadStatus !== 'ready'" class="avatar-overlay">
-      <strong v-if="loadStatus === 'loading'">正在加载 Live2D 皮肤…</strong>
+      <strong v-if="loadStatus === 'loading'">正在加载 {{ renderMode === 'live3d' ? 'Live3D 模型' : 'Live2D 皮肤' }}…</strong>
       <template v-else-if="loadStatus === 'error'">
-        <strong>皮肤加载失败</strong>
+        <strong>{{ renderMode === 'live3d' ? 'Live3D 模型' : '皮肤' }}加载失败</strong>
         <p>{{ errorMessage }}</p>
+      </template>
+      <template v-else-if="renderMode === 'live3d'">
+        <strong>还没有可用的 Live3D 模型</strong>
+        <p>在主窗口「Live3D」页选择 VRM 模型</p>
       </template>
       <template v-else>
         <strong>还没有可用的 Live2D 皮肤</strong>

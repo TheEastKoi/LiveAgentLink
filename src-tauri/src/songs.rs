@@ -442,12 +442,7 @@ pub async fn prepare_sing(
         // 目录优先：同目录已有 AI 成品（<歌名>_AI.wav）时直接复用，不再走引擎
         if use_svc {
             let cover = cover_path_for(Path::new(&song.local_path));
-            if cover.is_file()
-                && cover
-                    .metadata()
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
-            {
+            if cover.is_file() && cover.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
                 let bytes =
                     std::fs::read(&cover).map_err(|error| format!("读取 AI 成品失败:{error}"))?;
                 std::fs::write(&target, &bytes)
@@ -1569,10 +1564,7 @@ mod tests {
     #[test]
     fn cover_path_uses_ai_suffix_next_to_source() {
         let source = Path::new(r"E:\music\song.mp3");
-        assert_eq!(
-            cover_path_for(source),
-            Path::new(r"E:\music\song_AI.wav")
-        );
+        assert_eq!(cover_path_for(source), Path::new(r"E:\music\song_AI.wav"));
     }
 
     #[test]
@@ -1605,7 +1597,8 @@ mod tests {
         std::fs::write(dir.join("song_AI.wav"), b"RIFFfakecover").unwrap();
 
         let song = local_sing_song(&dir.join("song.mp3").to_string_lossy()).expect("local song");
-        let cache = std::env::temp_dir().join(format!("liveagent-cover-cache-{}", std::process::id()));
+        let cache =
+            std::env::temp_dir().join(format!("liveagent-cover-cache-{}", std::process::id()));
         let svc = SingConfig {
             base_url: "http://127.0.0.1:9".to_owned(), // 不可达
             spk: "maobailing_rvc".to_owned(),
