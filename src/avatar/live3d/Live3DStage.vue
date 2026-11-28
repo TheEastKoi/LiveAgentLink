@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import type { AnimationClip, AnimationMixer, PerspectiveCamera, Scene, WebGLRenderer } from "three";
+import { emit as emitTauri, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AnimationAction, AnimationClip, AnimationMixer, Object3D, PerspectiveCamera, Scene, WebGLRenderer } from "three";
 import type { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import type { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { VRM } from "@pixiv/three-vrm";
 
 import type { Live3dModelInfo, Live3dUiState } from "../../types";
+import type { MouthFrame } from "../../speech";
+import type { ActingCueKind, ActingPlan, ActingSettings } from "../acting/types";
 import { live3dAssetUrl, live3dModelUrl } from "./link";
+import { Live3DActingBridge } from "./core/acting";
 import {
   cameraPosition,
+  cameraStateToKey,
   defaultCameraKey,
   normalizeLive3dPerformance,
   sampleCamera,
@@ -21,11 +26,15 @@ const props = withDefaults(defineProps<{
   model: Live3dModelInfo | null;
   active?: boolean;
   chrome?: boolean;
+  interactive?: boolean;
+  liveMode?: boolean;
   performanceDocument?: Live3dPerformance | null;
   playhead?: number;
 }>(), {
   active: true,
   chrome: true,
+  interactive: false,
+  liveMode: false,
   performanceDocument: null,
   playhead: 0,
 });
@@ -43,12 +52,18 @@ const loading = ref(false);
 const errorMessage = ref("");
 
 let three: typeof import("three") | null = null;
+let vrmModule: typeof import("@pixiv/three-vrm") | null = null;
 let renderer: WebGLRenderer | null = null;
 let scene: Scene | null = null;
 let camera: PerspectiveCamera | null = null;
 let loader: GLTFLoader | null = null;
+let controls: OrbitControls | null = null;
+let controlsDirty = false;
+let lookTargetObject: Object3D | null = null;
 let vrm: VRM | null = null;
 let mixer: AnimationMixer | null = null;
+let activeAction: AnimationAction | null = null;
+const actingBridge = new Live3DActingBridge();
 let resizeObserver: ResizeObserver | null = null;
 let raf = 0;
 let lastFrame = 0;
@@ -56,13 +71,12 @@ let lastTimeEmit = 0;
 let loadToken = 0;
 let playToken = 0;
 let engineReady = false;
+let disposed = false;
+let loadedModelKey = "";
 let currentDocument: Live3dPerformance | null = null;
 let currentTime = 0;
 let playing = false;
-let mouthTarget = 0;
-let mouthValue = 0;
-let mouthAt = 0;
-let unlistenMouth: UnlistenFn | null = null;
+let unlistenEvents: UnlistenFn[] = [];
 const clips = new Map<string, AnimationClip>();
 const externalClips = new Map<string, Promise<AnimationClip>>();
 
@@ -86,13 +100,32 @@ function applyCamera(key: Live3dCameraKey): void {
   camera.position.set(...position);
   camera.up.set(0, 1, 0);
   camera.fov = key.fov;
+  if (controls) {
+    controls.target.set(...key.target);
+    controls.update();
+  }
   camera.lookAt(new three.Vector3(...key.target));
   camera.rotateZ(key.roll * Math.PI / 180);
   camera.updateProjectionMatrix();
+  controlsDirty = false;
 }
 
 function resetCamera(): void {
   applyCamera(defaultCameraKey());
+}
+
+function captureCameraKey(time: number, label = "交互采样"): Live3dCameraKey {
+  if (!camera) return defaultCameraKey(time);
+  const target: [number, number, number] = controls
+    ? [controls.target.x, controls.target.y, controls.target.z]
+    : [0, 1, 0];
+  return cameraStateToKey(
+    [camera.position.x, camera.position.y, camera.position.z],
+    target,
+    camera.fov,
+    time,
+    label,
+  );
 }
 
 function availableMotions(): string[] {
@@ -101,15 +134,45 @@ function availableMotions(): string[] {
 }
 
 function stopActions(): void {
+  activeAction = null;
   mixer?.stopAllAction();
 }
 
-function startIdle(): void {
+function fadeToAction(nextAction: AnimationAction, loop: boolean, duration = 0.35): void {
+  if (!three) return;
+  nextAction.reset();
+  nextAction.setLoop(loop ? three.LoopRepeat : three.LoopOnce, loop ? Infinity : 1);
+  nextAction.clampWhenFinished = true;
+  if (activeAction && activeAction !== nextAction) {
+    nextAction.play();
+    activeAction.crossFadeTo(nextAction, duration, true);
+  } else {
+    nextAction.play();
+  }
+  activeAction = nextAction;
+}
+
+async function startIdle(): Promise<void> {
   if (!mixer || !three) return;
+  const token = loadToken;
+  const embeddedIdle = [...clips.entries()].find(([name]) => /idle|待机|stand/i.test(name))?.[1];
+  if (embeddedIdle) {
+    fadeToAction(mixer.clipAction(embeddedIdle), true, 0.35);
+    return;
+  }
+  const externalIdleName = props.model?.motions.find((name) => /idle|待机|stand/i.test(name));
+  if (externalIdleName) {
+    try {
+      const clip = await loadExternalClip(externalIdleName, token);
+      if (token !== loadToken || !mixer || playing) return;
+      fadeToAction(mixer.clipAction(clip), true, 0.35);
+      return;
+    } catch {
+      // 外部待机动作加载失败时回退默认姿态
+    }
+  }
   stopActions();
-  const idle = [...clips.entries()].find(([name]) => /idle|待机/i.test(name))?.[1];
-  if (!idle) return;
-  mixer.clipAction(idle).reset().setLoop(three.LoopRepeat, Infinity).play();
+  vrm?.humanoid?.resetNormalizedPose();
 }
 
 async function loadExternalClip(relative: string, token: number): Promise<AnimationClip> {
@@ -157,16 +220,11 @@ async function setMotion(name: string, loop: boolean, modelToken: number): Promi
   const playbackToken = playToken;
   const clip = await resolveClip(name, modelToken);
   if (playbackToken !== playToken || modelToken !== loadToken || !mixer) return;
-  stopActions();
   if (!clip) {
-    startIdle();
+    await startIdle();
     return;
   }
-  const action = mixer.clipAction(clip);
-  action.reset();
-  action.setLoop(loop ? three.LoopRepeat : three.LoopOnce, loop ? Infinity : 1);
-  action.clampWhenFinished = true;
-  action.play();
+  fadeToAction(mixer.clipAction(clip), loop, 0.35);
 }
 
 function shouldRun(): boolean {
@@ -189,7 +247,7 @@ function finishPlayback(): void {
   currentDocument = null;
   currentTime = 0;
   playToken += 1;
-  startIdle();
+  void startIdle();
   resetCamera();
   emit("ended");
 }
@@ -199,18 +257,18 @@ function tick(now: number): void {
   if (!shouldRun()) return;
   raf = requestAnimationFrame(tick);
   if (now - lastFrame < 1000 / 30 - 1) return;
-  const delta = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000));
+  const delta = Math.min(0.1, Math.max(0.001, (now - lastFrame) / 1000));
   lastFrame = now;
   if (!three || !renderer || !scene || !camera) return;
 
   mixer?.update(delta);
-  if (vrm?.expressionManager) {
-    if (now - mouthAt > 250) mouthTarget = 0;
-    mouthValue += (mouthTarget - mouthValue) * (mouthTarget > mouthValue ? 0.5 : 0.2);
-    if (mouthValue < 0.005) mouthValue = 0;
-    vrm.expressionManager.setValue("aa", mouthValue);
-  }
+  actingBridge.applyFrame(vrm, camera, lookTargetObject, delta, now);
   vrm?.update(delta);
+
+  if (controls) {
+    controls.enabled = props.interactive && !playing;
+    if (controls.enabled) controls.update();
+  }
 
   const documentValue = playing ? currentDocument : props.performanceDocument;
   if (documentValue) {
@@ -226,13 +284,15 @@ function tick(now: number): void {
       }
       if (currentDocument?.loop) currentTime %= currentDocument.duration;
     }
-    const time = playing ? currentTime : props.playhead;
-    applyCamera(sampleCamera(documentValue, time));
+    if (playing || (!controlsDirty && !props.interactive)) {
+      const time = playing ? currentTime : props.playhead;
+      applyCamera(sampleCamera(documentValue, time));
+    }
     if (playing && now - lastTimeEmit > 80) {
       lastTimeEmit = now;
       emit("time", currentTime);
     }
-  } else {
+  } else if (!controlsDirty && !props.interactive) {
     resetCamera();
   }
   renderer.render(scene, camera);
@@ -241,21 +301,21 @@ function tick(now: number): void {
 async function play(value: Live3dPerformance): Promise<void> {
   if (!vrm || !mixer) throw new Error("请先等待 Live3D 模型加载完成");
   const documentValue = normalizeLive3dPerformance(value);
-  currentDocument = documentValue;
-  currentTime = 0;
-  playing = true;
   const token = ++playToken;
-  emit("time", 0);
   try {
     await setMotion(documentValue.motion, documentValue.loop, loadToken);
     if (token !== playToken) return;
+    currentDocument = documentValue;
+    currentTime = 0;
+    playing = true;
+    emit("time", 0);
     applyCamera(sampleCamera(documentValue, 0));
     startLoop();
   } catch (error) {
     if (token === playToken) {
       playing = false;
       currentDocument = null;
-      startIdle();
+      void startIdle();
       throw error;
     }
   }
@@ -266,7 +326,7 @@ function stop(): void {
   playing = false;
   currentDocument = null;
   currentTime = 0;
-  startIdle();
+  void startIdle();
   resetCamera();
   emit("time", 0);
 }
@@ -288,31 +348,43 @@ function disposeObject(root: import("three").Object3D): void {
   });
 }
 
+function disposeSceneRoot(root: import("three").Object3D): void {
+  if (vrmModule?.VRMUtils?.deepDispose) {
+    vrmModule.VRMUtils.deepDispose(root);
+    return;
+  }
+  disposeObject(root);
+}
+
 function clearModel(): void {
   playToken += 1;
   playing = false;
   currentDocument = null;
   currentTime = 0;
+  loadedModelKey = "";
   stopActions();
   if (vrm && scene) {
+    mixer?.uncacheRoot(vrm.scene);
     scene.remove(vrm.scene);
-    disposeObject(vrm.scene);
+    disposeSceneRoot(vrm.scene);
   }
   vrm = null;
   mixer = null;
+  activeAction = null;
   clips.clear();
   externalClips.clear();
-  mouthValue = 0;
-  mouthTarget = 0;
+  actingBridge.reset();
 }
 
-async function loadModel(): Promise<void> {
+async function loadModel(force = false): Promise<void> {
   if (!engineReady || !loader || !scene || !three) return;
+  const state = props.state;
+  const model = props.model;
+  const key = state && model ? `${state.bridgeBase}|${model.id}|${model.modelFile}` : "";
+  if (!force && key && key === loadedModelKey && vrm) return;
   const token = ++loadToken;
   clearModel();
   emit("clips", []);
-  const state = props.state;
-  const model = props.model;
   if (!state || !model) {
     loading.value = false;
     errorMessage.value = "";
@@ -325,12 +397,14 @@ async function loadModel(): Promise<void> {
   try {
     const gltf = await loader.loadAsync(live3dModelUrl(state, model));
     if (token !== loadToken) {
-      disposeObject(gltf.scene);
+      disposeSceneRoot(gltf.scene);
       return;
     }
     const nextVrm = gltf.userData.vrm as VRM | undefined;
     if (!nextVrm) throw new Error("文件已读取，但没有有效的 VRM 人形数据");
+    vrmModule?.VRMUtils.rotateVRM0(nextVrm);
     vrm = nextVrm;
+    loadedModelKey = key;
     // 统一到约 1.7 米高、脚底落地和画面中心，镜头预设不随模型原始尺度失控。
     const bounds = new three.Box3().setFromObject(vrm.scene);
     const size = bounds.getSize(new three.Vector3());
@@ -340,6 +414,8 @@ async function loadModel(): Promise<void> {
     vrm.scene.position.x -= center.x * scale;
     vrm.scene.position.z -= center.z * scale;
     vrm.scene.position.y -= bounds.min.y * scale;
+    vrm.scene.updateMatrixWorld(true);
+    vrm.springBoneManager?.reset();
     scene.add(vrm.scene);
     mixer = new three.AnimationMixer(vrm.scene);
     gltf.animations.forEach((clip, index) => {
@@ -349,7 +425,7 @@ async function loadModel(): Promise<void> {
     loading.value = false;
     emit("status", "ready");
     emit("clips", availableMotions());
-    startIdle();
+    await startIdle();
     resetCamera();
     startLoop();
   } catch (error) {
@@ -363,15 +439,17 @@ async function loadModel(): Promise<void> {
 async function createEngine(): Promise<void> {
   if (!canvas.value || !host.value) return;
   try {
-    const [threeModule, loaderModule, vrmModule, animationModule] = await Promise.all([
+    const [threeModule, loaderModule, controlsModule, loadedVrmModule, animationModule] = await Promise.all([
       import("three"),
       import("three/examples/jsm/loaders/GLTFLoader.js"),
+      import("three/examples/jsm/controls/OrbitControls.js"),
       import("@pixiv/three-vrm"),
       import("@pixiv/three-vrm-animation"),
     ]);
     // 动态导入期间用户可能已经离开 Tab；不要在已卸载组件上创建 WebGL 上下文。
-    if (!canvas.value || !host.value) return;
+    if (disposed || !canvas.value || !host.value) return;
     three = threeModule;
+    vrmModule = loadedVrmModule;
     renderer = new three.WebGLRenderer({
       canvas: canvas.value,
       alpha: true,
@@ -383,6 +461,17 @@ async function createEngine(): Promise<void> {
     renderer.outputColorSpace = three.SRGBColorSpace;
     scene = new three.Scene();
     camera = new three.PerspectiveCamera(35, 1, 0.05, 100);
+    lookTargetObject = new three.Object3D();
+    scene.add(lookTargetObject);
+    controls = new controlsModule.OrbitControls(camera, canvas.value);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.minDistance = 0.6;
+    controls.maxDistance = 12;
+    controls.enabled = props.interactive && !playing;
+    controls.addEventListener("start", () => {
+      controlsDirty = true;
+    });
     scene.add(new three.HemisphereLight(0xffffff, 0x46516c, 2.1));
     const keyLight = new three.DirectionalLight(0xffffff, 2.4);
     keyLight.position.set(2.5, 4, 4);
@@ -391,14 +480,14 @@ async function createEngine(): Promise<void> {
     fillLight.position.set(-3, 1, 2);
     scene.add(fillLight);
     loader = new loaderModule.GLTFLoader();
-    loader.register((parser) => new vrmModule.VRMLoaderPlugin(parser));
+    loader.register((parser) => new loadedVrmModule.VRMLoaderPlugin(parser));
     loader.register((parser) => new animationModule.VRMAnimationLoaderPlugin(parser));
     engineReady = true;
     resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(host.value);
     resize();
     resetCamera();
-    await loadModel();
+    await loadModel(true);
   } catch (error) {
     errorMessage.value = errorText(error);
     loading.value = false;
@@ -412,7 +501,7 @@ function onVisibilityChange(): void {
 }
 
 watch(
-  () => [props.state, props.model] as const,
+  () => [props.state?.bridgeBase, props.model?.id, props.model?.modelFile] as const,
   () => void loadModel(),
   { flush: "post" },
 );
@@ -428,6 +517,7 @@ watch(
 watch(
   () => [props.performanceDocument, props.playhead] as const,
   () => {
+    controlsDirty = false;
     if (!playing && props.performanceDocument) {
       applyCamera(sampleCamera(props.performanceDocument, props.playhead));
     }
@@ -439,23 +529,104 @@ onMounted(async () => {
   document.addEventListener("visibilitychange", onVisibilityChange);
   if ("__TAURI_INTERNALS__" in window) {
     const { listen } = await import("@tauri-apps/api/event");
-    unlistenMouth = await listen<number>("avatar-tts-mouth", (event) => {
-      mouthTarget = Math.min(1, Math.max(0, event.payload));
-      mouthAt = performance.now();
-    });
+    if (disposed) return;
+    const onMouthEvent = (event: { payload: number | MouthFrame }) => {
+      if (typeof event.payload === "number") {
+        if (!Number.isFinite(event.payload)) return;
+        actingBridge.setMouth(event.payload, 0, performance.now());
+        return;
+      }
+      if (event.payload && Number.isFinite(event.payload.open)) {
+        actingBridge.setMouth(event.payload.open, event.payload.form ?? 0, performance.now());
+      }
+    };
+    const fns = await Promise.all([
+      listen<number | MouthFrame>("avatar-tts-mouth", onMouthEvent),
+      listen<number>("avatar-sing-mouth", onMouthEvent),
+      listen<{ taskId?: string; acting?: ActingPlan; emotion?: string; intensity?: number }>(
+        "avatar-acting-plan",
+        (event) => {
+          const { acting, emotion, intensity } = event.payload ?? {};
+          actingBridge.applyPlan(
+            acting ?? null,
+            emotion || "neutral",
+            intensity ?? 0.6,
+            4500,
+            performance.now(),
+          );
+        },
+      ),
+      listen<{ kind: ActingCueKind }>("avatar-acting-cue", (event) => {
+        if (event.payload?.kind) actingBridge.applyCue(event.payload.kind, 2400, performance.now());
+      }),
+      listen<{ energy: number; valence?: number }>("avatar-mood-boost", (event) => {
+        if (event.payload && Number.isFinite(event.payload.energy)) {
+          actingBridge.boostMood(event.payload.energy, event.payload.valence ?? 0, performance.now());
+        }
+      }),
+      listen<ActingSettings>("avatar-acting-settings", (event) => {
+        if (event.payload) actingBridge.updateSettings(event.payload);
+      }),
+      listen<{ name: string; autoRevert?: boolean; taskId?: string }>(
+        "avatar-expression",
+        (event) => {
+          const payload = event.payload;
+          if (!payload) return;
+          const mappedEmotion = payload.name ? "happy" : "neutral";
+          actingBridge.applyPlan(null, mappedEmotion, payload.name ? 0.7 : 0, 3500, performance.now());
+          if (props.liveMode && payload.taskId) {
+            window.setTimeout(() => {
+              void emitTauri("avatar-performance-finished", {
+                taskId: payload.taskId,
+                part: "expression",
+              });
+            }, 600);
+          }
+        },
+      ),
+      listen<{ group?: string; taskId?: string } | string>("avatar-motion", async (event) => {
+        const payload = event.payload;
+        const group = typeof payload === "string" ? payload : payload?.group;
+        const taskId = typeof payload === "string" ? undefined : payload?.taskId;
+        if (group && availableMotions().includes(group)) {
+          try {
+            await setMotion(group, false, loadToken);
+          } catch {
+            // 动作不存在时静默回退
+          }
+        }
+        if (props.liveMode && taskId) {
+          window.setTimeout(() => {
+            void emitTauri("avatar-performance-finished", {
+              taskId,
+              part: "motion",
+            });
+          }, 800);
+        }
+      }),
+    ]);
+    if (disposed) {
+      fns.forEach((unlisten) => unlisten());
+      return;
+    }
+    unlistenEvents = fns;
   }
   await createEngine();
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   loadToken += 1;
   stopLoop();
   document.removeEventListener("visibilitychange", onVisibilityChange);
   resizeObserver?.disconnect();
   resizeObserver = null;
-  unlistenMouth?.();
-  unlistenMouth = null;
+  controls?.dispose();
+  controls = null;
+  unlistenEvents.forEach((unlisten) => unlisten());
+  unlistenEvents = [];
   clearModel();
+  vrmModule = null;
   scene?.clear();
   if (renderer) {
     renderer.dispose();
@@ -468,11 +639,12 @@ onBeforeUnmount(() => {
   renderer = null;
   scene = null;
   camera = null;
+  lookTargetObject = null;
   loader = null;
   engineReady = false;
 });
 
-defineExpose({ play, stop, resetCamera, availableMotions });
+defineExpose({ play, stop, resetCamera, captureCameraKey, availableMotions });
 </script>
 
 <template>

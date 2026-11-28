@@ -6,8 +6,21 @@ import type {
   BehaviorTrigger,
 } from "./types";
 
-/** 去重集合上限：只保留最近的事件 id，避免长时间直播无限增长 */
+/** 去重集合上限与无 eventId 回退键的 TTL（毫秒） */
 const SEEN_EVENT_CAP = 400;
+const FALLBACK_SEEN_TTL_MS = 60_000;
+
+export type BehaviorTrack = "visual" | "avatar" | "speech";
+
+function trackOfTrigger(trigger: BehaviorTrigger): BehaviorTrack {
+  const hasSpeech = trigger.steps.some(
+    (step) => step.kind === "song" || (step.kind === "perform" && Boolean(step.text?.trim())),
+  );
+  if (hasSpeech) return "speech";
+  const hasAvatar = trigger.steps.some((step) => step.kind === "perform");
+  if (hasAvatar) return "avatar";
+  return "visual";
+}
 
 /** 匹配表达式只按中英文逗号/顿号拆分，token 内部保留空格与 `*`，如 `火箭,火箭筒*`。 */
 function tokensOf(match: string): string[] {
@@ -44,9 +57,13 @@ export class BehaviorRuntime {
   private readonly settings: () => BehaviorSettings;
   private readonly host: BehaviorHost;
   private readonly lastFired = new Map<string, number>();
-  private readonly seenEvents = new Set<string>();
+  private readonly seenEvents = new Map<string, number>();
   private readonly timers = new Map<string, number>();
-  private chain: Promise<void> = Promise.resolve();
+  private readonly tracks: Record<BehaviorTrack, Promise<void>> = {
+    visual: Promise.resolve(),
+    avatar: Promise.resolve(),
+    speech: Promise.resolve(),
+  };
 
   constructor(settings: () => BehaviorSettings, host: BehaviorHost) {
     this.settings = settings;
@@ -72,16 +89,20 @@ export class BehaviorRuntime {
     this.syncTimers();
   }
 
-  /** 直播事件入口：同步匹配所有启用触发器，命中即排队执行 */
+  /** 直播事件入口：同步匹配所有启用触发器，按轨道并行排队执行 */
   handleEvent(event: BehaviorEvent): void {
     const settings = this.settings();
     if (!settings.enabled) return;
-    const key = eventKeyOf(event);
+    const now = Date.now();
+    const { key, hasExplicitId } = eventKeyOf(event);
     if (key) {
-      if (this.seenEvents.has(key)) return;
-      this.seenEvents.add(key);
+      const seenAt = this.seenEvents.get(key);
+      if (seenAt !== undefined && (hasExplicitId || now - seenAt < FALLBACK_SEEN_TTL_MS)) {
+        return;
+      }
+      this.seenEvents.set(key, now);
       if (this.seenEvents.size > SEEN_EVENT_CAP) {
-        const oldest = this.seenEvents.values().next().value;
+        const oldest = this.seenEvents.keys().next().value;
         if (oldest) this.seenEvents.delete(oldest);
       }
     }
@@ -133,8 +154,8 @@ export class BehaviorRuntime {
   }
 
   /**
-   * 执行一个触发器：冷却判定 → 串行链 → 逐个步骤。
-   * 冷却按触发器维度而不是步骤维度，避免连击礼物重复刷屏。
+   * 执行一个触发器：冷却判定 → 分轨道串行链（visual / avatar / speech 并行互不阻塞）。
+   * 同一触发器内的所有步骤仍严格按顺序依次执行。
    */
   private execute(trigger: BehaviorTrigger, force: boolean, context: BehaviorStepContext): Promise<void> {
     const now = Date.now();
@@ -143,10 +164,11 @@ export class BehaviorRuntime {
       return Promise.resolve();
     }
     this.lastFired.set(trigger.id, now);
-    // 所有触发器共用一条串行链：保证「A 的第二步」不会插到「B 的第一步」前面，
-    // 也让粒子/字幕/播报的先后顺序与面板里的步骤顺序一致。
-    this.chain = this.chain.then(() => this.runSteps(trigger, context)).catch(() => undefined);
-    return this.chain;
+    const track = trackOfTrigger(trigger);
+    this.tracks[track] = this.tracks[track]
+      .then(() => this.runSteps(trigger, context))
+      .catch(() => undefined);
+    return this.tracks[track];
   }
 
   private async runSteps(trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void> {
@@ -158,9 +180,13 @@ export class BehaviorRuntime {
   }
 }
 
-function eventKeyOf(event: BehaviorEvent): string {
-  if (event.eventId) return event.eventId;
-  if (event.kind === "gift" && event.giftName) return `gift:${event.giftName.trim().toLowerCase()}`;
-  if (event.kind === "keyword" && event.text) return `kw:${event.text.trim().slice(0, 80)}`;
-  return "";
+function eventKeyOf(event: BehaviorEvent): { key: string; hasExplicitId: boolean } {
+  if (event.eventId) return { key: event.eventId, hasExplicitId: true };
+  if (event.kind === "gift" && event.giftName) {
+    return { key: `gift:${event.giftName.trim().toLowerCase()}`, hasExplicitId: false };
+  }
+  if (event.kind === "keyword" && event.text) {
+    return { key: `kw:${event.text.trim().slice(0, 80)}`, hasExplicitId: false };
+  }
+  return { key: "", hasExplicitId: false };
 }

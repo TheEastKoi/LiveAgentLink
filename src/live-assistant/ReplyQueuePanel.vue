@@ -40,12 +40,21 @@ function scheduleRefresh(): void {
   refreshTimer = window.setTimeout(() => void refresh(), 150);
 }
 
+let unmounted = false;
+
 onMounted(async () => {
   await refresh();
-  unlistenChanged = await listen("reply-queue-changed", () => scheduleRefresh());
+  if (unmounted) return;
+  const unlisten = await listen("reply-queue-changed", () => scheduleRefresh());
+  if (unmounted) {
+    unlisten();
+    return;
+  }
+  unlistenChanged = unlisten;
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   window.clearTimeout(refreshTimer);
   unlistenChanged?.();
 });
@@ -151,7 +160,9 @@ async function togglePaused(): Promise<void> {
   try {
     const paused = !(snapshot.value?.paused ?? false);
     await api.setReplyQueuePaused(paused);
-    snapshot.value = { ...snapshot.value!, paused };
+    if (snapshot.value) {
+      snapshot.value = { ...snapshot.value, paused };
+    }
     scheduleRefresh();
   } catch (error) {
     ElMessage.error(String(error));
@@ -297,7 +308,7 @@ function logKindLabel(kind: string): string {
         </div>
         <div v-if="current" class="queue-current" :class="`status-${current.status}`">
           <span class="queue-current-badge">正在输出</span>
-          <span class="priority-chip">{{ current.priority }}</span>
+          <span class="priority-chip">{{ current.priority.toUpperCase() }}</span>
           <span class="source-chip">{{ srcLabel(current) }}</span>
           <span class="queue-target">{{ targetLabel(current) }}</span>
           <span class="queue-text">{{ current.text || "（无正文）" }}</span>
@@ -307,7 +318,7 @@ function logKindLabel(kind: string): string {
         <div class="queue-table-wrap">
           <el-table :data="waiting" size="small" class="queue-table" empty-text="等待队列为空">
             <el-table-column label="#" width="46" type="index" />
-            <el-table-column label="优先级" width="72"><template #default="{ row }"><span class="priority-chip">{{ row.priority }}</span></template></el-table-column>
+            <el-table-column label="优先级" width="72"><template #default="{ row }"><span class="priority-chip">{{ row.priority.toUpperCase() }}</span></template></el-table-column>
             <el-table-column label="来源" width="72"><template #default="{ row }"><span class="source-chip">{{ srcLabel(row) }}</span></template></el-table-column>
             <el-table-column label="回复对象" min-width="100"><template #default="{ row }">{{ targetLabel(row) }}</template></el-table-column>
             <el-table-column label="触发内容" min-width="130" show-overflow-tooltip><template #default="{ row }">{{ row.triggerText || "—" }}</template></el-table-column>

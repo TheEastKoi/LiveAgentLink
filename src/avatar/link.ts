@@ -238,7 +238,7 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
         width: clampPercent(item.width, 100),
         height: clampPercent(item.height, 100),
         zIndex: Math.round(Number(item.zIndex ?? 0)) || 0,
-        opacity: Math.min(100, Math.max(0, Number(item.opacity ?? 100) || 100)),
+        opacity: clampNum(item.opacity, 0, 100, 100),
         rotation: Math.min(360, Math.max(0, Math.round(Number(item.rotation ?? 0) || 0))),
         enabled: item.enabled !== false,
       };
@@ -583,8 +583,15 @@ export async function handleAssistantPerformance(payload: AssistantPerformancePa
   const expression = linkage.presetAiDispatch ? performance?.expression?.trim() || "" : "";
   const motion = performance?.motion?.trim() || "";
   const acting = performance?.acting ?? null;
-  if (acting) {
-    await emit("avatar-acting-plan", { taskId: payload.taskId, acting });
+  const emotion = performance?.emotion?.trim() || "neutral";
+  const intensity = typeof performance?.intensity === "number" ? performance.intensity : 0.6;
+  if (acting || emotion !== "neutral") {
+    await emit("avatar-acting-plan", {
+      taskId: payload.taskId,
+      acting: acting ?? { gaze: "audience", gesture: "none", beats: [] },
+      emotion,
+      intensity,
+    });
   }
   if (!expression && !motion) {
     const mapped = linkage.presetAiDispatch ? linkage.aiReplyExpression : "";

@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 
 import { BehaviorRuntime } from "../src/avatar/behaviors/runtime.ts";
 import {
+  computeGiftTier,
   createBehaviorStep,
   createBehaviorTrigger,
   normalizeBehaviorSettings,
 } from "../src/avatar/behaviors/types.ts";
+import { songQueryOf } from "../src/avatar/behaviors/host.ts";
 import { migrateGiftMappings } from "../src/avatar/behaviors/migrate.ts";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -185,4 +187,77 @@ test("导出再导入的配置保持触发器与步骤内容", () => {
   assert.equal(trigger.steps[0].songMode, "listen");
   assert.equal(trigger.steps[1].text, "点歌中");
   assert.equal(trigger.cooldownSec, 5);
+});
+
+test("computeGiftTier 按数量与价值分级", () => {
+  assert.equal(computeGiftTier(1, 1).tier, "small");
+  assert.equal(computeGiftTier(3, 1).tier, "medium");
+  assert.equal(computeGiftTier(1, 19).tier, "medium");
+  assert.equal(computeGiftTier(10, 1).tier, "large");
+  assert.equal(computeGiftTier(1, 199).tier, "large");
+});
+
+test("visual/avatar/speech 不同轨道并行互不阻塞", async () => {
+  let releaseVisual = () => {};
+  const visualGate = new Promise((resolve) => {
+    releaseVisual = resolve;
+  });
+  const calls = [];
+  const host = {
+    async perform(step) {
+      calls.push(`perform:${step.text ?? ""}`);
+    },
+    async burst(step) {
+      calls.push(`burst:${step.effect ?? ""}`);
+      await visualGate;
+    },
+    async subtitle(step) {
+      calls.push(`subtitle:${step.text ?? ""}`);
+    },
+    async song() {},
+  };
+  const visualOnly = giftTrigger({ id: "v", match: "花", steps: [Object.assign(createBehaviorStep("burst"), { effect: "hearts" })] });
+  const avatarOnly = Object.assign(createBehaviorTrigger("enter"), {
+    id: "a",
+    cooldownSec: 0,
+    steps: [Object.assign(createBehaviorStep("perform"), { text: "" })],
+  });
+  const runtime = new BehaviorRuntime(() => ({ enabled: true, triggers: [visualOnly, avatarOnly] }), host);
+  runtime.handleEvent({ kind: "gift", giftName: "花", eventId: "g1" });
+  await tick();
+  // visual 轨道阻塞中，avatar 轨道仍能立即执行
+  runtime.handleEvent({ kind: "enter", eventId: "e1" });
+  await tick();
+  assert.equal(calls.includes("perform:"), true);
+  releaseVisual();
+});
+
+test("无 eventId 的回退去重在超过 60s TTL 后可再次触发", async () => {
+  const { calls, host } = makeHost();
+  const trigger = giftTrigger({ cooldownSec: 0 });
+  const runtime = new BehaviorRuntime(() => ({ enabled: true, triggers: [trigger] }), host);
+  const realNow = Date.now;
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+  try {
+    runtime.handleEvent({ kind: "gift", giftName: "火箭" });
+    await tick();
+    fakeNow += 5000;
+    runtime.handleEvent({ kind: "gift", giftName: "火箭" });
+    await tick();
+    assert.equal(calls.length, 1);
+    fakeNow += 61_000;
+    runtime.handleEvent({ kind: "gift", giftName: "火箭" });
+    await tick();
+    assert.equal(calls.length, 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("songQueryOf 按最长匹配别名剥离前缀，避免短别名抢先截断", () => {
+  const trigger = Object.assign(createBehaviorTrigger("keyword"), { match: "唱,唱一首" });
+  const step = createBehaviorStep("song");
+  assert.equal(songQueryOf(step, trigger, { text: "唱一首 稻香" }), "稻香");
+  assert.equal(songQueryOf(step, trigger, { text: "唱 青花瓷" }), "青花瓷");
 });

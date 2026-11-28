@@ -25,15 +25,51 @@ import type {
   ModelView,
   WindowRatioId,
 } from "./link";
+import type { MouthFrame } from "../speech";
 import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
-import type { ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
+import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
+type BackdropMode = "transparent" | "chroma-green" | "chroma-blue" | "dark-studio";
+
+const BACKDROP_KEY = "liveagent.avatarBackdrop";
+const BACKDROP_OPTIONS: { id: BackdropMode; label: string; color: string }[] = [
+  { id: "transparent", label: "透明背景", color: "transparent" },
+  { id: "chroma-green", label: "OBS 绿幕", color: "#00b140" },
+  { id: "chroma-blue", label: "OBS 蓝幕", color: "#0047bb" },
+  { id: "dark-studio", label: "暗色演播室", color: "#141824" },
+];
+
+function readSavedBackdrop(): BackdropMode {
+  try {
+    const saved = localStorage.getItem(BACKDROP_KEY);
+    if (saved && BACKDROP_OPTIONS.some((opt) => opt.id === saved)) {
+      return saved as BackdropMode;
+    }
+  } catch {
+    /* ignore */
+  }
+  return "transparent";
+}
 
 const isTauri = "__TAURI_INTERNALS__" in window;
 const currentWindow = isTauri ? getCurrentWindow() : null;
 const locked = ref(false);
 const menuOpen = ref(false);
+const backdropMode = ref<BackdropMode>(readSavedBackdrop());
+function setBackdrop(mode: BackdropMode): void {
+  backdropMode.value = mode;
+  menuOpen.value = false;
+  try {
+    localStorage.setItem(BACKDROP_KEY, mode);
+  } catch {
+    /* ignore */
+  }
+}
+function backdropStyle(): Record<string, string> {
+  const found = BACKDROP_OPTIONS.find((opt) => opt.id === backdropMode.value);
+  return found && found.id !== "transparent" ? { background: found.color } : {};
+}
 const speaking = ref(false);
 const loadStatus = ref<LoadStatus>("idle");
 const errorMessage = ref("");
@@ -55,8 +91,8 @@ const actingController = new AvatarActingController(actingSettings.value);
 providePluginContext();
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
 let singingAt = 0;
-/** 运行中的粒子动效：图层 id → 停止函数（移除/停用/卸载时必须调用） */
-const effectRuns = new Map<string, () => void>();
+/** 运行中的粒子动效：图层 id → { effect, stop }（移除/停用/切换动效或卸载时调用） */
+const effectRuns = new Map<string, { effect: string; stop: () => void }>();
 /** 行为插件的一次性粒子爆发：独立临时画布，播完即停，不占装扮图层 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
@@ -65,12 +101,12 @@ const feed = createFeed();
 provide(pluginFeedKey, feed);
 
 function stopEffect(id: string): void {
-  effectRuns.get(id)?.();
+  effectRuns.get(id)?.stop();
   effectRuns.delete(id);
 }
 
 function stopAllEffects(): void {
-  for (const stop of effectRuns.values()) stop();
+  for (const run of effectRuns.values()) run.stop();
   effectRuns.clear();
 }
 
@@ -82,15 +118,17 @@ function playBurst(effect: string, durationMs: number): void {
   stopBurst = startAvatarBurst(canvas, effect, durationMs);
 }
 
-/** 更新图层并同步动效生命周期：新动效在 canvas 挂载后启动，消失/停用的动效关闭 */
+/** 更新图层并同步动效生命周期：新动效在 canvas 挂载后启动，消失/停用或预设切换时重启 */
 async function syncStage(config: AvatarStageConfig): Promise<void> {
   decorations.value = config.decorations;
   modelView.value = config.modelView;
   await nextTick();
   fitModel(); // 角色手动视图变化后立即重定位
-  for (const [id] of effectRuns) {
+  for (const [id, run] of effectRuns) {
     const decor = config.decorations.find((item) => item.id === id);
-    if (!decor || decor.kind !== "effect" || !decor.enabled) stopEffect(id);
+    if (!decor || decor.kind !== "effect" || !decor.enabled || decor.effect !== run.effect) {
+      stopEffect(id);
+    }
   }
   startPendingEffects(config.decorations);
 }
@@ -116,8 +154,16 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
     const canvas = host.querySelector<HTMLCanvasElement>(
       `canvas[data-decor-id="${decor.id}"]`,
     );
-    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect, () => decor.effectScale ?? 1));
-    else pending = true;
+    if (canvas) {
+      const stop = startAvatarEffect(
+        canvas,
+        decor.effect,
+        () => decorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1,
+      );
+      effectRuns.set(decor.id, { effect: decor.effect, stop });
+    } else {
+      pending = true;
+    }
   }
   if (pending && !retried) {
     window.setTimeout(() => startPendingEffects(decorations.value, true), 120);
@@ -131,12 +177,21 @@ let audioContext: AudioContext | null = null;
 let mouthValue = 0;
 /** TTS 口型：来自主窗口 Web Audio 时域能量，与出声同源；250ms 未更新自动失效 */
 let ttsMouthValue = 0;
+let ttsMouthForm = 0;
 let ttsMouthAt = 0;
 /** 演唱口型：来自主窗口 Web Audio 频谱能量，400ms 未更新自动失效（演唱暂停/结束） */
 let singMouthValue = 0;
 let singMouthAt = 0;
 let unlistenFns: UnlistenFn[] = [];
+let disposed = false;
+let sizeReportTimer = 0;
 let cachedState: Live2dUiState | null = null;
+
+function syncBuiltinIdle(model: AvatarLive2DModel | null, settings: ActingSettings): void {
+  if (!model) return;
+  model.enableBreath = !settings.idleLifeEnabled && !settings.enabled;
+  model.enableEyeblink = !settings.idleLifeEnabled;
+}
 /** 表情/动作播放（含自动恢复默认表情、成对动作自动切回），模型重载后自动失效 */
 const playback = new AvatarPlayback(() => l2d);
 /** 加载序号：快速连续切换皮肤时，过期的加载结果直接丢弃，避免覆盖新模型 */
@@ -381,42 +436,49 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
     }
     actingController.rebuildProfile(info.id, next, bindings);
     actingController.updateSettings(actingSettings.value);
+    syncBuiltinIdle(next, actingSettings.value);
     await emit("avatar-param-catalog", {
       modelId: info.id,
       ids: actingController.parameterIds(),
     });
-    const cubismModel = next.model;
-    if (cubismModel) {
+    // 防重入：若 setParameter() 内部触发 model.update() 时防止递归爆栈
+    let injecting = false;
+    const runActingAndMouth = (): void => {
+      if (injecting) return;
+      const now = performance.now();
+      // 演唱状态 400ms 无新包则回落
+      if (actingSpeechState === "singing" && now - singingAt > 400) {
+        actingSpeechState = speaking.value ? "speaking" : "idle";
+      }
+      injecting = true;
+      try {
+        const hasFreshMouth = now - ttsMouthAt < 250;
+        actingController.update({
+          nowMs: now,
+          speech: actingSpeechState,
+          mouthOpen: actingSpeechState === "singing" ? singMouthValue : hasFreshMouth ? ttsMouthValue : 0,
+          mouthForm: hasFreshMouth ? ttsMouthForm : undefined,
+        });
+        driveMouth(next);
+      } finally {
+        injecting = false;
+      }
+    };
+    // 在 motion/expression 之后、physics.evaluate 之前注入拟人微表情与口型，让头发/饰物物理响应动作
+    if (next.physics) {
+      const basePhysicsEvaluate = next.physics.evaluate.bind(next.physics);
+      next.physics.evaluate = (model, deltaTimeSeconds) => {
+        runActingAndMouth();
+        basePhysicsEvaluate(model, deltaTimeSeconds);
+      };
+    } else if (next.model) {
+      const cubismModel = next.model;
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
-      // 防重入：上游 setParameter() 内部会再调 model.update()，若控制器误走该接口会递归爆栈
-      let injecting = false;
       cubismModel.update = () => {
-        if (injecting) {
-          baseModelUpdate();
-          return;
-        }
-        const now = performance.now();
-        // 演唱状态 400ms 无新包则回落
-        if (actingSpeechState === "singing" && now - singingAt > 400) {
-          actingSpeechState = speaking.value ? "speaking" : "idle";
-        }
-        injecting = true;
-        try {
-          actingController.update({
-            nowMs: now,
-            speech: actingSpeechState,
-          });
-        } finally {
-          injecting = false;
-        }
+        runActingAndMouth();
         baseModelUpdate();
       };
     }
-    const baseUpdate = next.update.bind(next);
-    next.update = () => {
-      driveMouth(next);
-      baseUpdate();
-    };
     // 240Hz 屏上不加锁就是 240fps 满核算力；30fps 对 Live2D 动作足够
     limitFrameRate(next, 30);
     l2d = next;
@@ -441,8 +503,13 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
 }
 
 async function loadById(id: string): Promise<void> {
-  const state = cachedState ?? (cachedState = await api.getLive2dState());
-  const info = state.models.find((item) => item.id === id);
+  let state = cachedState ?? (cachedState = await api.getLive2dState());
+  let info = state.models.find((item) => item.id === id);
+  if (!info) {
+    cachedState = await api.getLive2dState();
+    state = cachedState;
+    info = state.models.find((item) => item.id === id);
+  }
   if (!info) {
     loadStatus.value = "error";
     errorMessage.value = "皮肤目录里找不到该模型，请到 Live2D 页重新扫描";
@@ -455,6 +522,7 @@ async function loadInitial(): Promise<void> {
   try {
     const live3d = await api.getLive3dState();
     if (renderMode.value !== "live2d" || live3d.active) {
+      cachedState = await api.getLive2dState().catch(() => cachedState);
       await loadLive3dModelById();
       return;
     }
@@ -554,6 +622,8 @@ function resetPose(): void {
   if (!l2d) return;
   // 表情重置走播放控制器：清空表情队列并取消挂起的自动恢复
   playback.applyExpression("");
+  actingController.reset();
+  l2d.motionManager.stopAllMotions();
   l2d.setParameter("ParamMouthOpenY", 0);
 }
 
@@ -568,32 +638,37 @@ function onVisibilityChange(): void {
 
 onMounted(async () => {
   await loadInitial();
+  if (disposed) return;
   // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准（保留当前选中的场景）
   const initial = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
   ratioMode.value = initial.windowRatio;
+  actingSettings.value = initial.acting;
+  actingController.updateSettings(initial.acting);
+  syncBuiltinIdle(l2d, initial.acting);
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
+  if (disposed) return;
   window.addEventListener("resize", onWindowResize);
   document.addEventListener("visibilitychange", onVisibilityChange);
   if (!currentWindow) return;
-  unlistenFns = [
-    await listen("avatar-stage-dirty", () => {
+  const fns = await Promise.all([
+    listen("avatar-stage-dirty", () => {
       void resyncStage();
     }),
-    await listen<AvatarRenderMode>("avatar-render-mode", (event) => void activateRenderMode(event.payload)),
-    await listen<string>("avatar-load-live3d-model", (event) => void loadLive3dModelById(event.payload)),
-    await listen<{ performance: Live3dPerformance }>("avatar-live3d-performance", (event) => {
+    listen<AvatarRenderMode>("avatar-render-mode", (event) => void activateRenderMode(event.payload)),
+    listen<string>("avatar-load-live3d-model", (event) => void loadLive3dModelById(event.payload)),
+    listen<{ performance: Live3dPerformance }>("avatar-live3d-performance", (event) => {
       void playLive3d(event.payload.performance);
     }),
-    await listen("avatar-live3d-stop", stopLive3d),
-    await listen("avatar-live3d-performance-request", () => emit("avatar-live3d-ready")),
-    await listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
-    await listen<AvatarExpressionEvent | { name: string; autoRevert: boolean }>("avatar-expression", (event) => {
+    listen("avatar-live3d-stop", stopLive3d),
+    listen("avatar-live3d-performance-request", () => emit("avatar-live3d-ready")),
+    listen<string>("avatar-load-model", (event) => void loadById(event.payload)),
+    listen<AvatarExpressionEvent | { name: string; autoRevert: boolean }>("avatar-expression", (event) => {
       const payload = event.payload;
       playback.applyExpression(payload.name, payload.autoRevert, ("taskId" in payload && payload.taskId) ? () => {
         void emit("avatar-performance-finished", { taskId: payload.taskId, part: "expression" });
       } : undefined);
     }),
-    await listen<AvatarMotionEvent | string>("avatar-motion", async (event) => {
+    listen<AvatarMotionEvent | string>("avatar-motion", async (event) => {
       const payload = event.payload;
       const group = typeof payload === "string" ? payload : payload.group;
       if (!group) return;
@@ -602,75 +677,74 @@ onMounted(async () => {
         void emit("avatar-performance-finished", { taskId, part: "motion" });
       } : undefined);
     }),
-    await listen<boolean>("avatar-speaking", (event) => {
+    listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
       actingSpeechState = event.payload ? "speaking" : "idle";
     }),
-    await listen<number>("avatar-sing-mouth", (event) => {
+    listen<number>("avatar-sing-mouth", (event) => {
       singMouthValue = Math.min(1, Math.max(0, event.payload));
       singMouthAt = performance.now();
       actingSpeechState = "singing";
       singingAt = performance.now();
     }),
-    await listen<number>("avatar-tts-mouth", (event) => {
-      ttsMouthValue = Math.min(1, Math.max(0, event.payload));
+    listen<number | MouthFrame>("avatar-tts-mouth", (event) => {
+      const open = typeof event.payload === "number" ? event.payload : event.payload?.open ?? 0;
+      const form = typeof event.payload === "number" ? 0 : event.payload?.form ?? 0;
+      ttsMouthValue = Math.min(1, Math.max(0, open));
+      ttsMouthForm = Math.min(1, Math.max(-1, form));
       ttsMouthAt = performance.now();
-      if (actingSpeechState !== "singing") {
+      if (ttsMouthValue > 0.01 && actingSpeechState !== "singing") {
         actingSpeechState = "speaking";
       }
     }),
-    await listen<{ channel: FeedChannel; item: unknown }>("avatar-plugin-data", (event) => {
+    listen<{ kind: ActingCueKind }>("avatar-acting-cue", (event) => {
+      if (event.payload?.kind) actingController.applyCue(event.payload.kind);
+    }),
+    listen<{ energy: number; valence?: number }>("avatar-mood-boost", (event) => {
+      if (event.payload && Number.isFinite(event.payload.energy)) {
+        actingController.boostMood(event.payload.energy, event.payload.valence ?? 0);
+      }
+    }),
+    listen<{ channel: FeedChannel; item: unknown }>("avatar-plugin-data", (event) => {
       applyRemoteItem(feed, event.payload.channel, event.payload.item);
     }),
-    await listen<WindowRatioId>("avatar-window-ratio", (event) => {
+    listen<WindowRatioId>("avatar-window-ratio", (event) => {
       ratioMode.value = normalizeWindowRatio(event.payload);
     }),
-    await listen<Record<string, string>>("avatar-acting-bindings", (event) => {
+    listen<Record<string, string>>("avatar-acting-bindings", (event) => {
       actingController.applyBindings(event.payload);
     }),
-    await listen("avatar-reset", resetPose),
-    await listen<ActingSettings>("avatar-acting-settings", (event) => {
+    listen("avatar-reset", resetPose),
+    listen<ActingSettings>("avatar-acting-settings", (event) => {
       actingSettings.value = event.payload;
       actingController.updateSettings(event.payload);
+      syncBuiltinIdle(l2d, event.payload);
     }),
-    await listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
+    listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
       const { plan, emotion, intensity } = event.payload;
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
     }),
-    await listen<{ taskId: string; acting: ActingPlan }>("avatar-acting-plan", (event) => {
-      const { taskId, acting } = event.payload;
-      actingController.applyPlan(taskId, acting, "neutral", 0.6);
+    listen<{ taskId: string; acting: ActingPlan; emotion?: string; intensity?: number }>("avatar-acting-plan", (event) => {
+      const { taskId, acting, emotion, intensity } = event.payload;
+      actingController.applyPlan(taskId, acting, emotion || "neutral", intensity ?? 0.6);
     }),
-    await listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
+    listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
       actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
     }),
-    await listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
+    listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
       actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
     }),
-    await listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
+    listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
       playBurst(event.payload.effect, event.payload.durationMs);
     }),
-    await currentWindow.onCloseRequested(async () => {
+    currentWindow.onCloseRequested(async () => {
       // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
       await emit("avatar-window-visibility", { visible: false });
     }),
-  ];
-  // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
-  // 隐藏期间错过的 avatar-stage 更新一次性对齐（含场景切换、元素拖动结果）
-  await emit("avatar-stage-request");
-  // 主窗口发送表演前等待此握手，避免首次建窗时全局事件尚无监听者。
-  await emit("avatar-live3d-ready");
-  syncAspect();
-  unlistenFns.push(
-    await currentWindow.onFocusChanged(({ payload: focused }) => {
+    currentWindow.onFocusChanged(({ payload: focused }) => {
       if (focused) void emit("avatar-stage-request");
     }),
-  );
-  // 兜底：部分环境窗口缩放不触发 webview 的 resize 事件；
-  // 窗口尺寸变化（含右下角拖拽缩放）防抖回传主窗口，让预览比例与控制区同步
-  let sizeReportTimer = 0;
-  unlistenFns.push(
-    await currentWindow.onResized(() => {
+    currentWindow.onResized(() => {
       fitModel();
       syncAspect();
       window.clearTimeout(sizeReportTimer);
@@ -685,7 +759,18 @@ onMounted(async () => {
         })();
       }, 250);
     }),
-  );
+  ]);
+  if (disposed) {
+    fns.forEach((unlisten) => unlisten());
+    return;
+  }
+  unlistenFns = fns;
+  // 请求主窗口补推最新舞台配置：窗口刚创建/获得焦点时，
+  // 隐藏期间错过的 avatar-stage 更新一次性对齐（含场景切换、元素拖动结果）
+  await emit("avatar-stage-request");
+  // 主窗口发送表演前等待此握手，避免首次建窗时全局事件尚无监听者。
+  await emit("avatar-live3d-ready");
+  syncAspect();
 });
 
 // 比例 / 锁定 / 菜单开合都会影响原生手势的判定，变化后重新上报
@@ -694,7 +779,9 @@ watch(ratioMode, () => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   window.clearTimeout(aspectSyncTimer);
+  window.clearTimeout(sizeReportTimer);
   window.removeEventListener("resize", onWindowResize);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   unlistenFns.forEach((unlisten) => unlisten());
@@ -715,6 +802,7 @@ onBeforeUnmount(() => {
     <div
       ref="stageHost"
       class="avatar-stage"
+      :style="backdropStyle()"
       title="按住拖动移动窗口"
       @pointerdown="startDragging"
     >
@@ -725,6 +813,7 @@ onBeforeUnmount(() => {
         :state="live3dState"
         :model="live3dModel"
         :chrome="false"
+        :live-mode="true"
         @status="onLive3dStatus"
       />
       <template v-for="decor in decorations" :key="decor.id">
@@ -765,6 +854,14 @@ onBeforeUnmount(() => {
           :skin-id="decor.skinId ?? ''"
           :readonly="true"
         />
+        <div
+          v-else-if="decor.kind === 'plugin'"
+          v-show="decor.enabled"
+          class="avatar-decor stage-preview-plugin-missing"
+          :style="decorStyle(decor)"
+        >
+          未知插件：{{ decor.pluginId || "（未设置）" }}
+        </div>
         <div
           v-else
           v-show="decor.enabled"
@@ -836,6 +933,15 @@ onBeforeUnmount(() => {
         {{ locked ? "解锁位置与缩放" : "锁定位置与缩放" }}
       </button>
       <button type="button" @click="resetPose">重置表情与口型</button>
+      <div class="context-divider" />
+      <button
+        v-for="opt in BACKDROP_OPTIONS"
+        :key="opt.id"
+        type="button"
+        @click="setBackdrop(opt.id)"
+      >
+        {{ backdropMode === opt.id ? "✓ " : "" }}{{ opt.label }}
+      </button>
       <div class="context-divider" />
       <button type="button" @click="hideWindow">关闭窗口</button>
     </div>

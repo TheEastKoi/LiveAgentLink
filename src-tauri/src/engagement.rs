@@ -166,16 +166,33 @@ impl AudienceEngine {
         records
     }
 
-    /// 按抖音 ID 删除观众记录，返回删除条数
-    pub fn remove(&self, user_ids: &[String]) -> usize {
+    /// 按用户 ID / map key / 昵称删除观众记录，返回被删除的主键列表与条数
+    pub fn remove_returning_keys(&self, user_ids: &[String]) -> (usize, Vec<String>) {
+        let targets: std::collections::HashSet<&str> = user_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return (0, Vec::new());
+        }
         let mut records = self.records.write().expect("audience lock poisoned");
+        let keys_to_remove: Vec<String> = records
+            .iter()
+            .filter(|(key, record)| {
+                targets.contains(key.as_str())
+                    || (!record.user_id.is_empty() && targets.contains(record.user_id.as_str()))
+                    || (!record.nickname.is_empty() && targets.contains(record.nickname.as_str()))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut removed = 0;
-        for id in user_ids {
-            if records.remove(id).is_some() {
+        for key in &keys_to_remove {
+            if records.remove(key).is_some() {
                 removed += 1;
             }
         }
-        removed
+        (removed, keys_to_remove)
     }
 
     pub fn clear(&self) {
@@ -183,6 +200,33 @@ impl AudienceEngine {
             .write()
             .expect("audience lock poisoned")
             .clear();
+    }
+
+    /// 取当前内部 map 的主键及快照（供单条 SQLite 持久化使用）
+    pub fn record_key(user_id: &str, nickname: &str) -> String {
+        if user_id.is_empty() || user_id == "0" {
+            nickname.to_owned()
+        } else {
+            user_id.to_owned()
+        }
+    }
+
+    pub fn record_snapshot(
+        &self,
+        user_id: &str,
+        nickname: &str,
+    ) -> Option<(String, AudienceRecord)> {
+        let key = Self::record_key(user_id, nickname);
+        let records = self.records.read().expect("audience lock poisoned");
+        if let Some(record) = records.get(&key) {
+            return Some((key, record.clone()));
+        }
+        records
+            .iter()
+            .find(|(_, record)| {
+                record.user_id == user_id || (!nickname.is_empty() && record.nickname == nickname)
+            })
+            .map(|(found_key, record)| (found_key.clone(), record.clone()))
     }
 
     pub fn record_event(&self, event: &AssistantEvent, now: i64) -> Option<AudienceUpdate> {
@@ -234,15 +278,16 @@ impl AudienceEngine {
             record.day_key = today;
             bonus = 3;
         }
-        if source == "follow" {
-            if record.followed {
-                return Some(AudienceUpdate {
-                    record: record.clone(),
-                    gained: 0,
-                    level_up: false,
-                });
-            }
+        let already_followed = source == "follow" && record.followed;
+        if source == "follow" && !record.followed {
             record.followed = true;
+        }
+        if already_followed && bonus == 0 {
+            return Some(AudienceUpdate {
+                record: record.clone(),
+                gained: 0,
+                level_up: false,
+            });
         }
         let allowed = match source {
             "chat" => {
@@ -265,6 +310,7 @@ impl AudienceEngine {
                 record.like_points += allowed;
                 allowed
             }
+            "follow" if already_followed => 0,
             _ => amount,
         };
         let gained = (allowed + bonus) * if record.streak >= 2 { 6 } else { 5 } / 5;
@@ -274,19 +320,22 @@ impl AudienceEngine {
         record.level = level;
         record.title = title.to_owned();
         let memory = match event.event_type {
-            AssistantEventType::Chat => event
-                .content
-                .as_ref()
-                .map(|text| format!("说过：{}", text.chars().take(40).collect::<String>())),
+            AssistantEventType::Chat => event.content.as_ref().and_then(|text| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || is_memory_query(trimmed) {
+                    None
+                } else {
+                    Some(format!(
+                        "说过：{}",
+                        trimmed.chars().take(40).collect::<String>()
+                    ))
+                }
+            }),
             AssistantEventType::Gift => event
                 .gift
                 .as_ref()
                 .map(|gift| format!("送过 {} ×{}", gift.name, gift.count)),
-            AssistantEventType::Follow => Some("关注了主播".to_owned()),
-            AssistantEventType::Like => event
-                .like
-                .as_ref()
-                .map(|like| format!("点赞 {} 次", like.total)),
+            AssistantEventType::Follow if !already_followed => Some("关注了主播".to_owned()),
             _ => None,
         };
         if let Some(memory) = memory {
@@ -302,7 +351,8 @@ impl AudienceEngine {
         })
     }
 
-    /// 某观众的互动记忆（阶段三结构化注入生成上下文；无记录返回空）。
+    /// 某观众的互动记忆（仅测试直接断言原始条目；生成侧统一走 `memory_context`）。
+    #[cfg(test)]
     pub fn memories(&self, user_id: &str) -> Vec<String> {
         let records = self.records.read().expect("audience lock poisoned");
         let record = records
@@ -313,10 +363,35 @@ impl AudienceEngine {
             .unwrap_or_default()
     }
 
-    /// 观众记忆回复（原文入队，不经 AI）：观众问“还记得我吗/上次”时按记忆回一句。
+    /// 结构化老粉记忆摘要（亲密度等级/称号、连续天数、是否关注、最近记忆），用于 Prompt 注入。
+    pub fn memory_context(&self, user_id: &str, nickname: &str) -> Option<String> {
+        let records = self.records.read().expect("audience lock poisoned");
+        let record = records
+            .get(user_id)
+            .or_else(|| records.get(nickname))
+            .or_else(|| {
+                records.values().find(|item| {
+                    item.user_id == user_id || (!nickname.is_empty() && item.nickname == nickname)
+                })
+            })?;
+        let mut lines = vec![format!(
+            "亲密度 Lv.{}「{}」（积分 {}，连续签到 {} 天{}）",
+            record.level,
+            record.title,
+            record.points,
+            record.streak,
+            if record.followed { "，已关注" } else { "" }
+        )];
+        for memory in record.memories.iter().rev().take(5).rev() {
+            lines.push(format!("- {memory}"));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// 观众记忆回复（AI 未启用时的模板兜底）：观众问“还记得我吗/上次”时按记忆回一句。
     pub fn memory_reply(&self, event: &AssistantEvent) -> Option<String> {
         let content = event.content.as_deref().unwrap_or_default();
-        if !content.contains("还记得我") && !content.contains("上次") {
+        if !is_memory_query(content) {
             return None;
         }
         let user = event.user.as_ref()?;
@@ -334,6 +409,14 @@ impl AudienceEngine {
             memories.join("；")
         ))
     }
+}
+
+pub fn is_memory_query(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.contains("还记得我")
+        || trimmed.contains("记得我吗")
+        || trimmed.contains("认识我吗")
+        || trimmed.contains("上次")
 }
 
 pub fn level_for_points(points: u64) -> (u32, &'static str) {
@@ -525,5 +608,35 @@ mod tests {
         assert_eq!(shanghai_day(0), "1970-01-01");
         assert_eq!(shanghai_day(16 * 3_600_000), "1970-01-02");
         assert_eq!(shanghai_day(1_700_000_000_000), "2023-11-15");
+    }
+
+    #[test]
+    fn likes_and_memory_queries_do_not_pollute_memories_and_remove_matches_keys() {
+        let engine = AudienceEngine::default();
+        let now = now_ms();
+        engine.record_event(&chat(), now).unwrap();
+        let mut like = chat();
+        like.event_type = AssistantEventType::Like;
+        like.like = Some(crate::protocol::LikeInfo {
+            count: 3,
+            total: 99,
+        });
+        engine.record_event(&like, now + 1000).unwrap();
+
+        let mut recall = chat();
+        recall.content = Some("还记得我吗".to_owned());
+        engine.record_event(&recall, now + 2000).unwrap();
+
+        let memories = engine.memories("u1");
+        assert_eq!(memories, vec!["说过：你好".to_owned()]);
+        assert!(engine
+            .memory_context("u1", "小明")
+            .unwrap()
+            .contains("连续签到 1 天"));
+
+        let (removed, keys) = engine.remove_returning_keys(&["u1".to_owned()]);
+        assert_eq!(removed, 1);
+        assert_eq!(keys, vec!["u1".to_owned()]);
+        assert!(engine.list().is_empty());
     }
 }

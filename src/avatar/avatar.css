@@ -38,7 +38,7 @@ body.avatar-mode {
 }
 
 /* Live3D 与 Live2D 共用角色层；离开三维模式时组件会完全卸载。 */
-.avatar-live3d-renderer {
+.live3d-stage.avatar-live3d-renderer {
   position: absolute;
   inset: 0;
   z-index: 10;

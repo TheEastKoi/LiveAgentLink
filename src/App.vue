@@ -5,11 +5,10 @@ import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { Window } from "@tauri-apps/api/window";
 
-import { api, type MockState } from "./api";
+import { api } from "./api";
 import { SpeechQueue } from "./speech";
 import {
   currentLinkage,
-  fireEventExpression,
   live2dStore,
   loadAvatarModel,
   loadLive2dState,
@@ -34,7 +33,7 @@ import {
   type Live2dLinkage,
   type WindowRatioId,
 } from "./avatar/link";
-import type { ActingChannel, ActingSettings } from "./avatar/acting/types";
+import type { ActingSettings } from "./avatar/acting/types";
 import {
   DEFAULT_BEHAVIOR_SETTINGS,
   STEP_LABELS,
@@ -46,25 +45,27 @@ import {
   type BehaviorTrigger,
   type TriggerKind,
 } from "./avatar/behaviors/types";
-import { behaviorRuntime, dispatchBehaviorEvent, hasGiftBehavior, migrateGiftMappings, setBehaviorSettingsSource, syncBehaviorTimers } from "./avatar/behaviors";
+import { behaviorRuntime, migrateGiftMappings, setBehaviorSettingsSource, syncBehaviorTimers } from "./avatar/behaviors";
 import StagePreview from "./avatar/StagePreview.vue";
 // 功能插件注册：import 即完成全部插件注册（pluginRegistry）
 import "./avatar/plugins";
 import { applySkin, defaultSkinIdOf, pluginRegistry } from "./avatar/plugins/registry";
 import type { AvatarPlugin } from "./avatar/plugins/registry";
-import { dispatchGiftChoreography, mainFeed, pluginFeedKey, pushDanmaku } from "./avatar/plugins/feed";
+import { mainFeed, pluginFeedKey } from "./avatar/plugins/feed";
 import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import MotionEditor from "./avatar/motion-editor/MotionEditor.vue";
 import Live3DPanel from "./avatar/live3d/Live3DPanel.vue";
 import { activateLive2dMode } from "./avatar/live3d/link";
-import SvcEnginePanel from "./live-assistant/SvcEnginePanel.vue";
 import AiConfigPanel from "./AiConfigPanel.vue";
+import VoiceStudioPanel from "./components/VoiceStudioPanel.vue";
+import LogsPanel, { type LogEntry } from "./components/LogsPanel.vue";
+import ActingSettingsPanel from "./components/ActingSettingsPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
-import type { AppSettings, BreezeVoiceInfo, EventType, Live2dModelInfo, LiveEvent, TriggerRule } from "./types";
+import type { AppSettings, Live2dModelInfo } from "./types";
 
-type TabId = "assistant" | "capture" | "ai" | "voice" | "live2d" | "live3d" | "rules" | "logs";
+type TabId = "assistant" | "ai" | "voice" | "live2d" | "live3d" | "logs";
 
 /**
  * 生成随机 ID。devUrl 是 http://192.168.x.x:1420 这类非安全上下文，
@@ -88,18 +89,6 @@ const tabs: { id: TabId; label: string; short: string }[] = [
   { id: "logs", label: "运行日志", short: "LOG" },
 ];
 const activeTab = ref<TabId>("assistant");
-const eventTypeLabels = ref<Record<EventType, string>>({
-  enter: "观众进场",
-  follow: "新增关注",
-  gift: "收到礼物",
-  danmu: "直播间弹幕",
-  timer: "定时任务",
-});
-const eventTypeOptions = Object.entries(eventTypeLabels.value).map(([value, label]) => ({
-  value: value as EventType,
-  label,
-}));
-import { VOICES as voices } from "./voices";
 
 const settings = ref<AppSettings>({
   enabled: true,
@@ -118,23 +107,10 @@ const settings = ref<AppSettings>({
   breezeRefAudio: "",
   breezeCfgScale: 4,
 });
-const rules = ref<TriggerRule[]>([]);
-const totalEvents = ref(0);
-const matchedEvents = ref(0);
 const pendingSpeech = ref(0);
 const currentSpeech = ref("");
-const simulating = ref(false);
 const savingSettings = ref(false);
 const testText = ref("LiveAgentLink 语音播报测试，你好，主播。");
-const simulator = reactive({
-  eventType: "enter" as EventType,
-  nick: "测试观众",
-  content: "你好，主播",
-  giftName: "小心心",
-  giftCount: 1,
-});
-const bridge = reactive({ type: "web", address: "127.0.0.1", port: 8765, token: "" });
-const rvc = ref({ pitch: 0, chunk: 160, lowLatency: true, monitor: false });
 const avatarWindowVisible = ref(false);
 const live2dLoading = ref(false);
 const rootInput = ref("");
@@ -223,48 +199,26 @@ async function saveAiAllow(): Promise<void> {
     ElMessage.error(String(error));
   }
 }
-// 每皮肤拟人参数手动绑定：channel -> 参数 id；留空表示按标准参数名自动匹配
-const ACTING_CHANNEL_LABELS: { channel: ActingChannel; label: string }[] = [
-  { channel: "mouthForm", label: "嘴形" },
-  { channel: "gazeX", label: "视线 X" },
-  { channel: "gazeY", label: "视线 Y" },
-  { channel: "eyeOpenL", label: "左眼开合" },
-  { channel: "eyeOpenR", label: "右眼开合" },
-  { channel: "browY_L", label: "左眉高" },
-  { channel: "browY_R", label: "右眉高" },
-  { channel: "browAngle_L", label: "左眉角" },
-  { channel: "browAngle_R", label: "右眉角" },
-  { channel: "browForm_L", label: "左眉形" },
-  { channel: "browForm_R", label: "右眉形" },
-  { channel: "headYaw", label: "头部左右" },
-  { channel: "headPitch", label: "头部俯仰" },
-  { channel: "headRoll", label: "头部倾斜" },
-  { channel: "bodyYaw", label: "身体左右" },
-  { channel: "bodyRoll", label: "身体倾斜" },
-  { channel: "breath", label: "呼吸" },
-];
 /** 皮套窗口加载模型后回报的参数 id 清单（绑定下拉用） */
 const actingCatalog = ref<string[]>([]);
 const actingBindings = reactive<Record<string, string>>({});
-const bindingsOpen = ref(false);
 async function loadActingBindings(): Promise<void> {
+  for (const key of Object.keys(actingBindings)) delete actingBindings[key];
   if (!currentModel.value) return;
   try {
     const bindings = await api.getActingBindings(currentModel.value.id);
-    for (const entry of ACTING_CHANNEL_LABELS) {
-      actingBindings[entry.channel] = bindings[entry.channel] ?? "";
-    }
+    Object.assign(actingBindings, bindings);
   } catch {
-    for (const entry of ACTING_CHANNEL_LABELS) actingBindings[entry.channel] = "";
+    // 无历史绑定时保持空（自动匹配）
   }
 }
 watch(currentModel, () => void loadActingBindings(), { immediate: true });
 async function saveActingBindings(): Promise<void> {
   if (!currentModel.value) return;
   const payload: Record<string, string> = {};
-  for (const entry of ACTING_CHANNEL_LABELS) {
-    const value = (actingBindings[entry.channel] ?? "").trim();
-    if (value) payload[entry.channel] = value;
+  for (const [channel, rawValue] of Object.entries(actingBindings)) {
+    const value = (rawValue ?? "").trim();
+    if (value) payload[channel] = value;
   }
   try {
     await api.saveActingBindings(currentModel.value.id, payload);
@@ -274,39 +228,10 @@ async function saveActingBindings(): Promise<void> {
     ElMessage.error(String(error));
   }
 }
-const cooldowns = ref({ global: 3, user: 30, perMinute: 10 });
-const blacklist = ref("");
 const assistantRuntime = reactive({ connected: false, bound: false, online: 0, tokens: 0, replied: 0 });
 
-interface LogEntry {
-  id: string;
-  time: string;
-  kind: "event" | "action" | "error";
-  title: string;
-  detail: string;
-}
 const logs = ref<LogEntry[]>([]);
-const logFilter = ref<"all" | LogEntry["kind"]>("all");
-const filteredLogs = computed(() =>
-  logFilter.value === "all" ? logs.value : logs.value.filter((entry) => entry.kind === logFilter.value),
-);
 const speaking = computed(() => currentSpeech.value.length > 0);
-const currentVoiceLabel = computed(() => {
-  if (settings.value.ttsProvider === "breeze") {
-    if (settings.value.breezeHosted) {
-      const picked = breezeVoices.value.find((voice) => voice.voiceId === settings.value.breezeVoiceId);
-      return `Breeze · ${picked?.name ?? (settings.value.breezeVoiceId || "未选音色")}`;
-    }
-    const modeLabel =
-      settings.value.breezeMode === "clone"
-        ? "声音克隆"
-        : settings.value.breezeMode === "direction"
-          ? "克隆 + 指令"
-          : "描述生成";
-    return `Breeze · ${modeLabel}`;
-  }
-  return voices.find((voice) => voice.value === settings.value.voice)?.label ?? settings.value.voice;
-});
 let speechActive = false;
 const speechQueue = new SpeechQueue({
   onItemStart: (_taskId, text) => {
@@ -330,8 +255,9 @@ const speechQueue = new SpeechQueue({
       void avatarSpeechEnded();
     }
   },
-  onMouth: (value) => {
-    void emit("avatar-tts-mouth", value);
+  onMouth: (value, frame) => {
+    if (!currentLinkage().mouthSync && value > 0) return;
+    void emit("avatar-tts-mouth", frame ?? value);
   },
   onItemDuration: (taskId, durationMs) => {
     void emit("avatar-speech-duration", { taskId, durationMs });
@@ -341,65 +267,10 @@ const speechQueue = new SpeechQueue({
   },
 });
 
-const ruleDialogVisible = ref(false);
-const savingRule = ref(false);
-const editingRuleId = ref("");
-const ruleDraft = ref<TriggerRule>({
-  id: "",
-  name: "",
-  enabled: true,
-  eventType: "enter",
-  keyword: null,
-  template: "欢迎 {nick} 来到直播间",
-});
 let unlistenAvatarVisibility: UnlistenFn | undefined;
 let unlistenAvatarSize: UnlistenFn | undefined;
 let unlistenAvatarStageRequest: UnlistenFn | undefined;
 let unlistenActingCatalog: UnlistenFn | undefined;
-let unlistenMockLog: UnlistenFn | undefined;
-
-/** 本地弹幕模拟服务（mock）：进程由 Rust 侧托管，这里只管开关与日志 */
-const mockState = reactive<MockState>({ running: false, port: 8790, script: null, error: null });
-const mockPort = ref(8790);
-const mockBusy = ref(false);
-let mockPollTimer = 0;
-
-async function refreshMockState(): Promise<void> {
-  try {
-    Object.assign(mockState, await api.mockState());
-  } catch {
-    // 旧内核没有该命令时静默，不影响其它功能
-  }
-}
-
-async function setMockEnabled(enabled: boolean): Promise<void> {
-  // 连点保护：两次 start 并发会各起一个 node，前一个就成了孤儿进程
-  if (mockBusy.value) return;
-  mockBusy.value = true;
-  try {
-    const next = enabled ? await api.mockStart(mockPort.value) : await api.mockStop();
-    Object.assign(mockState, next);
-    if (enabled) {
-      mockPort.value = next.port;
-      addLog("event", "模拟弹幕已启动", "端口 " + next.port + "，去「直播采集」绑定直播间后即可收到模拟事件");
-    } else {
-      addLog("action", "模拟弹幕已停止");
-    }
-  } catch (error) {
-    addLog("error", "模拟弹幕启停失败", String(error));
-    ElMessage.error(String(error));
-    await refreshMockState();
-  } finally {
-    mockBusy.value = false;
-  }
-}
-
-const mockEnabled = computed({
-  get: () => mockState.running,
-  set: (value: boolean) => {
-    void setMockEnabled(value);
-  },
-});
 
 function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
   logs.value.unshift({
@@ -410,81 +281,6 @@ function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
     detail,
   });
   if (logs.value.length > 100) logs.value.length = 100;
-}
-
-function describeEvent(event: LiveEvent): string {
-  if (event.eventType === "danmu") return event.content ?? "";
-  if (event.eventType === "gift") return `${event.giftName ?? "未知礼物"} × ${event.giftCount ?? 1}`;
-  return event.nick;
-}
-
-async function sendSimulatedEvent(): Promise<void> {
-  if (!simulator.nick.trim()) {
-    ElMessage.warning("请输入观众昵称");
-    return;
-  }
-  simulating.value = true;
-  const event: LiveEvent = {
-    eventId: newId(),
-    eventType: simulator.eventType,
-    platform: "simulator",
-    roomId: "local-rehearsal",
-    userId: `local-${simulator.nick}`,
-    nick: simulator.nick.trim(),
-    content: simulator.eventType === "danmu" ? simulator.content : null,
-    giftName: simulator.eventType === "gift" ? simulator.giftName : null,
-    giftCount: simulator.eventType === "gift" ? simulator.giftCount : null,
-    ts: Date.now(),
-  };
-  try {
-    const result = await api.simulateEvent(event);
-    totalEvents.value += 1;
-    addLog("event", eventTypeLabels.value[event.eventType], `${event.nick} · ${describeEvent(event)}`);
-    const expressionKey = { enter: "member", follow: "follow", gift: "gift" }[event.eventType as string];
-    if (expressionKey) void fireEventExpression(expressionKey);
-    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排
-    if (event.eventType === "danmu" && event.content) void pushDanmaku(event.nick, event.content);
-    // 旧礼物插件的固定编排：若该礼物已被行为触发器接管，让位给行为插件，避免重复表演
-    if (event.eventType === "gift" && event.giftName && !hasGiftBehavior(event.giftName)) {
-      void dispatchGiftChoreography(event.giftName);
-    }
-    // 行为插件：真实事件与模拟事件共用同一运行时（触发器匹配、冷却、去重都在 runtime 内）
-    if (event.eventType === "danmu" && event.content) {
-      dispatchBehaviorEvent({ kind: "keyword", text: event.content, eventId: event.eventId });
-    } else if (event.eventType === "gift" && event.giftName) {
-      dispatchBehaviorEvent({ kind: "gift", giftName: event.giftName, eventId: event.eventId });
-    } else if (event.eventType === "enter") {
-      dispatchBehaviorEvent({ kind: "enter", eventId: event.eventId });
-    } else if (event.eventType === "follow") {
-      dispatchBehaviorEvent({ kind: "follow", eventId: event.eventId });
-    }
-    if (!settings.value.enabled) {
-      addLog("event", "全局总开关已关闭", "事件已记录，规则与动作未执行");
-    } else if (result.matchedRules.length > 0) {
-      matchedEvents.value += 1;
-      addLog("action", "规则命中", result.matchedRules.join("、"));
-    } else {
-      addLog("event", "未命中规则", "事件已记录，未产生播报动作");
-    }
-    for (const action of result.actions) {
-      if (action.kind === "tts_speak") {
-        // 旧规则引擎的观众播报改为创建 System 任务，经统一回复队列输出
-        const enqueueResult = await api.enqueueSystemMessage(action.text);
-        for (const record of enqueueResult.records) {
-          addLog("action", record.ruleName, record.detail || record.text);
-        }
-      }
-    }
-  } catch (error) {
-    addLog("error", "事件处理失败", String(error));
-  } finally {
-    simulating.value = false;
-  }
-}
-
-async function quickEvent(eventType: EventType): Promise<void> {
-  simulator.eventType = eventType;
-  await sendSimulatedEvent();
 }
 
 function updateAssistantStatus(status: { connected: boolean; bound: boolean; online: number; tokens: number; replied: number }): void {
@@ -499,73 +295,15 @@ function updateRehearsal(value: boolean): void {
 async function persistSettings(showMessage = false): Promise<void> {
   savingSettings.value = true;
   try {
-    await api.updateSettings({ ...settings.value });
+    const nextSettings = { ...settings.value };
+    await api.updateSettings(nextSettings);
+    window.dispatchEvent(new CustomEvent("app-settings-changed", { detail: nextSettings }));
     if (showMessage) ElMessage.success("设置已保存");
   } catch (error) {
     ElMessage.error(`设置保存失败：${String(error)}`);
   } finally {
     savingSettings.value = false;
   }
-}
-
-/* ---------- Breeze 参考音频选择 ---------- */
-
-const breezeRefFileInput = ref<HTMLInputElement>();
-const breezeRefAudioName = computed(() => {
-  const path = settings.value.breezeRefAudio;
-  if (!path) return "";
-  const segments = path.split(/[\\/]/);
-  return segments[segments.length - 1] || path;
-});
-
-async function onBreezeRefFileChange(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = "";
-  if (!file) return;
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    settings.value.breezeRefAudio = await api.saveBreezeRefAudio(bytes);
-    await persistSettings();
-    ElMessage.success("参考音频已保存");
-  } catch (error) {
-    ElMessage.error(`参考音频保存失败：${String(error)}`);
-  }
-}
-
-/* ---------- Breeze 托管音色库 ---------- */
-
-const breezeVoices = ref<BreezeVoiceInfo[]>([]);
-const breezeVoicesLoading = ref(false);
-
-const breezeUrlPlaceholder = computed(() =>
-  settings.value.breezeHosted ? "https://api.breeze.blue" : "http://127.0.0.1:7860",
-);
-
-async function refreshBreezeVoices(): Promise<void> {
-  breezeVoicesLoading.value = true;
-  try {
-    await persistSettings();
-    breezeVoices.value = await api.listBreezeVoices();
-    if (breezeVoices.value.length && !breezeVoices.value.some((voice) => voice.voiceId === settings.value.breezeVoiceId)) {
-      settings.value.breezeVoiceId = breezeVoices.value[0].voiceId;
-      await persistSettings();
-    }
-  } catch (error) {
-    ElMessage.error(String(error));
-  } finally {
-    breezeVoicesLoading.value = false;
-  }
-}
-
-async function onBreezeHostedChange(): Promise<void> {
-  await persistSettings();
-  if (settings.value.breezeHosted) void refreshBreezeVoices();
-}
-
-async function clearBreezeRefAudio(): Promise<void> {
-  settings.value.breezeRefAudio = "";
-  await persistSettings();
 }
 
 async function testSpeech(): Promise<void> {
@@ -770,12 +508,19 @@ const EMOTION_OPTIONS = [
   { value: "moved", label: "感动" },
   { value: "surprised", label: "惊讶" },
   { value: "calm", label: "冷静" },
+  { value: "shy", label: "害羞" },
+  { value: "pout", label: "撒娇" },
+  { value: "apologetic", label: "委屈" },
+  { value: "curious", label: "好奇" },
 ];
 const GESTURE_OPTIONS = [
   { value: "nod", label: "点头" },
+  { value: "doubleNod", label: "连点头" },
   { value: "shake", label: "摇头" },
   { value: "tiltLeft", label: "左歪头" },
   { value: "tiltRight", label: "右歪头" },
+  { value: "leanIn", label: "凑近" },
+  { value: "excitedBounce", label: "雀跃" },
   { value: "lowerHead", label: "低头" },
   { value: "lookThinking", label: "思考" },
 ];
@@ -1087,12 +832,18 @@ function removeDecoration(id: string): void {
   }
 }
 
-/** 按层级排序后交换相邻图层的 zIndex，实现上移/下移 */
+/** 按列表展示顺序（zIndex 从高到低）交换相邻图层并归一化重复 zIndex，实现上移(-1)/下移(+1) */
 function moveDecoration(id: string, delta: -1 | 1): void {
-  const sorted = [...linkageDraft.decorations].sort((a, b) => a.zIndex - b.zIndex);
+  const sorted = [...linkageDraft.decorations].sort((a, b) => b.zIndex - a.zIndex);
   const index = sorted.findIndex((item) => item.id === id);
   const target = index + delta;
   if (index < 0 || target < 0 || target >= sorted.length) return;
+  const hasTies = sorted.some((item, idx) => idx > 0 && sorted[idx - 1].zIndex === item.zIndex);
+  if (hasTies) {
+    sorted.forEach((item, idx) => {
+      item.zIndex = sorted.length - 1 - idx;
+    });
+  }
   const current = sorted[index];
   const neighbor = sorted[target];
   const tmp = current.zIndex;
@@ -1167,7 +918,7 @@ function isEffectActive(effectId: string): boolean {
   );
 }
 
-/** 选择式开关：未选 → 添加图层并选中；已选 → 移除图层 */
+/** 选择式开关：未选/已禁用 → 添加或重新启用；已启用 → 移除图层 */
 function toggleEffect(effectId: string): void {
   try {
     const preset = AVATAR_EFFECTS.find((item) => item.id === effectId);
@@ -1179,6 +930,13 @@ function toggleEffect(effectId: string): void {
       (item) => item.kind === "effect" && item.effect === effectId,
     );
     if (index >= 0) {
+      const existing = linkageDraft.decorations[index];
+      if (!existing.enabled) {
+        existing.enabled = true;
+        saveLinkage();
+        ElMessage.success(`已重新开启动效「${preset.label}」`);
+        return;
+      }
       linkageDraft.decorations.splice(index, 1);
       saveLinkage();
       ElMessage.success(`已关闭动效「${preset.label}」`);
@@ -1545,85 +1303,6 @@ async function previewMotion(rel: string): Promise<void> {
   await triggerMotion(stemOf(rel));
 }
 
-/** 联动下拉选择后立即触发一次，让皮套窗口和预览窗口都能现场看到效果；编排区按互动触发处理（表情自动淡回默认） */
-
-function openRuleDialog(rule?: TriggerRule): void {
-  editingRuleId.value = rule?.id ?? "";
-  Object.assign(
-    ruleDraft.value,
-    rule
-      ? { ...rule }
-      : {
-          id: "",
-          name: "",
-          enabled: true,
-          eventType: "enter" as EventType,
-          keyword: null,
-          template: "欢迎 {nick} 来到直播间",
-        },
-  );
-  ruleDialogVisible.value = true;
-}
-
-async function saveRule(): Promise<void> {
-  const draft = ruleDraft.value;
-  if (!draft.name.trim() || !draft.template.trim()) {
-    ElMessage.warning("请填写规则名称和播报模板");
-    return;
-  }
-  savingRule.value = true;
-  try {
-    await api.saveRule({
-      ...draft,
-      name: draft.name.trim(),
-      keyword: draft.keyword?.trim() || null,
-    });
-    rules.value = await api.listRules();
-    ruleDialogVisible.value = false;
-    ElMessage.success(editingRuleId.value ? "规则已更新" : "规则已创建");
-  } catch (error) {
-    ElMessage.error(`规则保存失败：${String(error)}`);
-  } finally {
-    savingRule.value = false;
-  }
-}
-
-async function toggleRule(rule: TriggerRule): Promise<void> {
-  try {
-    await api.saveRule({ ...rule });
-  } catch (error) {
-    rule.enabled = !rule.enabled;
-    ElMessage.error(`规则状态保存失败：${String(error)}`);
-  }
-}
-
-async function removeRule(rule: TriggerRule): Promise<void> {
-  try {
-    await ElMessageBox.confirm(`确定删除规则“${rule.name}”吗？`, "删除规则", {
-      type: "warning",
-      confirmButtonText: "删除",
-      cancelButtonText: "取消",
-    });
-    await api.deleteRule(rule.id);
-    rules.value = rules.value.filter((item) => item.id !== rule.id);
-    ElMessage.success("规则已删除");
-  } catch (error) {
-    if (error !== "cancel" && error !== "close") ElMessage.error(`删除失败：${String(error)}`);
-  }
-}
-
-function exportLogs(): void {
-  const content = logs.value
-    .map((entry) => `[${entry.time}] [${entry.kind}] ${entry.title} ${entry.detail}`)
-    .join("\n");
-  const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `live-agent-link-${Date.now()}.log`;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
 /** 皮套窗口拖拽缩放后回传尺寸：锁比例时按该比例吸附，自定义时直接采用 */
 function onAvatarWindowSize(payload: { width: number; height: number }): void {
   const raw = normalizeWindowSize(payload);
@@ -1657,10 +1336,9 @@ function onAvatarWindowSize(payload: { width: number; height: number }): void {
 
 onMounted(async () => {
   try {
-    const [savedSettings, savedRules] = await Promise.all([api.getSettings(), api.listRules()]);
+    const savedSettings = await api.getSettings();
     Object.assign(settings.value, savedSettings);
-    rules.value = savedRules;
-    addLog("event", "本地核心已启动", "模拟器与规则引擎就绪，等待事件");
+    addLog("event", "本地核心已启动", "系统设置已加载，等待事件");
   } catch (error) {
     addLog("error", "初始化失败", String(error));
   }
@@ -1681,6 +1359,10 @@ onMounted(async () => {
     void pushStageConfig(currentStageConfig());
     // 皮套窗口可能错过比例切换事件，这里补推一次当前尺寸模式
     void pushWindowRatio(currentRatio.value);
+    void emit("avatar-acting-settings", {
+      ...linkageDraft.acting,
+      channels: { ...linkageDraft.acting.channels },
+    });
   });
   // 皮套窗口加载模型后回报参数清单，绑定面板据此列出可选项
   unlistenActingCatalog = await listen<{ modelId: string; ids: string[] }>(
@@ -1689,21 +1371,12 @@ onMounted(async () => {
       actingCatalog.value = event.payload.ids;
     },
   );
-  await refreshMockState();
-  mockPort.value = mockState.port || 8790;
-  // mock 也可能被外部脚本启停，轮询让开关状态保持一致
-  mockPollTimer = window.setInterval(() => {
-    void refreshMockState();
-  }, 3000);
-  unlistenMockLog = await listen<{ stream: "out" | "err"; line: string }>("mock-log", (event) => {
-    addLog(event.payload.stream === "err" ? "error" : "event", "模拟弹幕", event.payload.line);
-  });
 });
 
 onBeforeUnmount(() => {
   speechQueue.stop();
-  window.clearInterval(mockPollTimer);
-  unlistenMockLog?.();
+  window.clearTimeout(applySizeTimer);
+  window.clearTimeout(linkageSaveTimer);
   unlistenAvatarVisibility?.();
   unlistenAvatarSize?.();
   unlistenAvatarStageRequest?.();
@@ -1769,12 +1442,14 @@ onBeforeUnmount(() => {
       >
         <span class="tab-icon">{{ tab.short }}</span
         >{{ tab.label }}
-        <span v-if="tab.id === 'rules' && rules.length" class="tab-count">{{
-          rules.length
-        }}</span>
       </button>
-      <div class="tab-environment">
-        <span />{{ settings.rehearsal ? "安全演练模式" : "正常模式" }}
+      <div class="tab-environment" style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+        <span style="display: inline-flex; align-items: center;"><span />{{ settings.rehearsal ? "安全演练模式" : "正常模式" }}</span>
+        <el-switch
+          :model-value="settings.rehearsal"
+          size="small"
+          @update:model-value="updateRehearsal(Boolean($event))"
+        />
       </div>
     </nav>
 
@@ -1787,441 +1462,20 @@ onBeforeUnmount(() => {
         @status="updateAssistantStatus"
       />
 
-      <template v-if="activeTab === 'capture'">
-        <section class="stats-grid">
-          <div class="stat-card">
-            <div class="stat-card-top">
-              <span>本次运行事件</span><span class="stat-icon blue">EV</span>
-            </div>
-            <div class="stat-value">{{ totalEvents }}</div>
-            <div class="stat-foot">模拟与桥接事件总量</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-card-top">
-              <span>规则命中</span><span class="stat-icon violet">RU</span>
-            </div>
-            <div class="stat-value">{{ matchedEvents }}</div>
-            <div class="stat-foot">已触发自动化动作</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-card-top">
-              <span>播报队列</span><span class="stat-icon green">TS</span>
-            </div>
-            <div class="stat-value">{{ pendingSpeech }}</div>
-            <div class="stat-foot">
-              {{ speaking ? "正在播放语音" : "当前播放空闲" }}
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-card-top">
-              <span>启用规则</span><span class="stat-icon orange">ON</span>
-            </div>
-            <div class="stat-value">
-              {{ rules.filter((rule) => rule.enabled).length }}
-            </div>
-            <div class="stat-foot">共 {{ rules.length }} 条本地规则</div>
-          </div>
-        </section>
-        <div class="capture-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">直播间连接</h2>
-                <p class="panel-subtitle">
-                  网页桥接为默认方案，凭证不经过外部服务
-                </p>
-              </div>
-              <span class="connection-badge">未连接</span>
-            </div>
-            <div class="panel-body">
-              <div class="bridge-options">
-                <button
-                  type="button"
-                  :class="{ selected: bridge.type === 'web' }"
-                  @click="bridge.type = 'web'"
-                >
-                  <strong>网页桥接</strong><span>注入脚本采集抖音事件</span
-                  ><small>默认方案</small>
-                </button>
-                <button
-                  type="button"
-                  :class="{ selected: bridge.type === 'miebo' }"
-                  @click="bridge.type = 'miebo'"
-                >
-                  <strong>咩播桥接</strong><span>接收本地咩播事件</span
-                  ><small>适配器待验证</small>
-                </button>
-              </div>
-              <div class="form-block">
-                <label class="form-label">本地监听地址</label
-                ><el-input v-model="bridge.address" disabled
-                  ><template #prepend>WS</template></el-input
-                >
-              </div>
-              <div class="inline-fields form-block">
-                <div>
-                  <label class="form-label">端口</label
-                  ><el-input-number
-                    v-model="bridge.port"
-                    :min="1024"
-                    :max="65535"
-                    disabled
-                  />
-                </div>
-                <div>
-                  <label class="form-label">访问令牌</label
-                  ><el-input
-                    v-model="bridge.token"
-                    type="password"
-                    show-password
-                    placeholder="待生成"
-                    disabled
-                  />
-                </div>
-              </div>
-              <el-button class="full-width" disabled
-                >采集服务将在下一阶段启用</el-button
-              >
-            </div>
-          </section>
-          <section class="panel simulator-panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">事件模拟器</h2>
-                <p class="panel-subtitle">真实可用的本地规则与播报测试</p>
-              </div>
-              <span class="soft-badge">本地模拟</span>
-            </div>
-            <div class="panel-body">
-              <div class="quick-events">
-                <button type="button" @click="quickEvent('enter')">
-                  模拟进场</button
-                ><button type="button" @click="quickEvent('danmu')">
-                  模拟弹幕</button
-                ><button
-                  type="button"
-                  class="primary"
-                  @click="quickEvent('gift')"
-                >
-                  模拟礼物
-                </button>
-              </div>
-              <div class="form-block">
-                <label class="form-label">事件类型</label
-                ><el-select v-model="simulator.eventType" class="full-width"
-                  ><el-option
-                    v-for="option in eventTypeOptions"
-                    :key="option.value"
-                    :value="option.value"
-                    :label="option.label"
-                /></el-select>
-              </div>
-              <div class="form-block">
-                <label class="form-label">观众昵称</label
-                ><el-input v-model="simulator.nick" maxlength="100" />
-              </div>
-              <div v-if="simulator.eventType === 'danmu'" class="form-block">
-                <label class="form-label">弹幕内容</label
-                ><el-input
-                  v-model="simulator.content"
-                  type="textarea"
-                  :rows="2"
-                  maxlength="500"
-                  show-word-limit
-                />
-              </div>
-              <div
-                v-if="simulator.eventType === 'gift'"
-                class="form-block inline-fields"
-              >
-                <div>
-                  <label class="form-label">礼物名称</label
-                  ><el-input v-model="simulator.giftName" />
-                </div>
-                <div>
-                  <label class="form-label">数量</label
-                  ><el-input-number
-                    v-model="simulator.giftCount"
-                    :min="1"
-                    :max="9999"
-                  />
-                </div>
-              </div>
-              <el-button
-                type="primary"
-                class="full-width action-button"
-                :loading="simulating"
-                @click="sendSimulatedEvent"
-                >发送模拟事件</el-button
-              >
-            </div>
-          </section>
-        </div>
-      </template>
-
       <template v-if="activeTab === 'ai'">
         <AiConfigPanel />
       </template>
 
-      <template v-if="activeTab === 'voice'">
-        <div class="voice-layout">
-          <section class="panel voice-settings-panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">TTS 播报设置</h2>
-                <p class="panel-subtitle">修改后自动保存，并应用于后续播报</p>
-              </div>
-              <span class="soft-badge">已可用</span>
-            </div>
-            <div class="panel-body">
-              <div class="form-block">
-                <label class="form-label">TTS 供应商</label>
-                <el-radio-group v-model="settings.ttsProvider" @change="persistSettings()">
-                  <el-radio-button value="edge">Edge-TTS（免费·联网）</el-radio-button>
-                  <el-radio-button value="breeze">Breeze TTS 2</el-radio-button>
-                </el-radio-group>
-              </div>
-              <template v-if="settings.ttsProvider === 'breeze'">
-                <div class="form-block">
-                  <label class="form-label">部署方式</label>
-                  <el-radio-group v-model="settings.breezeHosted" @change="onBreezeHostedChange()">
-                    <el-radio-button :value="false">本地服务</el-radio-button>
-                    <el-radio-button :value="true">托管 API（官方音色库）</el-radio-button>
-                  </el-radio-group>
-                </div>
-                <div class="form-block">
-                  <label class="form-label">Breeze 接口地址</label>
-                  <el-input v-model="settings.breezeBaseUrl" :placeholder="breezeUrlPlaceholder" @change="persistSettings()" />
-                </div>
-                <div class="form-block">
-                  <label class="form-label">API Key（托管 API 需要，本地留空）</label>
-                  <el-input v-model="settings.breezeApiKey" type="password" show-password @change="persistSettings()" />
-                </div>
-                <template v-if="settings.breezeHosted">
-                  <div class="form-block">
-                    <label class="form-label">音色库（官方预设音色）</label>
-                    <div class="room-input">
-                      <el-select v-model="settings.breezeVoiceId" placeholder="点右侧「刷新音色库」拉取" clearable filterable style="flex: 1" @change="persistSettings()">
-                        <el-option v-for="voice in breezeVoices" :key="voice.voiceId" :value="voice.voiceId" :label="voice.name" />
-                      </el-select>
-                      <el-button :loading="breezeVoicesLoading" @click="refreshBreezeVoices()">刷新音色库</el-button>
-                    </div>
-                  </div>
-                  <div class="form-block">
-                    <label class="form-label">语气指令（可选，控制情绪/语速/演绎）</label>
-                    <el-input v-model="settings.breezeInstruction" type="textarea" :rows="2" placeholder="留空直接用预设音色；填写则每次按指令演绎（人设页可分风格覆盖）" @change="persistSettings()" />
-                  </div>
-                  <div v-if="settings.breezeInstruction.trim()" class="form-block">
-                    <label class="form-label">指令强度 cfg（1-10）</label>
-                    <el-input-number v-model="settings.breezeCfgScale" :min="1" :max="10" :step="0.5" style="width: 100%" @change="persistSettings()" />
-                  </div>
-                </template>
-                <template v-else>
-                <div class="form-block">
-                  <label class="form-label">音色模式</label>
-                  <el-radio-group v-model="settings.breezeMode" @change="persistSettings()">
-                    <el-radio-button value="design">描述生成</el-radio-button>
-                    <el-radio-button value="clone">声音克隆</el-radio-button>
-                    <el-radio-button value="direction">克隆+指令</el-radio-button>
-                  </el-radio-group>
-                </div>
-                <div v-if="settings.breezeMode !== 'clone'" class="form-block">
-                  <label class="form-label">音色描述（自然语言；人设页可分风格覆盖）</label>
-                  <el-input v-model="settings.breezeInstruction" type="textarea" :rows="3" placeholder="例如：一位温柔自信的年轻女性，声音清晰，语气亲切，表达轻快而富有感染力" @change="persistSettings()" />
-                </div>
-                <template v-if="settings.breezeMode !== 'design'">
-                  <div class="form-block">
-                    <label class="form-label">参考音频（干净人声、无背景音、无循环）</label>
-                    <div class="room-input">
-                      <el-input :model-value="breezeRefAudioName" readonly placeholder="未选择" />
-                      <el-button @click="breezeRefFileInput?.click()">选择</el-button>
-                      <el-button v-if="settings.breezeRefAudio" text type="danger" @click="clearBreezeRefAudio()">清除</el-button>
-                    </div>
-                    <input ref="breezeRefFileInput" type="file" accept="audio/*" hidden @change="onBreezeRefFileChange" />
-                  </div>
-                  <div class="form-block">
-                    <label class="form-label">参考音频文字稿（逐字准确，含重复）</label>
-                    <el-input v-model="settings.breezeRefText" type="textarea" :rows="3" placeholder="参考音频里说的每一句话，逐字写出" @change="persistSettings()" />
-                  </div>
-                </template>
-                <div class="form-block">
-                  <label class="form-label">指令强度 cfg（1-10，越大越贴合描述）</label>
-                  <el-input-number v-model="settings.breezeCfgScale" :min="1" :max="10" :step="0.5" style="width: 100%" @change="persistSettings()" />
-                </div>
-                <div class="form-block slider-block">
-                  <div class="slider-label">
-                    <label class="form-label">播报语速</label>
-                    <span>{{ settings.rate > 0 ? "+" : "" }}{{ settings.rate }}%</span>
-                  </div>
-                  <el-slider v-model="settings.rate" :min="-50" :max="50" @change="persistSettings()" />
-                  <div class="slider-range"><span>舒缓</span><span>默认</span><span>快速</span></div>
-                  <p class="field-help">实际播放倍率为 0.5×～1.5×；较大幅度变速可能影响音高。</p>
-                </div>
-                </template>
-              </template>
-              <template v-else>
-              <div class="form-block">
-                <label class="form-label">默认音色</label
-                ><el-select
-                  v-model="settings.voice"
-                  class="full-width"
-                  @change="persistSettings()"
-                  ><el-option
-                    v-for="voice in voices"
-                    :key="voice.value"
-                    :value="voice.value"
-                    :label="voice.label"
-                /></el-select>
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">播报语速</label
-                  ><span
-                    >{{ settings.rate > 0 ? "+" : ""
-                    }}{{ settings.rate }}%</span
-                  >
-                </div>
-                <el-slider
-                  v-model="settings.rate"
-                  :min="-50"
-                  :max="50"
-                  @change="persistSettings()"
-                />
-                <div class="slider-range">
-                  <span>舒缓</span><span>默认</span><span>快速</span>
-                </div>
-              </div>
-              <div class="form-block slider-block">
-                <div class="slider-label">
-                  <label class="form-label">合成音量</label
-                  ><span
-                    >{{ settings.volume > 0 ? "+" : ""
-                    }}{{ settings.volume }}%</span
-                  >
-                </div>
-                <el-slider
-                  v-model="settings.volume"
-                  :min="-50"
-                  :max="50"
-                  @change="persistSettings()"
-                />
-                <div class="slider-range">
-                  <span>舒缓</span><span>默认</span><span>快速</span>
-                </div>
-              </div>
-              </template>
-              <div class="settings-note">
-                {{ settings.ttsProvider === "breeze"
-                  ? settings.breezeHosted
-                    ? "托管 API 使用官方音色库；也可填语气指令逐条演绎，文本里的 [笑] [叹气] 等会被演绎。"
-                    : "本地模式支持音色描述生成、声音克隆与指令控制；文本里的 [笑] [叹气] 等会被演绎。需另起 breeze_infer 服务。"
-                  : "Edge-TTS 需要网络连接，合成后在本地顺序播放。" }}
-              </div>
-            </div>
-          </section>
-          <section class="voice-preview" :class="{ playing: speaking }">
-            <div class="preview-top">
-              <span class="preview-badge">VOICE STUDIO</span
-              ><span class="preview-state"
-                ><span />{{ speaking ? "正在播放" : "准备就绪" }}</span
-              >
-            </div>
-            <div class="voice-identity">
-              <div class="voice-avatar">TTS</div>
-              <div>
-                <h2>{{ currentVoiceLabel }}</h2>
-                <p>{{ settings.voice }}</p>
-              </div>
-            </div>
-            <div class="sound-wave">
-              <span v-for="index in 28" :key="index" />
-            </div>
-            <div class="preview-text">
-              <label>试听文本</label
-              ><el-input
-                v-model="testText"
-                type="textarea"
-                :rows="3"
-                maxlength="500"
-                show-word-limit
-                resize="none"
-              />
-            </div>
-            <div class="preview-actions">
-              <el-button
-                type="primary"
-                class="action-button"
-                @click="testSpeech"
-                >试听播报</el-button
-              ><el-button
-                class="stop-button"
-                :disabled="!speaking && pendingSpeech === 0"
-                @click="stopSpeech"
-                >停止</el-button
-              >
-            </div>
-            <p class="preview-foot">
-              队列中有 {{ pendingSpeech }} 条语音 · 默认设备播放
-            </p>
-          </section>
-        </div>
-        <SvcEnginePanel />
-        <section class="panel rvc-panel">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">RVC 实时变声</h2>
-              <p class="panel-subtitle">
-                独立音频进程 · 麦克风输入 → AI 变声 → 虚拟声卡
-              </p>
-            </div>
-            <span class="development-badge">引擎待接入</span>
-          </div>
-          <div class="rvc-grid">
-            <div>
-              <label class="form-label">麦克风输入</label
-              ><el-select
-                class="full-width"
-                disabled
-                placeholder="设备枚举待接入"
-              />
-            </div>
-            <div>
-              <label class="form-label">虚拟声卡输出</label
-              ><el-select
-                class="full-width"
-                disabled
-                placeholder="设备枚举待接入"
-              />
-            </div>
-            <div>
-              <label class="form-label">音调偏移</label>
-              <div class="rvc-slider">
-                <el-slider v-model="rvc.pitch" :min="-24" :max="24" /><span
-                  >{{ rvc.pitch }} st</span
-                >
-              </div>
-            </div>
-            <div>
-              <label class="form-label">推理分块</label
-              ><el-select v-model="rvc.chunk" class="full-width"
-                ><el-option :value="80" label="80 ms · 极低延迟" /><el-option
-                  :value="160"
-                  label="160 ms · 平衡" /><el-option
-                  :value="240"
-                  label="240 ms · 稳定"
-              /></el-select>
-            </div>
-          </div>
-          <div class="rvc-footer">
-            <span>参数预览不会启动音频引擎</span>
-            <div>
-              <el-checkbox v-model="rvc.lowLatency">低延迟模式</el-checkbox
-              ><el-checkbox v-model="rvc.monitor">旁路监听</el-checkbox
-              ><el-button disabled>加载 RVC 模型</el-button>
-            </div>
-          </div>
-        </section>
-      </template>
+      <VoiceStudioPanel
+        v-if="activeTab === 'voice'"
+        v-model:test-text="testText"
+        :settings="settings"
+        :speaking="speaking"
+        :pending-speech="pendingSpeech"
+        @persist="persistSettings"
+        @test-speech="testSpeech"
+        @stop-speech="stopSpeech"
+      />
 
       <!-- v-show 保活：切 tab 不销毁 Live2D 预览（v-if 会卸载重建，导致预览角色反复丢失） -->
       <div v-show="activeTab === 'live2d'" class="live2d-tab-pane">
@@ -2476,7 +1730,7 @@ onBeforeUnmount(() => {
                                   @change="saveLinkage"
                                 >
                                   <el-option
-                                    v-for="name in currentModel?.expressions ?? []"
+                                    v-for="name in expressionOptions"
                                     :key="name"
                                     :label="name"
                                     :value="name"
@@ -2492,7 +1746,7 @@ onBeforeUnmount(() => {
                                   @change="saveLinkage"
                                 >
                                   <el-option
-                                    v-for="name in currentModel?.motions ?? []"
+                                    v-for="name in motionOptions"
                                     :key="name"
                                     :label="name"
                                     :value="name"
@@ -2595,173 +1849,26 @@ onBeforeUnmount(() => {
                   </template>
                 </section>
               </div>
-              <!-- 点歌卡片从 LiveAssistant 传送进来：配置 + 正在播放与队列 -->
-              <div id="song-request-slot" class="song-request-slot"></div>
             </div>
           </section>
 
         </div>
         <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">AI 拟人驱动</h2>
-              </div>
-              <div class="panel-head-switches">
-                <label class="head-switch"
-                  >预设表情AI调度<el-switch
-                    v-model="linkageDraft.presetAiDispatch"
-                    size="small"
-                    @change="saveLinkage"
-                /></label>
-                <label class="head-switch"
-                  >启用 AI 拟人<el-switch
-                    v-model="linkageDraft.acting.enabled"
-                    size="small"
-                    @change="saveLinkage"
-                /></label>
-                <label class="head-switch"
-                  >待机生命感<el-switch
-                    v-model="linkageDraft.acting.idleLifeEnabled"
-                    size="small"
-                    @change="saveLinkage"
-                /></label>
-              </div>
-            </div>
-            <div class="panel-body">
-              <div class="linkage-row">
-                <div>
-                  <strong>AI 表演允许清单</strong>
-                </div>
-                <div class="ai-allow-selects">
-                  <label class="ai-allow-field">
-                    <span>表情</span>
-                    <el-select
-                      v-model="aiAllowDraft.expressions"
-                      multiple
-                      collapse-tags
-                      class="linkage-select"
-                      placeholder="允许的表情"
-                      :disabled="!currentModel"
-                      @change="saveAiAllow"
-                    >
-                      <el-option
-                        v-for="name in expressionOptions"
-                        :key="name"
-                        :value="name"
-                        :label="name"
-                      />
-                    </el-select>
-                  </label>
-                  <label class="ai-allow-field">
-                    <span>行为</span>
-                    <el-select
-                      v-model="aiAllowDraft.motions"
-                      multiple
-                      collapse-tags
-                      class="linkage-select"
-                      placeholder="允许的动作"
-                      :disabled="!currentModel"
-                      @change="saveAiAllow"
-                    >
-                      <el-option
-                        v-for="name in motionOptions"
-                        :key="name"
-                        :value="name"
-                        :label="name"
-                      />
-                    </el-select>
-                  </label>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>总强度</strong>
-                </div>
-                <div class="strength-control">
-                  <el-slider
-                    v-model="linkageDraft.acting.intensity"
-                    :min="0"
-                    :max="1"
-                    :step="0.05"
-                    @change="saveLinkage"
-                  />
-                  <span class="strength-value">{{ Math.round(linkageDraft.acting.intensity * 100) }}%</span>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>通道开关</strong>
-                </div>
-                <div class="channel-toggles">
-                  <el-checkbox v-model="linkageDraft.acting.channels.blink" @change="saveLinkage">眨眼</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.gaze" @change="saveLinkage">视线</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.brows" @change="saveLinkage">眉毛</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.mouthForm" @change="saveLinkage">嘴形</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.head" @change="saveLinkage">头部</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.body" @change="saveLinkage">身体</el-checkbox>
-                  <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="saveLinkage">呼吸</el-checkbox>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>参数绑定</strong>
-                </div>
-                <div class="binding-head">
-                  <span class="binding-hint">默认按标准参数名自动匹配，皮肤命名不同时才需手动指定</span>
-                  <el-button size="small" plain @click="bindingsOpen = !bindingsOpen">
-                    {{ bindingsOpen ? "收起" : "手动绑定" }}
-                  </el-button>
-                </div>
-              </div>
-              <div v-if="bindingsOpen" class="binding-list">
-                <label v-for="entry in ACTING_CHANNEL_LABELS" :key="entry.channel" class="binding-row">
-                  <span>{{ entry.label }}</span>
-                  <el-select
-                    v-model="actingBindings[entry.channel]"
-                    size="small"
-                    clearable
-                    filterable
-                    placeholder="自动"
-                    :disabled="!actingCatalog.length"
-                    @change="saveActingBindings"
-                  >
-                    <el-option v-for="id in actingCatalog" :key="id" :value="id" :label="id" />
-                  </el-select>
-                </label>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>情绪演示</strong>
-                </div>
-                <div class="demo-chips">
-                  <button
-                    v-for="emo in EMOTION_OPTIONS"
-                    :key="emo.value"
-                    type="button"
-                    class="action-chip"
-                    :disabled="!currentModel"
-                    @click="triggerActingDemo(emo.value, 'none')"
-                  >{{ emo.label }}</button>
-                </div>
-              </div>
-              <div class="linkage-row">
-                <div>
-                  <strong>动作演示</strong>
-                </div>
-                <div class="demo-chips">
-                  <button
-                    v-for="gest in GESTURE_OPTIONS"
-                    :key="gest.value"
-                    type="button"
-                    class="action-chip motion"
-                    :disabled="!currentModel"
-                    @click="triggerActingDemo('neutral', gest.value)"
-                  >{{ gest.label }}</button>
-                </div>
-              </div>
-            </div>
-          </section>
+          <ActingSettingsPanel
+            :linkage-draft="linkageDraft"
+            :ai-allow-draft="aiAllowDraft"
+            :current-model="currentModel"
+            :expression-options="expressionOptions"
+            :motion-options="motionOptions"
+            :acting-catalog="actingCatalog"
+            :acting-bindings="actingBindings"
+            :emotion-options="EMOTION_OPTIONS"
+            :gesture-options="GESTURE_OPTIONS"
+            @save-linkage="saveLinkage"
+            @save-ai-allow="saveAiAllow"
+            @save-acting-bindings="saveActingBindings"
+            @trigger-demo="triggerActingDemo"
+          />
         </div>
         </div>
         <div v-show="live2dSection === 'motion'" class="motion-stack">
@@ -3206,7 +2313,7 @@ onBeforeUnmount(() => {
                             >下移</el-button
                           >
                           <el-button
-                            v-if="decor.kind !== 'effect' && decor.kind !== 'plugin'"
+                            v-if="decor.kind !== 'effect' && decor.kind !== 'plugin' && decor.kind !== 'text'"
                             size="small"
                             text
                             @click="toggleDecorRole(decor.id)"
@@ -3593,228 +2700,13 @@ onBeforeUnmount(() => {
       <!-- Live3D 是独立主工作区：离开即卸载 WebGL，不进入 Live2D 的保活容器。 -->
       <Live3DPanel v-if="activeTab === 'live3d'" />
 
-      <template v-if="activeTab === 'rules'">
-        <div class="rules-toolbar">
-          <div class="rehearsal-setting">
-            <div>
-              <strong>安全演练模式</strong><span>只记录与播报，不发送公屏</span>
-            </div>
-            <el-switch
-              v-model="settings.rehearsal"
-              @change="persistSettings()"
-            />
-          </div>
-          <el-button
-            type="primary"
-            class="action-button"
-            @click="openRuleDialog()"
-            >新建规则</el-button
-          >
-        </div>
-        <section class="panel rules-panel">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">触发规则</h2>
-              <p class="panel-subtitle">
-                {{ rules.length }} 条规则 · 自动保存到本地 SQLite
-              </p>
-            </div>
-            <span class="soft-badge">本地持久化</span>
-          </div>
-          <el-table :data="rules" style="width: 100%"
-            ><el-table-column label="启用" width="76" align="center"
-              ><template #default="{ row }"
-                ><el-switch
-                  v-model="row.enabled"
-                  @change="toggleRule(row)" /></template></el-table-column
-            ><el-table-column label="规则名称" min-width="150"
-              ><template #default="{ row }"
-                ><span class="rule-name">{{ row.name }}</span></template
-              ></el-table-column
-            ><el-table-column label="触发事件" width="120"
-              ><template #default="{ row }"
-                ><span class="event-pill">{{
-                  eventTypeLabels[row.eventType as EventType]
-                }}</span></template
-              ></el-table-column
-            ><el-table-column label="关键词正则" min-width="135"
-              ><template #default="{ row }"
-                ><code class="keyword-code">{{
-                  row.keyword || "全部匹配"
-                }}</code></template
-              ></el-table-column
-            ><el-table-column label="播报模板" min-width="260"
-              ><template #default="{ row }"
-                ><span class="rule-template">{{ row.template }}</span></template
-              ></el-table-column
-            ><el-table-column label="操作" width="125" align="right"
-              ><template #default="{ row }"
-                ><el-button text type="primary" @click="openRuleDialog(row)"
-                  >编辑</el-button
-                ><el-button text type="danger" @click="removeRule(row)"
-                  >删除</el-button
-                ></template
-              ></el-table-column
-            ></el-table
-          >
-        </section>
-        <div class="moderation-grid">
-          <section class="panel small-panel">
-            <div class="panel-body">
-              <h3>冷却与频率</h3>
-              <div class="cooldown-fields">
-                <label
-                  >全局冷却<el-input-number
-                    v-model="cooldowns.global"
-                    :min="3"
-                    :max="60"
-                  /><span>秒</span></label
-                ><label
-                  >单用户冷却<el-input-number
-                    v-model="cooldowns.user"
-                    :min="1"
-                    :max="300"
-                  /><span>秒</span></label
-                ><label
-                  >每分钟上限<el-input-number
-                    v-model="cooldowns.perMinute"
-                    :min="1"
-                    :max="60"
-                  /><span>条</span></label
-                >
-              </div>
-              <p class="field-help">风控参数预览，发送网关尚未开放。</p>
-            </div>
-          </section>
-          <section class="panel small-panel">
-            <div class="panel-body">
-              <h3>黑名单与违禁词</h3>
-              <el-input
-                v-model="blacklist"
-                type="textarea"
-                :rows="3"
-                placeholder="每行一个用户 ID 或违禁词"
-              />
-              <p class="field-help">本地过滤规则将在采集服务接入时生效。</p>
-            </div>
-          </section>
-        </div>
-      </template>
-
-      <template v-if="activeTab === 'logs'">
-        <section class="panel logs-page">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title">事件与动作日志</h2>
-              <p class="panel-subtitle">
-                当前页面保留最近 100 条，文件日志将在后续接入
-              </p>
-            </div>
-            <div class="log-actions">
-              <el-radio-group v-model="logFilter" size="small"
-                ><el-radio-button value="all">全部</el-radio-button
-                ><el-radio-button value="event">事件</el-radio-button
-                ><el-radio-button value="action">动作</el-radio-button
-                ><el-radio-button value="error"
-                  >错误</el-radio-button
-                ></el-radio-group
-              ><el-button size="small" @click="exportLogs">导出</el-button
-              ><el-button size="small" text @click="logs = []">清空</el-button>
-            </div>
-          </div>
-          <div class="mock-bar" :class="{ 'is-on': mockState.running }">
-            <span class="mock-title">模拟弹幕</span>
-            <el-switch v-model="mockEnabled" :loading="mockBusy" size="small" />
-            <span class="mock-status">
-              {{ mockState.running ? "运行中 · 端口 " + mockState.port : mockState.error || "未启动" }}
-            </span>
-            <el-input-number
-              v-model="mockPort"
-              class="mock-port"
-              :min="1024"
-              :max="65535"
-              :step="1"
-              :disabled="mockState.running || mockBusy"
-              size="small"
-              controls-position="right"
-            />
-            <span class="mock-hint">启动后去「直播采集」绑定直播间，模拟事件会进这里</span>
-          </div>
-          <div v-if="filteredLogs.length" class="log-list logs-full">
-            <div
-              v-for="entry in filteredLogs"
-              :key="entry.id"
-              class="log-entry"
-              :class="entry.kind"
-            >
-              <span class="log-time">{{ entry.time }}</span
-              ><span class="log-marker" />
-              <div>
-                <div class="log-title">{{ entry.title }}</div>
-                <div v-if="entry.detail" class="log-detail">
-                  {{ entry.detail }}
-                </div>
-              </div>
-            </div>
-          </div>
-          <div v-else class="empty-state">
-            <div class="empty-visual"><span /><span /><span /></div>
-            <strong>当前筛选下没有日志</strong>
-            <p>在直播采集页发送模拟事件即可生成记录</p>
-          </div>
-        </section>
-      </template>
+      <LogsPanel
+        v-if="activeTab === 'logs'"
+        :logs="logs"
+        @clear="logs = []"
+        @log="addLog"
+      />
     </main>
     </div>
-
-    <el-dialog
-      v-model="ruleDialogVisible"
-      :title="editingRuleId ? '编辑规则' : '新建规则'"
-      width="560px"
-      append-to-body
-    >
-      <el-form label-position="top"
-        ><el-form-item label="规则名称" required
-          ><el-input
-            v-model="ruleDraft.name"
-            maxlength="50"
-            placeholder="例如：进场欢迎" /></el-form-item
-        ><el-form-item label="触发事件" required
-          ><el-select v-model="ruleDraft.eventType" class="full-width"
-            ><el-option
-              v-for="option in eventTypeOptions"
-              :key="option.value"
-              :value="option.value"
-              :label="option.label" /></el-select></el-form-item
-        ><el-form-item label="关键词正则（留空则匹配全部）"
-          ><el-input
-            v-model="ruleDraft.keyword"
-            placeholder="例如：你好|hello" /></el-form-item
-        ><el-form-item label="TTS 播报模板" required
-          ><el-input
-            v-model="ruleDraft.template"
-            type="textarea"
-            :rows="3"
-            maxlength="500"
-          />
-          <div class="template-help">
-            可用变量：<code>{nick}</code> <code>{content}</code>
-            <code>{giftName}</code> <code>{giftCount}</code>
-          </div></el-form-item
-        ><el-form-item
-          ><el-checkbox v-model="ruleDraft.enabled"
-            >保存后立即启用</el-checkbox
-          ></el-form-item
-        ></el-form
-      >
-      <template #footer
-        ><div class="dialog-footer">
-          <el-button @click="ruleDialogVisible = false">取消</el-button
-          ><el-button type="primary" :loading="savingRule" @click="saveRule"
-            >保存规则</el-button
-          >
-        </div></template
-      >
-    </el-dialog>
   </div>
 </template>

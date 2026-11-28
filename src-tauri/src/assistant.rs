@@ -10,11 +10,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex, RwLock,
+        Mutex, OnceLock, RwLock,
     },
+    time::Duration,
 };
 
-use regex::Regex;
+use futures_util::StreamExt;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{AssistantEvent, AssistantEventType};
@@ -907,6 +909,29 @@ impl AssistantEngine {
         Ok((text, tokens))
     }
 
+    /// 流式生成纯文本回复（通过 `on_partial` 推送累计正文，兼顾低延迟字幕预览）
+    pub async fn generate_text_stream<F>(
+        &self,
+        max_chars: usize,
+        messages: Vec<serde_json::Value>,
+        on_partial: F,
+    ) -> Result<(String, u64), String>
+    where
+        F: FnMut(&str),
+    {
+        let mut config = self.config();
+        config.max_reply_chars = max_chars.max(10);
+        let key = self
+            .api_key
+            .read()
+            .expect("assistant key lock poisoned")
+            .clone();
+        let (text, tokens) =
+            chat_completion_stream(&config, &key, 300, messages, on_partial).await?;
+        self.tokens.fetch_add(tokens, Ordering::Relaxed);
+        Ok((text, tokens))
+    }
+
     /// 当前目标观众的私历史（≤6 轮，只含该观众与助手）。
     pub fn private_history(&self, room_id: &str, user_id: &str) -> Vec<serde_json::Value> {
         self.private_history
@@ -1041,6 +1066,22 @@ impl AssistantEngine {
             return Err(reason);
         }
         reserve(&mut state, &config, None, user_id, now);
+        Ok(())
+    }
+
+    /// 通用弹幕回落前检查黑名单、自回显与全局/单人限流，并占用额度。
+    pub fn reserve_general_chat(&self, event: &AssistantEvent, now_ms: i64) -> Result<(), String> {
+        let config = self.config();
+        let mut state = self.state.lock().expect("assistant state lock poisoned");
+        prune_state(&mut state, now_ms);
+        if !eligible(event, &config, &state, now_ms) {
+            return Err("已过滤（黑名单/自己/自回显）".to_owned());
+        }
+        let user_id = event_user_id(event);
+        if let Some(reason) = check_limit(&state, &config, None, &user_id, now_ms) {
+            return Err(reason);
+        }
+        reserve(&mut state, &config, None, &user_id, now_ms);
         Ok(())
     }
 
@@ -1414,7 +1455,9 @@ fn text_matches(rule: &AssistantRule, text: &str) -> bool {
             MatchMode::Exact => source == needle,
             MatchMode::Prefix => source.starts_with(&needle),
             MatchMode::Any => true,
-            MatchMode::Regex => Regex::new(pattern)
+            MatchMode::Regex => RegexBuilder::new(pattern)
+                .case_insensitive(rule.ignore_case)
+                .build()
                 .map(|regex| regex.is_match(text))
                 .unwrap_or(false),
         }
@@ -1696,16 +1739,68 @@ fn hit_source(scope: &RuleScope, event: &AssistantEvent) -> TaskSource {
     }
 }
 
-/// OpenAI 兼容 chat/completions；正文按 config.max_reply_chars 截断。
-/// `web_search`：DeepSeek 官方接口在 tools 里声明 deepseek_web_search（服务端执行搜索并附引用），
-/// 其他接口忽略该参数。
-pub async fn chat_completion(
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SseDelta {
+    Text(String),
+    Usage(u64),
+    Done,
+}
+
+pub fn parse_sse_line(line: &str) -> Option<SseDelta> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if payload == "[DONE]" {
+        return Some(SseDelta::Done);
+    }
+    let data: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if let Some(tokens) = data
+        .pointer("/usage/total_tokens")
+        .and_then(serde_json::Value::as_u64)
+    {
+        if tokens > 0
+            && data
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            return Some(SseDelta::Usage(tokens));
+        }
+    }
+    let delta = data.pointer("/choices/0/delta/content")?;
+    if let Some(text) = delta.as_str() {
+        if !text.is_empty() {
+            return Some(SseDelta::Text(text.to_owned()));
+        }
+    }
+    None
+}
+
+fn prepare_chat_request(
     config: &AssistantConfig,
     api_key: &str,
     max_tokens: u32,
     web_search: bool,
+    stream: bool,
     messages: Vec<serde_json::Value>,
-) -> Result<(String, u64), String> {
+) -> Result<(String, serde_json::Value, Duration), String> {
     let base_url = config.ai_base_url.trim().trim_end_matches('/');
     if base_url.is_empty() || config.ai_model.trim().is_empty() {
         return Err("请填写 AI 接口地址和模型".to_owned());
@@ -1715,53 +1810,46 @@ pub async fn chat_completion(
     if api_key.trim().is_empty() && !local {
         return Err("请填写 AI API Key".to_owned());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(if max_tokens >= 2_000 {
-            // 动作 JSON、资讯整理等大输出比普通弹幕回复慢，避免尚未生成完就被 20 秒截断。
-            90
-        } else if web_search {
-            45
-        } else {
-            20
-        }))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let timeout = Duration::from_secs(if max_tokens >= 2_000 {
+        // 动作 JSON、资讯整理等大输出比普通弹幕回复慢，避免尚未生成完就被 20 秒截断。
+        90
+    } else if web_search {
+        45
+    } else {
+        25
+    });
     let mut body = serde_json::json!({
         "model": config.ai_model,
         "messages": messages,
-        "stream": false,
+        "stream": stream,
         "temperature": 0.7,
         "max_tokens": max_tokens.max(16)
     });
     if web_search && base_url.contains("deepseek") {
         body["tools"] = serde_json::json!([{ "type": "deepseek_web_search" }]);
-        // 联网工具目前仅 deepseek-flash（V4.1-Flash）支持；deepseek-chat 会退回记忆作答，
-        // 时效无保障，因此收集请求统一走 deepseek-flash（回复生成仍用配置模型）。
         body["model"] = serde_json::json!("deepseek-flash");
     }
-    let mut request = client
-        .post(format!("{base_url}/chat/completions"))
-        .json(&body);
-    if !api_key.trim().is_empty() {
-        request = request.bearer_auth(api_key.trim());
+    Ok((base_url.to_owned(), body, timeout))
+}
+
+fn clean_reply_text(raw: &str, max_reply_chars: usize) -> Result<String, String> {
+    let text = raw
+        .trim_matches(|character| matches!(character, '"' | '“' | '”' | '\'' | '「' | '」'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return Err("AI 返回内容为空".to_owned());
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("AI 请求失败：{error}"))?;
-    let status = response.status();
-    let data: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        return Err(format!(
-            "AI 服务返回 {status}：{}",
-            data.to_string().chars().take(180).collect::<String>()
-        ));
-    }
+    Ok(text.chars().take(max_reply_chars).collect())
+}
+
+fn extract_message_content(data: &serde_json::Value) -> String {
     let content = data
         .pointer("/choices/0/message/content")
         .cloned()
         .unwrap_or_default();
-    let raw = if let Some(text) = content.as_str() {
+    if let Some(text) = content.as_str() {
         text.to_owned()
     } else {
         content
@@ -1774,20 +1862,150 @@ pub async fn chat_completion(
                     .join("")
             })
             .unwrap_or_default()
-    };
-    let text = raw
-        .trim_matches(|character| matches!(character, '"' | '“' | '”' | '\'' | '「' | '」'))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
-        return Err("AI 返回内容为空".to_owned());
     }
-    let text: String = text.chars().take(config.max_reply_chars).collect();
+}
+
+/// OpenAI 兼容 chat/completions；正文按 config.max_reply_chars 截断。
+/// `web_search`：DeepSeek 官方接口在 tools 里声明 deepseek_web_search（服务端执行搜索并附引用），
+/// 其他接口忽略该参数。
+pub async fn chat_completion(
+    config: &AssistantConfig,
+    api_key: &str,
+    max_tokens: u32,
+    web_search: bool,
+    messages: Vec<serde_json::Value>,
+) -> Result<(String, u64), String> {
+    let (base_url, body, timeout) =
+        prepare_chat_request(config, api_key, max_tokens, web_search, false, messages)?;
+    let client = shared_http_client()?;
+    let mut request = client
+        .post(format!("{base_url}/chat/completions"))
+        .timeout(timeout)
+        .json(&body);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("AI 请求失败：{error}"))?;
+    let status = response.status();
+    let body_text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取 AI 响应失败：{error}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "AI 服务返回 {status}：{}",
+            body_text.chars().take(180).collect::<String>()
+        ));
+    }
+    let data: serde_json::Value =
+        serde_json::from_str(&body_text).map_err(|error| format!("AI 返回不是 JSON：{error}"))?;
+    let raw = extract_message_content(&data);
+    let text = clean_reply_text(&raw, config.max_reply_chars)?;
     let tokens = data
         .pointer("/usage/total_tokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_default();
+    Ok((text, tokens))
+}
+
+/// OpenAI 兼容 SSE 流式 chat/completions（遇到非 SSE JSON 响应自动兼容解析）。
+pub async fn chat_completion_stream<F>(
+    config: &AssistantConfig,
+    api_key: &str,
+    max_tokens: u32,
+    messages: Vec<serde_json::Value>,
+    mut on_partial: F,
+) -> Result<(String, u64), String>
+where
+    F: FnMut(&str),
+{
+    let (base_url, body, timeout) =
+        prepare_chat_request(config, api_key, max_tokens, false, true, messages)?;
+    let client = shared_http_client()?;
+    let mut request = client
+        .post(format!("{base_url}/chat/completions"))
+        .timeout(timeout)
+        .json(&body);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("AI 请求失败：{error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body_text = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("读取响应失败：{error}"));
+        return Err(format!(
+            "AI 服务返回 {status}：{}",
+            body_text.chars().take(180).collect::<String>()
+        ));
+    }
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"));
+    if !is_sse {
+        let body_text = response
+            .text()
+            .await
+            .map_err(|error| format!("读取 AI 响应失败：{error}"))?;
+        let data: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|error| format!("AI 返回不是 JSON：{error}"))?;
+        let raw = extract_message_content(&data);
+        let text = clean_reply_text(&raw, config.max_reply_chars)?;
+        on_partial(&text);
+        let tokens = data
+            .pointer("/usage/total_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        return Ok((text, tokens));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut accumulated = String::new();
+    let mut tokens: u64 = 0;
+    let mut done = false;
+    while !done {
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk.map_err(|error| format!("读取 AI 流式响应失败：{error}"))?;
+        raw_bytes.extend_from_slice(&chunk);
+        while let Some(newline_pos) = raw_bytes.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = raw_bytes.drain(..=newline_pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            match parse_sse_line(&line) {
+                Some(SseDelta::Text(delta)) => {
+                    accumulated.push_str(&delta);
+                    let preview: String =
+                        accumulated.chars().take(config.max_reply_chars).collect();
+                    on_partial(&preview);
+                }
+                Some(SseDelta::Usage(used)) => tokens = tokens.max(used),
+                Some(SseDelta::Done) => {
+                    done = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+    }
+    if !done && !raw_bytes.is_empty() {
+        let tail = String::from_utf8_lossy(&raw_bytes);
+        if let Some(SseDelta::Text(delta)) = parse_sse_line(&tail) {
+            accumulated.push_str(&delta);
+        }
+    }
+    let text = clean_reply_text(&accumulated, config.max_reply_chars)?;
     Ok((text, tokens))
 }
 
@@ -2476,5 +2694,29 @@ mod member_batch_tests {
         assert!(first.hits.is_empty());
         let flushed = engine.flush_member_batch(base + 5_000);
         assert_eq!(flushed.hits.len(), 1);
+    }
+
+    #[test]
+    fn regex_respects_ignore_case_and_sse_parses_deltas() {
+        let mut rule = AssistantRule {
+            match_mode: MatchMode::Regex,
+            ignore_case: true,
+            patterns: vec!["^hello\\s+world$".to_owned()],
+            ..AssistantRule::default()
+        };
+        assert!(text_matches(&rule, "HELLO  WORLD"));
+        rule.ignore_case = false;
+        assert!(!text_matches(&rule, "HELLO  WORLD"));
+
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#),
+            Some(SseDelta::Text("你好".to_owned()))
+        );
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[],"usage":{"total_tokens":42}}"#),
+            Some(SseDelta::Usage(42))
+        );
+        assert_eq!(parse_sse_line("data: [DONE]"), Some(SseDelta::Done));
+        assert_eq!(parse_sse_line(": keepalive"), None);
     }
 }

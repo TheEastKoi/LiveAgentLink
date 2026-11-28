@@ -40,6 +40,10 @@ pub const EMOTIONS: &[&str] = &[
     "moved",
     "surprised",
     "calm",
+    "shy",
+    "pout",
+    "apologetic",
+    "curious",
 ];
 
 /// AI 语义表演允许值（与前端 ActingChannel 解耦：AI 只输出语义）。
@@ -47,9 +51,12 @@ pub const GAZE_INTENTS: &[&str] = &["audience", "center", "left", "right", "up",
 pub const GESTURE_INTENTS: &[&str] = &[
     "none",
     "nod",
+    "doubleNod",
     "shake",
     "tiltLeft",
     "tiltRight",
+    "leanIn",
+    "excitedBounce",
     "lowerHead",
     "lookThinking",
 ];
@@ -101,6 +108,8 @@ pub trait InteractionIO: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
     /// 任务到达终态后的收尾（写回运行统计等）。
     fn on_task_finished(&self, task: &QueueTask);
+    /// 任务开始调用 LLM 生成前通知（用于触发倾听/思考预表现）。
+    fn on_generating_started(&self, _task: &QueueTask) {}
     /// 当前激活陪伴风格的 TTS 音色覆盖（None = 跟随全局设置）。
     fn tts_voice(&self) -> Option<String> {
         None
@@ -381,6 +390,10 @@ pub struct Interaction {
     dispatch_notify: Notify,
     /// bridge ticket id → taskId（公屏回执在 Rust 内映射回任务）。
     pending_tickets: Mutex<HashMap<String, String>>,
+    /// 等待音频开始播放（tts: started）后再下发的表演载荷（taskId -> (payload, enqueued_at_ms)）。
+    deferred_performances: Mutex<HashMap<String, (Value, i64)>>,
+    /// 已过滤后的本次任务实际表演（Avatar Started 时写入冷却仲裁）。
+    active_filtered_performance: Mutex<Option<(String, Performance)>>,
     /// 前端同步的演唱等阻塞状态（set_interaction_output_blocked 命令写入）。
     output_blocked: AtomicBool,
     /// 表演冷却仲裁。
@@ -400,6 +413,8 @@ impl Interaction {
             generation_notify: Notify::new(),
             dispatch_notify: Notify::new(),
             pending_tickets: Mutex::new(HashMap::new()),
+            deferred_performances: Mutex::new(HashMap::new()),
+            active_filtered_performance: Mutex::new(None),
             output_blocked: AtomicBool::new(false),
             arbiter: Mutex::new(PerformanceArbiter::default()),
         })
@@ -463,9 +478,31 @@ impl Interaction {
         status: OutputStatus,
         detail: String,
     ) -> Option<QueueTask> {
+        if output == OutputKind::Tts && status != OutputStatus::Pending {
+            let deferred = self
+                .deferred_performances
+                .lock()
+                .expect("deferred performances lock poisoned")
+                .remove(task_id);
+            if let Some((payload, _)) = deferred {
+                self.io.emit("assistant-performance", payload);
+            }
+        }
         if output == OutputKind::Avatar && status == OutputStatus::Started {
-            // 表演实际开演（前端回执）：记录冷却仲裁所需的名字与时间
-            if let Some(current) = self.queue.current_task() {
+            // 表演实际开演（前端回执）：优先记录冷却过滤后的真实表演，避免未播动作也算进冷却
+            let filtered = self
+                .active_filtered_performance
+                .lock()
+                .expect("filtered performance lock poisoned")
+                .take()
+                .filter(|(id, _)| id == task_id)
+                .map(|(_, perf)| perf);
+            if let Some(performance) = filtered {
+                self.arbiter
+                    .lock()
+                    .expect("performance arbiter lock poisoned")
+                    .note_played(&performance, now_ms());
+            } else if let Some(current) = self.queue.current_task() {
                 if current.task_id == task_id {
                     if let Some(performance) = &current.performance {
                         self.arbiter
@@ -480,6 +517,7 @@ impl Interaction {
             .queue
             .ack_output(task_id, output, status, detail, now_ms());
         if let Some(task) = &finished {
+            self.cleanup_task_tracking(&task.task_id);
             self.io.on_task_finished(task);
         }
         self.io
@@ -488,17 +526,47 @@ impl Interaction {
         finished
     }
 
+    fn cleanup_task_tracking(&self, task_id: &str) {
+        self.pending_tickets
+            .lock()
+            .expect("pending tickets lock poisoned")
+            .retain(|_, id| id != task_id);
+        self.deferred_performances
+            .lock()
+            .expect("deferred performances lock poisoned")
+            .remove(task_id);
+        let mut active = self
+            .active_filtered_performance
+            .lock()
+            .expect("filtered performance lock poisoned");
+        if active.as_ref().is_some_and(|(id, _)| id == task_id) {
+            *active = None;
+        }
+    }
+
     /// 归属校验：默认禁止显式 @；公共流水里其他观众的名字不得出现在正文。
-    /// 返回 Err 时按配置重试一次。
+    /// 忽略单字昵称与目标观众昵称的子串，避免常见汉字误伤重试。
     fn attribution_error(&self, task: &QueueTask, text: &str) -> Option<String> {
         if text.contains('@') {
             return Some("正文包含显式 @，归属校验失败".to_owned());
         }
         let others = self.io.other_audience_names(task);
         for name in others {
-            if !name.trim().is_empty() && text.contains(name.trim()) {
+            let trimmed = name.trim();
+            if trimmed.chars().count() < 2 {
+                continue;
+            }
+            let is_target_or_substring = task.targets.iter().any(|target| {
+                target.user_id == trimmed
+                    || target.nickname_snapshot == trimmed
+                    || target.nickname_snapshot.contains(trimmed)
+            });
+            if is_target_or_substring {
+                continue;
+            }
+            if text.contains(trimmed) {
                 return Some(format!(
-                    "正文点了公共流水中其他观众「{name}」，归属校验失败"
+                    "正文点了公共流水中其他观众「{trimmed}」，归属校验失败"
                 ));
             }
         }
@@ -524,6 +592,7 @@ impl Interaction {
                 self.kick_dispatch();
                 continue;
             }
+            self.io.on_generating_started(&task);
             let mut result: Result<GenerationOutput, String> = Err(String::new());
             for attempt in 0..2 {
                 let request = self.io.build_generation(&task);
@@ -595,6 +664,7 @@ impl Interaction {
             let now = now_ms();
             // 输出回执超时扫尾（每轮都跑，给未回执的路记超时失败）。
             if let Some(finished) = self.queue.sweep_output_timeouts(now) {
+                self.cleanup_task_tracking(&finished.task_id);
                 self.io.on_task_finished(&finished);
                 self.io
                     .emit("reply-queue-changed", json!({ "taskId": finished.task_id }));
@@ -618,26 +688,45 @@ impl Interaction {
                 // 无正文的任务不应到达就绪队列；防御性收尾，避免卡死分发者。
                 self.queue
                     .stop_current("就绪任务缺少正文".to_owned(), now_ms());
+                self.cleanup_task_tracking(&task.task_id);
                 self.io
                     .emit("reply-queue-changed", json!({ "taskId": task.task_id }));
                 continue;
             };
             self.begin_outputs(&task, &text);
-            // 等待当前任务所有输出收敛（回执驱动 + 500ms 轮询兜底）。
-            loop {
+            // 等待当前任务所有输出收敛（回执驱动 + 500ms 轮询兜底）；若 begin_outputs 已立即收尾则无需干等。
+            while self.queue.current_task_id().as_deref() == Some(task.task_id.as_str()) {
                 tokio::select! {
                     _ = self.dispatch_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
-                if let Some(finished) = self.queue.sweep_output_timeouts(now_ms()) {
+                let tick_now = now_ms();
+                // 兜底释放延迟的表演：若 TTS 超过 1.5s 未回调 started，不阻塞表情与口型表现
+                let expired = {
+                    let mut deferred = self
+                        .deferred_performances
+                        .lock()
+                        .expect("deferred performances lock poisoned");
+                    if deferred
+                        .get(&task.task_id)
+                        .is_some_and(|(_, at)| tick_now - *at >= 1500)
+                    {
+                        deferred.remove(&task.task_id).map(|(payload, _)| payload)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(payload) = expired {
+                    self.io.emit("assistant-performance", payload);
+                }
+                if let Some(finished) = self.queue.sweep_output_timeouts(tick_now) {
+                    self.cleanup_task_tracking(&finished.task_id);
                     self.io.on_task_finished(&finished);
                     self.io
                         .emit("reply-queue-changed", json!({ "taskId": finished.task_id }));
                 }
-                if self.queue.current_task_id().as_deref() != Some(task.task_id.as_str()) {
-                    break;
-                }
             }
+            self.cleanup_task_tracking(&task.task_id);
             self.io
                 .emit("reply-queue-changed", json!({ "taskId": task.task_id }));
         }
@@ -709,14 +798,16 @@ impl Interaction {
         {
             match record.output {
                 OutputKind::Public if record.status == OutputStatus::Pending => {
+                    let mut tickets = self
+                        .pending_tickets
+                        .lock()
+                        .expect("pending tickets lock poisoned");
                     match self.io.enqueue_public(task, text) {
                         Ok(ticket) => {
-                            self.pending_tickets
-                                .lock()
-                                .expect("pending tickets lock poisoned")
-                                .insert(ticket.clone(), task.task_id.clone());
+                            tickets.insert(ticket, task.task_id.clone());
                         }
                         Err(error) => {
+                            drop(tickets);
                             let finished = self.queue.ack_output(
                                 &task.task_id,
                                 OutputKind::Public,
@@ -747,15 +838,40 @@ impl Interaction {
                     );
                 }
                 OutputKind::Avatar if record.status == OutputStatus::Pending => {
-                    self.io.emit(
-                        "assistant-performance",
-                        json!({
-                            "taskId": task.task_id,
-                            "source": task.source,
-                            "sceneId": task.scene_id,
-                            "performance": performance_for_emit,
-                        }),
-                    );
+                    if let Some(filtered) = performance_for_emit.clone() {
+                        *self
+                            .active_filtered_performance
+                            .lock()
+                            .expect("filtered performance lock poisoned") =
+                            Some((task.task_id.clone(), filtered));
+                    }
+                    let perf_payload = json!({
+                        "taskId": task.task_id,
+                        "source": task.source,
+                        "sceneId": task.scene_id,
+                        "performance": performance_for_emit,
+                    });
+                    // 当 TTS 已启动发送但尚未回调 `started` 时，暂存表演到音频起播瞬间再下发，
+                    // 确保表情与动作跟声音对齐（无 TTS 或 TTS 已同步启动时立即下发）。
+                    let tts_still_pending =
+                        self.queue
+                            .snapshot(now_ms())
+                            .current
+                            .is_some_and(|current| {
+                                current.task_id == task.task_id
+                                    && current.outputs.iter().any(|item| {
+                                        item.output == OutputKind::Tts
+                                            && item.status == OutputStatus::Pending
+                                    })
+                            });
+                    if tts_still_pending {
+                        self.deferred_performances
+                            .lock()
+                            .expect("deferred performances lock poisoned")
+                            .insert(task.task_id.clone(), (perf_payload, now_ms()));
+                    } else {
+                        self.io.emit("assistant-performance", perf_payload);
+                    }
                 }
                 _ => {}
             }
@@ -1438,5 +1554,53 @@ mod tests {
             .beats
             .iter()
             .all(|b| BEAT_ACTIONS.contains(&b.action.as_str())));
+    }
+
+    #[test]
+    fn attribution_ignores_single_char_and_target_substrings() {
+        struct NamesIO(Vec<String>);
+        impl InteractionIO for NamesIO {
+            fn build_generation(&self, _task: &QueueTask) -> GenerationRequest {
+                unreachable!()
+            }
+            fn on_generation_adopted(&self, _task: &QueueTask, _text: &str) {}
+            fn other_audience_names(&self, _task: &QueueTask) -> Vec<String> {
+                self.0.clone()
+            }
+            fn validate_performance(&self, _task: &QueueTask, p: Performance) -> Performance {
+                p
+            }
+            fn assistant_enabled(&self) -> bool {
+                true
+            }
+            fn rehearsal(&self) -> bool {
+                false
+            }
+            fn output_blocked(&self) -> bool {
+                false
+            }
+            fn enqueue_public(&self, _task: &QueueTask, _text: &str) -> Result<String, String> {
+                unreachable!()
+            }
+            fn emit(&self, _event: &str, _payload: Value) {}
+            fn on_task_finished(&self, _task: &QueueTask) {}
+        }
+        let queue = Arc::new(ReplyQueue::default());
+        let io = Arc::new(NamesIO(vec![
+            "风".to_owned(),
+            "明哥".to_owned(),
+            "隔壁老王".to_owned(),
+        ]));
+        let interaction = Interaction::new(Arc::clone(&queue), io, Arc::new(FakeGenerator::new()));
+        let mut task = queue.enqueue(chat_task("u1"), base_now()).task;
+        task.targets[0].nickname_snapshot = "大明哥".to_owned();
+        // 单字“风”与目标“大明哥”的子串“明哥”均不应误判
+        assert!(interaction
+            .attribution_error(&task, "晚风很温柔呀，大明哥好")
+            .is_none());
+        // 真正的非目标多字观众名仍会被拦截
+        assert!(interaction
+            .attribution_error(&task, "谢谢隔壁老王")
+            .is_some());
     }
 }

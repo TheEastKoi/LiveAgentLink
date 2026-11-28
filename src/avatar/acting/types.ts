@@ -27,11 +27,31 @@ export type GazeIntent = "audience" | "center" | "left" | "right" | "up" | "down
 export type GestureIntent =
   | "none"
   | "nod"
+  | "doubleNod"
   | "shake"
   | "tiltLeft"
   | "tiltRight"
+  | "leanIn"
+  | "excitedBounce"
   | "lowerHead"
   | "lookThinking";
+
+/** 生成前预表现提示（掩盖 LLM+TTS 延迟） */
+export type ActingCueKind = "listening" | "thinking";
+
+/** 情绪固定集合 */
+export type ActingEmotion =
+  | "neutral"
+  | "gentle"
+  | "happy"
+  | "excited"
+  | "moved"
+  | "surprised"
+  | "calm"
+  | "shy"
+  | "pout"
+  | "apologetic"
+  | "curious";
 
 /** 节拍动作 */
 export type BeatAction = "nod" | "glanceLeft" | "glanceRight" | "blink" | "emphasize";
@@ -107,6 +127,10 @@ export interface ActingFrameInput {
   speech: "idle" | "speaking" | "singing";
   /** 0~1，仅当前 taskId 有效 */
   speechProgress?: number;
+  /** 实时张嘴幅度 0~1，驱动韵律微点头 */
+  mouthOpen?: number;
+  /** 实时多频段元音嘴型 -1~1 */
+  mouthForm?: number;
 }
 
 /** 通道目标值（归一化 -1~1 或 0~1，由参数层换算） */

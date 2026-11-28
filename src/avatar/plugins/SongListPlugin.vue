@@ -78,6 +78,11 @@ const lyricHint = computed(() => {
   return "准备播放…";
 });
 
+const maxRows = computed(() => {
+  const value = Number(props.config.maxRows);
+  return Number.isFinite(value) && value > 0 ? Math.min(20, Math.max(1, Math.round(value))) : 6;
+});
+const queueRows = computed(() => songFeed.queue.slice(0, maxRows.value));
 const nextSong = computed(() => songFeed.queue[0] ?? null);
 const showNext = (): boolean => props.config.showNext !== false;
 
@@ -131,12 +136,12 @@ onBeforeUnmount(() => {
       </div>
       <div class="psl-queue">
         <div class="psl-queue-head">待播</div>
-        <div v-for="(song, index) in songFeed.queue" :key="song.id" class="psl-row">
+        <div v-for="(song, index) in queueRows" :key="song.id" class="psl-row">
           <span class="psl-index">{{ index + 1 }}</span>
           <span class="psl-name">{{ song.title }}</span>
           <span class="psl-singer">{{ song.artist }}</span>
         </div>
-        <div v-if="!songFeed.queue.length" class="psl-queue-empty">暂无待播歌曲</div>
+        <div v-if="!queueRows.length" class="psl-queue-empty">暂无待播歌曲</div>
       </div>
       <div v-if="showNext() && nextSong" class="psl-next">
         下一首 · {{ nextSong.title }}<span v-if="nextSong.artist"> — {{ nextSong.artist }}</span>

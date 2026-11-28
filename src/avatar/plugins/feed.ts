@@ -2,6 +2,7 @@ import { inject, reactive, type InjectionKey } from "vue";
 import { emit } from "@tauri-apps/api/event";
 
 import { currentLinkage } from "../link";
+import { computeGiftTier } from "../behaviors/types";
 import { pluginContext } from "./context";
 
 /**
@@ -117,9 +118,15 @@ export interface GiftMapping {
  * 收到礼物时执行编排：遍历画布上所有已启用的「礼物互动」插件，
  * 命中礼物名（忽略大小写与首尾空格）的映射依次触发动作/表情。
  */
-export async function dispatchGiftChoreography(giftName: string): Promise<void> {
+export async function dispatchGiftChoreography(
+  giftName: string,
+  count = 1,
+  diamondCount = 0,
+): Promise<void> {
   const name = giftName.trim().toLowerCase();
   if (!name) return;
+  const tier = computeGiftTier(count, diamondCount);
+  void emit("avatar-mood-boost", { energy: tier.moodEnergy, valence: tier.moodEnergy });
   const decorations = currentLinkage().decorations;
   for (const decor of decorations) {
     if (decor.kind !== "plugin" || decor.pluginId !== "gift" || !decor.enabled) continue;
@@ -129,9 +136,12 @@ export async function dispatchGiftChoreography(giftName: string): Promise<void> 
       // 统一走插件出口：无文本只做表演，与触发器共用同一套限流与回落规则
       await pluginContext.perform(
         mapping.actionType === "motion"
-          ? { motion: mapping.action }
-          : { expression: mapping.action },
+          ? { motion: mapping.action, intensity: tier.tier === "large" ? 0.95 : 0.7 }
+          : { expression: mapping.action, intensity: tier.tier === "large" ? 0.95 : 0.7 },
       );
     }
+  }
+  if (tier.tier !== "small") {
+    await pluginContext.burst("confetti", tier.durationMs);
   }
 }

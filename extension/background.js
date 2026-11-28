@@ -20,17 +20,28 @@ async function forward(kind, payload, tab) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, sender) => {
-  if (!message || typeof message !== 'object') return;
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== 'object') return false;
   if (message.type === 'dy-frame') {
     void forward('frame', message, sender.tab);
+    return false;
   } else if (message.type === 'dy-page') {
     void forward('page', message, sender.tab);
+    return false;
   } else if (message.type === 'lal-resolve-room') {
-    return resolveRoom(message.query);
+    resolveRoom(message.query).then(
+      (res) => sendResponse(res),
+      (err) => sendResponse({ ok: false, error: String(err?.message || err) }),
+    );
+    return true;
   } else if (message.type === 'lal-bind-room') {
-    return bindRoom(message.query);
+    bindRoom(message.query).then(
+      (res) => sendResponse(res),
+      (err) => sendResponse({ ok: false, error: String(err?.message || err) }),
+    );
+    return true;
   }
+  return false;
 });
 
 async function deliver(command) {
@@ -50,8 +61,8 @@ async function deliver(command) {
       id: command.id,
       ok: Boolean(result?.ok),
       method: result?.method || '',
-      warning: result?.warning || '',
-      error: result?.error || '',
+      warning: result?.warning || null,
+      error: result?.error || null,
     }),
   });
 }
@@ -60,7 +71,9 @@ async function poll() {
   if (polling) return;
   polling = true;
   try {
-    const response = await request('/v1/commands');
+    const options =
+      typeof AbortSignal?.timeout === 'function' ? { signal: AbortSignal.timeout(25000) } : undefined;
+    const response = await request('/v1/commands', options);
     const command = await response.json();
     if (command) await deliver(command);
   } catch {

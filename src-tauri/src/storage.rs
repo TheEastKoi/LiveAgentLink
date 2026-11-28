@@ -21,6 +21,8 @@ impl Repository {
         let connection = Connection::open(path)?;
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS rules (
                  id TEXT PRIMARY KEY,
                  position INTEGER NOT NULL,
@@ -29,7 +31,14 @@ impl Repository {
              CREATE TABLE IF NOT EXISTS settings (
                  key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS audience_records (
+                 user_id TEXT PRIMARY KEY,
+                 nickname TEXT NOT NULL DEFAULT '',
+                 record_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_audience_updated ON audience_records(updated_at DESC);",
         )?;
         let repository = Self {
             connection: Mutex::new(connection),
@@ -129,6 +138,93 @@ impl Repository {
         Ok(())
     }
 
+    pub fn delete_json_setting(&self, key: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.lock()?
+            .execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// 读取全部规范化观众记录（user_id, record_json）
+    pub fn load_audience_records(
+        &self,
+    ) -> Result<Vec<(String, String)>, Box<dyn Error + Send + Sync>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT user_id, record_json FROM audience_records ORDER BY updated_at DESC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 单条观众记录写入（高并发事件下 O(1) 行更新，替代全量 JSON 覆写）
+    pub fn upsert_audience_record(
+        &self,
+        user_id: &str,
+        nickname: &str,
+        record_json: &str,
+        updated_at: i64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.lock()?.execute(
+            "INSERT OR REPLACE INTO audience_records (user_id, nickname, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, nickname, record_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// 单事务批量写入观众记录（用于旧版 JSON 迁移）
+    pub fn upsert_audience_batch(
+        &self,
+        rows: &[(String, String, String, i64)],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO audience_records (user_id, nickname, record_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (user_id, nickname, record_json, updated_at) in rows {
+                stmt.execute(params![user_id, nickname, record_json, updated_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 按主键批量删除观众记录，返回受影响行数
+    pub fn delete_audience_records(
+        &self,
+        user_ids: &[String],
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        if user_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let mut removed = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM audience_records WHERE user_id = ?1")?;
+            for id in user_ids {
+                removed += stmt.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn clear_audience_records(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.lock()?.execute("DELETE FROM audience_records", [])?;
+        Ok(())
+    }
+
     pub fn bridge_token(&self) -> Result<String, Box<dyn Error + Send + Sync>> {
         if let Some(value) = self.load_json_setting("bridge_token")? {
             if let Some(token) = value.as_str() {
@@ -179,5 +275,66 @@ impl Repository {
         self.connection
             .lock()
             .map_err(|error| format!("数据库锁不可用：{error}").into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "liveagentlink-{name}-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn audience_table_supports_upsert_batch_delete_and_clear() {
+        let path = temp_db("audience");
+        let repo = Repository::open(&path).expect("open repo");
+
+        repo.upsert_audience_record("u1", "小明", r#"{"userId":"u1"}"#, 100)
+            .expect("upsert 1");
+        repo.upsert_audience_batch(&[
+            (
+                "u2".to_owned(),
+                "小红".to_owned(),
+                r#"{"userId":"u2"}"#.to_owned(),
+                200,
+            ),
+            (
+                "u3".to_owned(),
+                "阿强".to_owned(),
+                r#"{"userId":"u3"}"#.to_owned(),
+                300,
+            ),
+        ])
+        .expect("batch");
+
+        let rows = repo.load_audience_records().expect("load");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].0, "u3", "按 updated_at 降序读取");
+
+        let removed = repo
+            .delete_audience_records(&["u1".to_owned(), "u3".to_owned()])
+            .expect("delete");
+        assert_eq!(removed, 2);
+        assert_eq!(
+            repo.load_audience_records()
+                .expect("load after delete")
+                .len(),
+            1
+        );
+
+        repo.clear_audience_records().expect("clear");
+        assert!(repo
+            .load_audience_records()
+            .expect("load after clear")
+            .is_empty());
+
+        drop(repo);
+        let _ = std::fs::remove_file(&path);
     }
 }

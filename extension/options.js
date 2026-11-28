@@ -38,7 +38,10 @@ document.querySelector('#save').addEventListener('click', async () => {
 document.querySelector('#test').addEventListener('click', async () => {
   status.textContent = '正在测试…';
   try {
-    const response = await fetch(`${address.value.trim().replace(/\/+$/, '')}/v1/health`);
+    const headers = {};
+    const tok = (token.value || '').trim();
+    if (tok) headers['x-live-agent-token'] = tok;
+    const response = await fetch(`${address.value.trim().replace(/\/+$/, '')}/v1/health`, { headers });
     const data = await response.json();
     status.textContent = response.ok ? `连接成功：${data.name} ${data.version}` : '连接失败';
   } catch (error) {
@@ -93,6 +96,7 @@ chrome.tabs.query({ url: 'https://live.douyin.com/*' }).then((tabs) => {
 
 document.querySelector('#bind').addEventListener('click', async () => {
   const query = roomQuery.value.trim();
+  roomResult.onclick = null;
   roomResult.style.display = 'block';
   roomResult.textContent = query ? '正在解析直播间并发送给软件…' : '正在取当前直播间标签页…';
   try {
@@ -107,8 +111,19 @@ document.querySelector('#bind').addEventListener('click', async () => {
       `<span style="color:#1a9e63">链接成功：软件绑定已更新为</span><br>` +
       `<span class="rid">${result.webRid || result.roomId}</span><br>` +
       `<span style="color:#8993a8;font-size:11px">${realNote}${result.tabState || ''}，弹幕即将流入软件</span>`;
-    // 先把「链接成功」留在弹窗里看一眼，再打开标签页（标签页一激活弹窗就会关闭）
-    window.setTimeout(() => {
+    // 先检查是否已存在该直播间标签页，存在则聚焦而不重复打开新页签
+    window.setTimeout(async () => {
+      try {
+        const existing = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
+        const targetId = result.webRid || result.roomId;
+        const match = existing.find((tab) => tab.url && (tab.url === result.roomUrl || (targetId && tab.url.includes(targetId))));
+        if (match?.id) {
+          await chrome.tabs.update(match.id, { active: true });
+          return;
+        }
+      } catch {
+        // 查询标签页失败时回落打开新标签页
+      }
       void chrome.tabs.create({ url: result.roomUrl, active: true });
     }, 1600);
   } catch (error) {
@@ -117,6 +132,7 @@ document.querySelector('#bind').addEventListener('click', async () => {
 });
 
 document.querySelector('#resolve').addEventListener('click', async () => {
+  roomResult.onclick = null;
   const query = roomQuery.value.trim();
   if (!query) {
     roomResult.style.display = 'block';

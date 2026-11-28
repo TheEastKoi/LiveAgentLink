@@ -5,14 +5,15 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { startAvatarBurst, startAvatarEffect } from "./effects";
 import { pluginStageComponent } from "./plugins/registry";
 import { providePluginContext } from "./plugins/context";
-import { stemOf } from "./link";
+import { normalizeLinkage, stemOf } from "./link";
 import { api } from "../api";
 import type { AvatarDecoration, ModelView } from "./link";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import type { AvatarLive2DModel } from "./live2d";
 import { AvatarPlayback } from "./playback";
+import type { MouthFrame } from "../speech";
 import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
-import type { ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
+import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
 
 /**
  * 装扮预览画布：按皮套窗口相同的图层栈等比渲染（含真实 Live2D 角色），并支持拖拽编辑。
@@ -39,8 +40,8 @@ const emit = defineEmits<{
 }>();
 
 const host = ref<HTMLElement>();
-/** 预览内运行的动效：图层 id → 停止函数 */
-const effectRuns = new Map<string, () => void>();
+/** 预览内运行的动效：图层 id → { effect, stop } */
+const effectRuns = new Map<string, { effect: string; stop: () => void }>();
 /** 行为插件的一次性粒子爆发：临时画布，播完即停 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
@@ -54,9 +55,19 @@ const actingController = new AvatarActingController(actingSettings);
 // 与皮套窗口共用同一个插件出口，预览与直播表演走同一条路径
 providePluginContext();
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
+let singingAt = 0;
+let liveActingSettingsReceived = false;
+let disposed = false;
+
+function syncBuiltinIdle(model: AvatarLive2DModel | null, settings: ActingSettings): void {
+  if (!model) return;
+  model.enableBreath = !settings.idleLifeEnabled && !settings.enabled;
+  model.enableEyeblink = !settings.idleLifeEnabled;
+}
 /** TTS 口型：与皮套窗口同一套事件与平滑曲线，250ms 未更新自动失效 */
 let mouthValue = 0;
 let ttsMouthValue = 0;
+let ttsMouthForm = 0;
 let ttsMouthAt = 0;
 /** 演唱口型：400ms 未更新自动失效 */
 let singMouthValue = 0;
@@ -68,7 +79,7 @@ let unlistenFns: UnlistenFn[] = [];
 const guides = ref({ show: false, v: false, h: false });
 
 function stopEffect(id: string): void {
-  effectRuns.get(id)?.();
+  effectRuns.get(id)?.stop();
   effectRuns.delete(id);
 }
 
@@ -149,74 +160,86 @@ const playback = new AvatarPlayback(() => l2d);
 
 async function bindPreviewEvents(): Promise<void> {
   const { listen } = await import("@tauri-apps/api/event");
-  unlistenExpression = await listen<{ name: string; autoRevert: boolean; taskId?: string }>(
-    "avatar-expression",
-    (event) => {
-      playback.applyExpression(event.payload.name, event.payload.autoRevert);
-    },
-  );
-  unlistenMotion = await listen<string | { group: string; taskId?: string }>("avatar-motion", (event) => {
-    const group = typeof event.payload === "string" ? event.payload : event.payload.group;
-    if (group) void playback.applyMotion(group);
-  });
-  unlistenFns.push(
-    await listen<ActingSettings>("avatar-acting-settings", (event) => {
+  if (disposed) return;
+  const [
+    exprUnlisten,
+    motionUnlisten,
+    ...rest
+  ] = await Promise.all([
+    listen<{ name: string; autoRevert: boolean; taskId?: string }>(
+      "avatar-expression",
+      (event) => {
+        playback.applyExpression(event.payload.name, event.payload.autoRevert);
+      },
+    ),
+    listen<string | { group: string; taskId?: string }>("avatar-motion", (event) => {
+      const group = typeof event.payload === "string" ? event.payload : event.payload.group;
+      if (group) void playback.applyMotion(group);
+    }),
+    listen<ActingSettings>("avatar-acting-settings", (event) => {
+      liveActingSettingsReceived = true;
       actingSettings = event.payload;
       actingController.updateSettings(event.payload);
+      syncBuiltinIdle(l2d, event.payload);
     }),
-  );
-  unlistenFns.push(
-    await listen<Record<string, string>>("avatar-acting-bindings", (event) => {
+    listen<Record<string, string>>("avatar-acting-bindings", (event) => {
       actingController.applyBindings(event.payload);
     }),
-  );
-  unlistenFns.push(
-    await listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
+    listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
       const { plan, emotion, intensity } = event.payload;
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
     }),
-  );
-  unlistenFns.push(
-    await listen<{ taskId: string; acting: ActingPlan }>("avatar-acting-plan", (event) => {
-      const { taskId, acting } = event.payload;
-      actingController.applyPlan(taskId, acting, "neutral", 0.6);
+    listen<{ taskId: string; acting: ActingPlan; emotion?: string; intensity?: number }>("avatar-acting-plan", (event) => {
+      const { taskId, acting, emotion, intensity } = event.payload;
+      actingController.applyPlan(taskId, acting, emotion || "neutral", intensity ?? 0.6);
     }),
-  );
-  unlistenFns.push(
-    await listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
+    listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
       actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
     }),
-  );
-  unlistenFns.push(
-    await listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
+    listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
       actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
     }),
-  );
-  unlistenFns.push(
-    await listen<boolean>("avatar-speaking", (event) => {
+    listen<boolean>("avatar-speaking", (event) => {
       speakingNow = event.payload;
       actingSpeechState = event.payload ? "speaking" : "idle";
     }),
-  );
-  unlistenFns.push(
-    await listen<number>("avatar-sing-mouth", (event) => {
+    listen<number>("avatar-sing-mouth", (event) => {
       singMouthValue = Math.min(1, Math.max(0, event.payload));
       singMouthAt = performance.now();
       actingSpeechState = "singing";
+      singingAt = performance.now();
     }),
-  );
-  unlistenFns.push(
-    await listen<number>("avatar-tts-mouth", (event) => {
-      ttsMouthValue = Math.min(1, Math.max(0, event.payload));
+    listen<number | MouthFrame>("avatar-tts-mouth", (event) => {
+      const open = typeof event.payload === "number" ? event.payload : event.payload?.open ?? 0;
+      const form = typeof event.payload === "number" ? 0 : event.payload?.form ?? 0;
+      ttsMouthValue = Math.min(1, Math.max(0, open));
+      ttsMouthForm = Math.min(1, Math.max(-1, form));
       ttsMouthAt = performance.now();
-      if (actingSpeechState !== "singing") actingSpeechState = "speaking";
+      if (ttsMouthValue > 0.01 && actingSpeechState !== "singing") {
+        actingSpeechState = "speaking";
+      }
     }),
-  );
-  unlistenFns.push(
-    await listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
+    listen<{ kind: ActingCueKind }>("avatar-acting-cue", (event) => {
+      if (event.payload?.kind) actingController.applyCue(event.payload.kind);
+    }),
+    listen<{ energy: number; valence?: number }>("avatar-mood-boost", (event) => {
+      if (event.payload && Number.isFinite(event.payload.energy)) {
+        actingController.boostMood(event.payload.energy, event.payload.valence ?? 0);
+      }
+    }),
+    listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
       playBurst(event.payload.effect, event.payload.durationMs);
     }),
-  );
+  ]);
+  if (disposed) {
+    exprUnlisten();
+    motionUnlisten();
+    rest.forEach((u) => u());
+    return;
+  }
+  unlistenExpression = exprUnlisten;
+  unlistenMotion = motionUnlisten;
+  unlistenFns = rest;
 }
 
 function destroyModel(): void {
@@ -357,42 +380,58 @@ async function loadModel(): Promise<void> {
     const bindings = await api.getActingBindings(info.id).catch(() => ({}));
     if (token !== loadToken) {
       next.destroy();
+      canvas.remove();
+      if (modelCanvas === canvas) modelCanvas = null;
       return;
+    }
+    if (!liveActingSettingsReceived && state.linkage) {
+      actingSettings = normalizeLinkage(state.linkage, { preserveScene: true }).acting;
     }
     actingController.rebuildProfile(info.id, next, bindings);
     actingController.updateSettings(actingSettings);
-    const cubismModel = next.model;
-    if (cubismModel) {
+    syncBuiltinIdle(next, actingSettings);
+    let injecting = false;
+    const runActingAndMouth = (): void => {
+      if (injecting) return;
+      const now = performance.now();
+      if (actingSpeechState === "singing" && now - singingAt > 400) {
+        actingSpeechState = speakingNow ? "speaking" : "idle";
+      }
+      injecting = true;
+      try {
+        const hasFreshMouth = now - ttsMouthAt < 250;
+        actingController.update({
+          nowMs: now,
+          speech: actingSpeechState,
+          mouthOpen: actingSpeechState === "singing" ? singMouthValue : hasFreshMouth ? ttsMouthValue : 0,
+          mouthForm: hasFreshMouth ? ttsMouthForm : undefined,
+        });
+        driveMouth(next);
+      } finally {
+        injecting = false;
+      }
+    };
+    // 在 motion/expression 之后、physics.evaluate 之前注入，使物理演算响应拟人动作
+    if (next.physics) {
+      const basePhysicsEvaluate = next.physics.evaluate.bind(next.physics);
+      next.physics.evaluate = (model, deltaTimeSeconds) => {
+        runActingAndMouth();
+        basePhysicsEvaluate(model, deltaTimeSeconds);
+      };
+    } else if (next.model) {
+      const cubismModel = next.model;
       const baseModelUpdate = cubismModel.update.bind(cubismModel);
-      // 防重入：上游 setParameter() 内部会再调 model.update()，避免递归爆栈
-      let injecting = false;
       cubismModel.update = () => {
-        if (injecting) {
-          baseModelUpdate();
-          return;
-        }
-        injecting = true;
-        try {
-          actingController.update({
-            nowMs: performance.now(),
-            speech: actingSpeechState,
-          });
-        } finally {
-          injecting = false;
-        }
+        runActingAndMouth();
         baseModelUpdate();
       };
     }
-    const baseUpdate = next.update.bind(next);
-    next.update = () => {
-      driveMouth(next);
-      baseUpdate();
-    };
     live2d.limitFrameRate(next, 30);
     l2d = next;
     if (!stageVisible) live2d.setAnimating(next, false);
     modelAspectValue.value = live2d.modelAspect(next);
     fitModel();
+    resetHotkeyParams(next);
     // 待机动作（与皮套窗口一致，存在才播）
     const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
     if (idle) await next.startMotion(stemOf(idle), 0, 1);
@@ -424,7 +463,22 @@ watch(
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-/** ---------- 拖拽编辑 ---------- */
+function resetHotkeyParams(model: AvatarLive2DModel): void {
+  const core = model.model as unknown as {
+    getModel?: () => { parameters?: { ids?: ArrayLike<string>; minimumValues?: ArrayLike<number>; count?: number } };
+  };
+  const params = core.getModel?.().parameters;
+  if (!params?.ids) return;
+  const count = params.count ?? params.ids.length;
+  for (let i = 0; i < count; i += 1) {
+    const id = params.ids[i];
+    if (/^key\d*$/i.test(id)) {
+      model.setParameter(id, params.minimumValues?.[i] ?? 0);
+    }
+  }
+}
+
+/** ---------- 拖拽编辑（DPI 无关：用 clientX/clientY 增量计算） ---------- */
 
 type DragMode = "move" | "resize" | "model-move" | "model-scale";
 
@@ -435,6 +489,7 @@ let startTop = 0;
 let startWidth = 0;
 let startHeight = 0;
 let startFontSize = 8;
+let startPointerX = 0;
 let startPointerY = 0;
 let startScale = 100;
 
@@ -453,22 +508,19 @@ function beginDecorDrag(event: PointerEvent, decor: AvatarDecoration, mode: Drag
   startWidth = decor.width;
   startHeight = decor.height;
   startFontSize = decor.fontSize;
+  startPointerX = event.clientX;
   startPointerY = event.clientY;
-  dragAccum.x = 0;
-  dragAccum.y = 0;
-  dragAccum.w = 0;
-  dragAccum.h = 0;
 }
 
 function onDecorPointerMove(event: PointerEvent): void {
   if (!dragMode || !dragDecor || !host.value) return;
   const rect = host.value.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const dx = ((event.movementX || 0) / rect.width) * 100;
-  const dy = ((event.movementY || 0) / rect.height) * 100;
+  const dx = ((event.clientX - startPointerX) / rect.width) * 100;
+  const dy = ((event.clientY - startPointerY) / rect.height) * 100;
   if (dragMode === "move") {
-    let nx = clamp(startLeft + cumulative("x", dx), 0, 100);
-    let ny = clamp(startTop + cumulative("y", dy), 0, 100);
+    let nx = clamp(startLeft + dx, 0, 100);
+    let ny = clamp(startTop + dy, 0, 100);
     if (dragDecor.kind === "text") {
       // 文字自适应宽度，不参与中心吸附
       guides.value = { show: true, v: false, h: false };
@@ -489,27 +541,15 @@ function onDecorPointerMove(event: PointerEvent): void {
       40,
     );
   } else if (dragMode === "resize") {
-    dragDecor.width = clamp(startWidth + cumulative("w", dx), 1, 100);
-    dragDecor.height = clamp(startHeight + cumulative("h", dy), 1, 100);
+    dragDecor.width = clamp(startWidth + dx, 1, 100);
+    dragDecor.height = clamp(startHeight + dy, 1, 100);
   }
   emit("changed");
-}
-
-/** 累计位移：movementX/Y 每次事件只给增量，这里按拖动会话累计 */
-const dragAccum = { x: 0, y: 0, w: 0, h: 0 };
-
-function cumulative(key: "x" | "y" | "w" | "h", delta: number): number {
-  dragAccum[key] += delta;
-  return dragAccum[key];
 }
 
 function endDecorDrag(): void {
   dragMode = null;
   dragDecor = null;
-  dragAccum.x = 0;
-  dragAccum.y = 0;
-  dragAccum.w = 0;
-  dragAccum.h = 0;
   guides.value = { show: false, v: false, h: false };
 }
 
@@ -525,9 +565,8 @@ function beginModelDrag(event: PointerEvent, mode: DragMode): void {
   startLeft = view.x;
   startTop = view.y;
   startScale = view.scale;
+  startPointerX = event.clientX;
   startPointerY = event.clientY;
-  dragAccum.x = 0;
-  dragAccum.y = 0;
 }
 
 function onModelPointerMove(event: PointerEvent): void {
@@ -536,10 +575,10 @@ function onModelPointerMove(event: PointerEvent): void {
   if (!view) return; // 等 init-model 响应后再生效
   const rect = host.value.getBoundingClientRect();
   if (dragMode === "model-move") {
-    const moveX = ((event.movementX || 0) / rect.width) * 100;
-    const moveY = ((event.movementY || 0) / rect.height) * 100;
-    let nx = clamp(startLeft + cumulative("x", moveX), 0, 100);
-    let ny = clamp(startTop + cumulative("y", moveY), -100, 100);
+    const moveX = ((event.clientX - startPointerX) / rect.width) * 100;
+    const moveY = ((event.clientY - startPointerY) / rect.height) * 100;
+    let nx = clamp(startLeft + moveX, 0, 100);
+    let ny = clamp(startTop + moveY, -100, 100);
     // 角色吸附：水平 50 = 水平居中；垂直偏移 0 = 垂直居中
     const snapV = Math.abs(nx - 50) < 2;
     const snapH = Math.abs(ny) < 2;
@@ -558,8 +597,6 @@ function onModelPointerMove(event: PointerEvent): void {
 
 function endModelDrag(): void {
   dragMode = null;
-  dragAccum.x = 0;
-  dragAccum.y = 0;
   guides.value = { show: false, v: false, h: false };
 }
 
@@ -574,16 +611,25 @@ async function syncEffects(): Promise<void> {
   await nextTick();
   const root = host.value;
   if (!root) return;
-  for (const [id] of effectRuns) {
+  for (const [id, run] of effectRuns) {
     const decor = shownDecorations.value.find((item) => item.id === id);
-    if (!decor || decor.kind !== "effect" || !decor.enabled) stopEffect(id);
+    if (!decor || decor.kind !== "effect" || !decor.enabled || decor.effect !== run.effect) {
+      stopEffect(id);
+    }
   }
   for (const decor of shownDecorations.value) {
     if (decor.kind !== "effect" || !decor.enabled || effectRuns.has(decor.id)) continue;
     const canvas = root.querySelector<HTMLCanvasElement>(
       `canvas[data-decor-id="${decor.id}"]`,
     );
-    if (canvas) effectRuns.set(decor.id, startAvatarEffect(canvas, decor.effect, () => decor.effectScale ?? 1));
+    if (canvas) {
+      const stop = startAvatarEffect(
+        canvas,
+        decor.effect,
+        () => shownDecorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1,
+      );
+      effectRuns.set(decor.id, { effect: decor.effect, stop });
+    }
   }
 }
 
@@ -614,7 +660,19 @@ onMounted(() => {
   void bindPreviewEvents();
 });
 
+watch(
+  () => props.modelState?.linkage,
+  (linkage) => {
+    if (!liveActingSettingsReceived && linkage) {
+      actingSettings = normalizeLinkage(linkage, { preserveScene: true }).acting;
+      actingController.updateSettings(actingSettings);
+      syncBuiltinIdle(l2d, actingSettings);
+    }
+  },
+);
+
 onBeforeUnmount(() => {
+  disposed = true;
   resizeObserver?.disconnect();
   resizeObserver = null;
   visibilityObserver?.disconnect();
@@ -627,7 +685,7 @@ onBeforeUnmount(() => {
   unlistenMotion = null;
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
-  for (const stop of effectRuns.values()) stop();
+  for (const run of effectRuns.values()) run.stop();
   effectRuns.clear();
   stopBurst?.();
   stopBurst = null;

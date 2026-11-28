@@ -310,6 +310,9 @@ export function renderNow(model: AvatarLive2DModel): void {
 
 /** 暂停/恢复渲染循环（窗口隐藏、预览不可见时用，避免后台空烧 CPU） */
 export function setAnimating(model: AvatarLive2DModel, animating: boolean): void {
+  if (animating) {
+    model.lastFrame = performance.now();
+  }
   model.setAnimationActive(animating);
 }
 

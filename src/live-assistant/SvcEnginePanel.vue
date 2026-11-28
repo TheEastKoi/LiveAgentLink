@@ -3,7 +3,7 @@ import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
 
 import { api } from "../api";
-import { assistantConfig } from "./config-store";
+import { assistantConfig, flushAssistantConfig } from "./config-store";
 
 const checking = ref(false);
 const speakers = ref<string[]>([]);
@@ -31,6 +31,7 @@ const svcPitch = computed({
 async function checkEngine(): Promise<void> {
   checking.value = true;
   try {
+    await flushAssistantConfig();
     const result = await api.checkSingEngine();
     speakers.value = result.speakers;
     ElMessage.success(

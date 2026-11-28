@@ -310,8 +310,8 @@ impl QueueTask {
 
     fn outputs_terminal(&self) -> bool {
         let expected: Vec<OutputKind> = self.active_output_kinds();
-        !expected.is_empty()
-            && expected.iter().all(|kind| {
+        expected.is_empty()
+            || expected.iter().all(|kind| {
                 self.outputs
                     .iter()
                     .find(|record| record.output == *kind)
@@ -563,6 +563,18 @@ impl ReplyQueue {
         if !task.status.is_terminal() {
             return;
         }
+        let finished_at = task.finished_at.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default()
+        });
+        let today = day_key(finished_at);
+        if inner.day_key != today {
+            inner.day_key = today;
+            inner.today_completed = 0;
+            inner.today_dropped = 0;
+        }
         match task.status {
             TaskStatus::Completed => inner.today_completed += 1,
             TaskStatus::Dropped => inner.today_dropped += 1,
@@ -570,12 +582,7 @@ impl ReplyQueue {
         }
         let (kind, line) = Self::terminal_log_line(&task);
         inner.log.push_front(QueueLogEntry {
-            at: task.finished_at.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or_default()
-            }),
+            at: finished_at,
             kind: kind.to_owned(),
             line,
         });
@@ -660,6 +667,16 @@ impl ReplyQueue {
 
     /// 入队判定：返回新任务终态快照与被挤掉的旧任务（均为终态）。
     pub fn enqueue(&self, new: NewTask, now: i64) -> EnqueueOutcome {
+        self.enqueue_with_performance(new, None, now)
+    }
+
+    /// 入队判定（可选附带预设表演）：在同一队列锁内原子写入 performance，避免 dispatch 抢跑。
+    pub fn enqueue_with_performance(
+        &self,
+        new: NewTask,
+        performance: Option<Performance>,
+        now: i64,
+    ) -> EnqueueOutcome {
         let settings = self.settings();
         let mut inner = self.lock();
         let mut displaced: Vec<QueueTask> = Vec::new();
@@ -691,7 +708,7 @@ impl ReplyQueue {
             dispatch_context: new.dispatch_context,
             generation_context: new.generation_context,
             text: new.text,
-            performance: None,
+            performance,
             status: if has_text {
                 TaskStatus::Ready
             } else {
@@ -1257,21 +1274,6 @@ impl ReplyQueue {
     /// 当前任务快照（表演仲裁按 taskId 核对表演归属）。
     pub fn current_task(&self) -> Option<QueueTask> {
         self.lock().current.clone()
-    }
-
-    /// 回填任务表演（主播手动选择的表情/动作；任务必须仍在等待列表）。
-    pub fn set_task_performance(
-        &self,
-        task_id: &str,
-        performance: Performance,
-    ) -> Option<QueueTask> {
-        let mut inner = self.lock();
-        let task = inner
-            .waiting
-            .iter_mut()
-            .find(|task| task.task_id == task_id)?;
-        task.performance = Some(performance);
-        Some(task.clone())
     }
 
     /// 清空等待队列（不含当前任务）。
@@ -2276,5 +2278,32 @@ mod tests {
         fn accepted_status_queued(&self) -> bool {
             self.status == TaskStatus::Queued
         }
+    }
+
+    #[test]
+    fn today_counters_increment_and_empty_policy_is_terminal() {
+        let queue = ReplyQueue::default();
+        let mut task = ready_host("无输出");
+        task.output_policy = OutputPolicy {
+            public_screen: false,
+            subtitle: false,
+            tts: false,
+            avatar: false,
+        };
+        let accepted = queue.enqueue(task, BASE);
+        assert!(accepted.accepted);
+        let claimed = queue.claim_next_ready(BASE + 1).expect("claimed");
+        let finished = queue
+            .begin_dispatch(&claimed.task_id, Vec::new(), BASE + 2)
+            .expect("empty output policy must finalize immediately");
+        assert_eq!(finished.status, TaskStatus::Completed);
+
+        let drop_task = ready_host("停播丢弃");
+        let _ = queue.enqueue(drop_task, BASE + 3);
+        queue.mark_live_ended(BASE + 4);
+
+        let snap = queue.snapshot(BASE + 5);
+        assert_eq!(snap.today_completed, 1);
+        assert_eq!(snap.today_dropped, 1);
     }
 }

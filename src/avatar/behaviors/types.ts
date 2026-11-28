@@ -71,12 +71,34 @@ export interface BehaviorEvent {
   /** gift / keyword(弹幕) / enter / follow */
   kind: Exclude<TriggerKind, "timer">;
   giftName?: string;
+  /** 礼物数量与价值，用于分级爆发强度与氛围增益 */
+  count?: number;
+  diamondCount?: number;
   text?: string;
   /** 点歌等需要观众身份的步骤用 */
   userName?: string;
   userId?: string;
-  /** 用来做去重的稳定标识（平台事件 id；缺省时按内容哈希） */
+  /** 用来做去重的稳定标识（平台事件 id；缺省时按内容哈希并带 TTL） */
   eventId?: string;
+}
+
+export type GiftTier = "small" | "medium" | "large";
+
+export function computeGiftTier(count = 1, diamondCount = 0): {
+  tier: GiftTier;
+  burstScale: number;
+  durationMs: number;
+  moodEnergy: number;
+} {
+  const safeCount = Math.max(1, Number.isFinite(count) ? count : 1);
+  const score = Math.max(safeCount, Number.isFinite(diamondCount) ? diamondCount : 0);
+  if (score >= 100 || safeCount >= 10) {
+    return { tier: "large", burstScale: 1.6, durationMs: 4200, moodEnergy: 0.35 };
+  }
+  if (score >= 10 || safeCount >= 3) {
+    return { tier: "medium", burstScale: 1.25, durationMs: 3000, moodEnergy: 0.18 };
+  }
+  return { tier: "small", burstScale: 1, durationMs: 2200, moodEnergy: 0.08 };
 }
 
 /** 步骤执行时可用的上下文（消息原文、观众身份） */

@@ -7,6 +7,7 @@ import { api } from "../api";
 import { VOICES } from "../voices";
 import { SpeechQueue } from "../speech";
 import {
+  currentLinkage,
   handleAssistantPerformance,
   initPerformanceAckLoop,
   loadLive2dState,
@@ -37,7 +38,8 @@ import {
   type TopicConfig,
 } from "./types";
 import { defaultRule, downloadText, fmtClock, fmtNumber, normalizeRoomUrl, splitLines, toCsv, uid } from "./utils";
-import { assistantConfig } from "./config-store";
+import { assistantConfig, registerConfigFlusher } from "./config-store";
+import type { AppSettings } from "../types";
 
 const props = defineProps<{ globalEnabled: boolean; rehearsal: boolean }>();
 const emit = defineEmits<{
@@ -87,16 +89,24 @@ function selectCompanionStyle(key: string): void {
 function resetPersonaPrompt(): void {
   personaDraft.value = DEFAULT_PERSONAS[config.companionStyle] ?? DEFAULT_PERSONAS.balanced;
 }
-/** 当前风格的开场白/口头禅（每行一条） */
-const catchphraseDraft = computed<string>({
-  get: () => (config.personaCatchphrases[config.companionStyle] ?? []).join("\n"),
-  set: (value: string) => {
-    config.personaCatchphrases = {
-      ...config.personaCatchphrases,
-      [config.companionStyle]: splitLines(value),
-    };
+/** 当前风格的开场白/口头禅（每行一条，保留编辑态尾随换行避免输入被打断） */
+const catchphraseDraft = ref((config.personaCatchphrases[config.companionStyle] ?? []).join("\n"));
+watch(
+  () => [config.companionStyle, config.personaCatchphrases[config.companionStyle]] as const,
+  ([, lines]) => {
+    const joined = (lines ?? []).join("\n");
+    if (splitLines(catchphraseDraft.value).join("\n") !== joined) {
+      catchphraseDraft.value = joined;
+    }
   },
-});
+);
+function onCatchphraseInput(value: string): void {
+  catchphraseDraft.value = value;
+  config.personaCatchphrases = {
+    ...config.personaCatchphrases,
+    [config.companionStyle]: splitLines(value),
+  };
+}
 /** 当前风格的回复字数上限（0 = 跟随全局） */
 const styleMaxChars = computed<number>({
   get: () => config.personaMaxChars[config.companionStyle] ?? 0,
@@ -177,14 +187,19 @@ function removeNewsTopic(topicId: string): void {
 }
 const newsSettingsDialog = ref(false);
 const warmupSettingsDialog = ref(false);
+const topicKeywordDrafts = ref<Record<string, string>>({});
 function topicKeywords(topic: TopicConfig): string {
-  return topic.keywords.join("，");
+  return topicKeywordDrafts.value[topic.id] ?? topic.keywords.join("，");
 }
 function setTopicKeywords(topic: TopicConfig, value: string): void {
+  topicKeywordDrafts.value[topic.id] = value;
   topic.keywords = value
     .split(/[,，、\s]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+}
+function commitTopicKeywords(topic: TopicConfig): void {
+  delete topicKeywordDrafts.value[topic.id];
 }
 function fmtNewsTime(ts: number): string {
   return ts ? new Date(ts).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
@@ -227,10 +242,14 @@ function onAudienceSelectionChange(rows: AudienceRecord[]): void {
 }
 async function removeAudienceRows(rows: AudienceRecord[]): Promise<void> {
   if (!rows.length) return;
-  await ElMessageBox.confirm(`确定删除这 ${rows.length} 位观众的亲密度数据吗？`, "删除观众数据", {
-    type: "warning",
-    confirmButtonText: "删除",
-  });
+  try {
+    await ElMessageBox.confirm(`确定删除这 ${rows.length} 位观众的亲密度数据吗？`, "删除观众数据", {
+      type: "warning",
+      confirmButtonText: "删除",
+    });
+  } catch {
+    return;
+  }
   try {
     const removed = await api.removeAudience(rows.map((row) => row.userId));
     ElMessage.success(`已删除 ${removed} 位观众`);
@@ -241,10 +260,14 @@ async function removeAudienceRows(rows: AudienceRecord[]): Promise<void> {
   }
 }
 async function clearAudienceData(): Promise<void> {
-  await ElMessageBox.confirm("确定清空全部观众数据吗？该操作不可恢复。", "清空观众数据", {
-    type: "warning",
-    confirmButtonText: "全部删除",
-  });
+  try {
+    await ElMessageBox.confirm("确定清空全部观众数据吗？该操作不可恢复。", "清空观众数据", {
+      type: "warning",
+      confirmButtonText: "全部删除",
+    });
+  } catch {
+    return;
+  }
   try {
     await api.clearAudience();
     ElMessage.success("已清空全部观众数据");
@@ -427,8 +450,9 @@ const speechQueue = new SpeechQueue({
       void avatarSpeechEnded();
     }
   },
-  onMouth: (value) => {
-    void emitTauri("avatar-tts-mouth", value);
+  onMouth: (value, frame) => {
+    if (!currentLinkage().mouthSync && value > 0) return;
+    void emitTauri("avatar-tts-mouth", frame ?? value);
   },
   onItemDuration: (taskId, durationMs) => {
     void emitTauri("avatar-speech-duration", { taskId, durationMs });
@@ -495,10 +519,13 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
     // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排（即时展示，不经回复队列）
     if (event.type === "chat" && event.content) {
       void pushDanmaku(event.user?.nickname ?? "观众", event.content);
+      void emitTauri("avatar-mood-boost", { energy: 0.04, valence: 0.03 });
     }
     if (event.type === "gift" && event.gift) {
       // 该礼物已被行为触发器接管时，旧礼物插件让位，避免重复表演
-      if (!hasGiftBehavior(event.gift.name)) void dispatchGiftChoreography(event.gift.name);
+      if (!hasGiftBehavior(event.gift.name)) {
+        void dispatchGiftChoreography(event.gift.name, event.gift.count, event.gift.diamondCount);
+      }
     }
     // 行为插件：真实事件进同一条运行时（礼物/弹幕关键词/进场/关注）
     if (event.type === "chat" && event.content) {
@@ -513,6 +540,8 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
       dispatchBehaviorEvent({
         kind: "gift",
         giftName: event.gift.name,
+        count: event.gift.count,
+        diamondCount: event.gift.diamondCount,
         eventId: event.id,
         userName: event.user?.nickname,
         userId: event.user?.id,
@@ -520,6 +549,7 @@ async function processEvent(event: AssistantEvent, tabId: number, simulated = fa
     } else if (event.type === "member") {
       dispatchBehaviorEvent({ kind: "enter", eventId: event.id });
     } else if (event.type === "follow") {
+      void emitTauri("avatar-mood-boost", { energy: 0.14, valence: 0.16 });
       dispatchBehaviorEvent({ kind: "follow", eventId: event.id });
     }
     void refreshAudienceThrottled();
@@ -583,16 +613,19 @@ async function drainFrames(): Promise<void> {
 
 async function processFrame(frame: DecodedFrame): Promise<void> {
   pageTitle.value = frame.title;
-  currentTabId.value = frame.tabId;
+  if (frame.tabId > 0) {
+    currentTabId.value = frame.tabId;
+  }
   // 任何帧（含抖音心跳帧）都说明弹幕 socket 还活着；只在有事件时刷新会让安静直播间
   // 15 秒无弹幕就误报「未连接」，状态来回跳动
   lastFrameAt.value = Date.now();
   // 超过 20 秒的过期事件直接丢弃：后端反正也会按过期拒绝，没必要再花 IPC 往返
   const fresh = frame.events.filter((event) => event.ts > 0 && Date.now() - event.ts <= 20_000);
   if (!fresh.length) return;
-  // 整帧一次性插入，只触发一次响应式更新（逐条 unshift 在洪泛时会把界面刷死）
-  events.value = [...fresh.reverse(), ...events.value].slice(0, 200);
-  const statsEvent = [...fresh].reverse().find((event) => event.stats);
+  // 整帧一次性插入，只触发一次响应式更新（逐条 unshift 在洪泛时会把界面刷死；不原地 reverse 以免影响后续时间顺序）
+  const newestFirst = [...fresh].reverse();
+  events.value = [...newestFirst, ...events.value].slice(0, 200);
+  const statsEvent = newestFirst.find((event) => event.stats);
   if (statsEvent?.stats) {
     online.value = statsEvent.stats.online || online.value;
     cumulative.value = statsEvent.stats.cumulative || cumulative.value;
@@ -692,6 +725,12 @@ async function togglePlaylistPlayback(): Promise<void> {
 async function skipSong(): Promise<void> {
   try {
     songState.value = await api.skipSong();
+    if (
+      singPlaying.value &&
+      (!songState.value.current || songState.value.current.playMode !== "sing")
+    ) {
+      await stopSingPlayback();
+    }
   } catch (error) {
     ElMessage.error(String(error));
   }
@@ -719,11 +758,14 @@ let singAnalyser: AnalyserNode | null = null;
 let singRaf = 0;
 let singSpectrum: Uint8Array<ArrayBuffer> | null = null;
 let singGeneration = 0;
+let singAbort: (() => void) | null = null;
 
 async function stopSingPlayback(): Promise<void> {
   singGeneration += 1;
   window.cancelAnimationFrame(singRaf);
   singRaf = 0;
+  singAbort?.();
+  singAbort = null;
   if (singAudio) {
     singAudio.onended = null;
     singAudio.onerror = null;
@@ -738,9 +780,11 @@ async function stopSingPlayback(): Promise<void> {
   }
   singSourceNode = null;
   singAnalyser = null;
+  singPreparing.value = false;
   if (singPlaying.value) {
     singPlaying.value = false;
     singStatus.value = "";
+    void emitTauri("avatar-sing-mouth", 0);
     speechQueue.setPaused(false);
     // 演唱结束：解除后端输出阻塞，回复队列恢复调度
     void api.setInteractionOutputBlocked(false, "singing");
@@ -792,11 +836,13 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
         ? "原唱播放中（未检测到 QQ 音乐客户端，软件内播放）"
         : "原唱播放中（未配置演唱引擎）";
     const done = new Promise<void>((resolve, reject) => {
+      singAbort = () => resolve();
       audio.onended = () => resolve();
       audio.onerror = () => reject(new Error("音频加载或解码失败"));
     });
     pumpSingMouth(generation);
     await audio.play();
+    void api.markSongStarted().catch(() => undefined);
     await done;
     // 本地音源没有可靠的歌词/元数据时长，自然播完后由前端推进队列。
     if (payload.localPath && generation === singGeneration) void skipSong();
@@ -858,7 +904,11 @@ function saveRule(): void {
 }
 
 async function removeRule(rule: AssistantRule): Promise<void> {
-  await ElMessageBox.confirm(`确定删除“${rule.name}”吗？`, "删除场景", { type: "warning" });
+  try {
+    await ElMessageBox.confirm(`确定删除“${rule.name}”吗？`, "删除场景", { type: "warning" });
+  } catch {
+    return;
+  }
   config.rules = config.rules.filter((item) => item.id !== rule.id);
 }
 
@@ -872,6 +922,12 @@ function moveRule(index: number, offset: number): void {
 function exportConfig(): void {
   downloadText(`live-agent-assistant-${Date.now()}.json`, JSON.stringify(config, null, 2));
 }
+
+function onAppSettingsChanged(event: Event): void {
+  const detail = (event as CustomEvent<AppSettings>).detail;
+  if (detail?.ttsProvider) ttsProvider.value = detail.ttsProvider;
+}
+registerConfigFlusher(flushConfigSave);
 
 watch(config, saveConfig, { deep: true });
 watch([connected, bound, online, tokenUsed, replied, directState], () => {
@@ -948,7 +1004,7 @@ onMounted(async () => {
     });
     unlistenRoom = await listen<{ roomId: string }>("assistant-room-detected", (event) => {
       const roomId = event.payload?.roomId;
-      if (!roomId) return;
+      if (!roomId || config.danmakuSource === "direct") return;
       // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
       config.roomUrl = `https://live.douyin.com/${roomId}`;
       bindGraceUntil.value = Date.now() + 15000;
@@ -979,6 +1035,7 @@ onMounted(async () => {
     warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
     void loadNewsSnapshot();
     api.getSettings().then((appSettings) => { ttsProvider.value = appSettings.ttsProvider; }).catch(() => undefined);
+    window.addEventListener("app-settings-changed", onAppSettingsChanged);
     unlistenNews = await listen("news-collector-changed", () => {
       void loadNewsSnapshot();
     });
@@ -987,6 +1044,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  registerConfigFlusher(null);
+  window.removeEventListener("app-settings-changed", onAppSettingsChanged);
   clearTimeout(saveTimer);
   window.clearTimeout(audienceSearchTimer);
   clearInterval(clockTimer);
@@ -1093,7 +1152,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="persona-extra-item">
                   <label class="form-label">开场白 / 口头禅</label>
-                  <el-input v-model="catchphraseDraft" type="textarea" :rows="3" placeholder="每行一条，例如：来了老弟 / 这波不亏（暖场开场可化用，口头禅自然穿插）" :disabled="!config.interactionEnabled" />
+                  <el-input :model-value="catchphraseDraft" type="textarea" :rows="3" placeholder="每行一条，例如：来了老弟 / 这波不亏（暖场开场可化用，口头禅自然穿插）" :disabled="!config.interactionEnabled" @update:model-value="onCatchphraseInput(String($event))" />
                 </div>
                 <div class="persona-extra-item">
                   <label class="form-label">回复字数（0 = 跟随全局）</label>
@@ -1112,7 +1171,7 @@ onBeforeUnmount(() => {
         </section>
 
         <section class="panel scene-panel">
-          <div class="panel-header"><div><h2 class="panel-title">场景设定</h2></div><div class="panel-heading-actions"><el-button type="primary" size="small" :loading="refreshingIds.size > 0" @click="refreshAllNews">全部刷新资讯</el-button></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.liveScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">直播话题预设</label><div class="topic-toolbar"><el-button size="small" @click="addNewsTopic">新建话题</el-button><el-button size="small" @click="newsSettingsDialog = true">收集设置</el-button></div><div class="topic-list"><div v-for="topic in config.newsCollector.topics" :key="topic.id" class="topic-item"><div class="topic-item-row"><el-switch v-model="topic.enabled" /><el-input v-if="topic.kind !== 'builtin'" v-model="topic.name" :placeholder="topic.kind === 'text' ? '自定义话题' : '主题名称，如：英雄联盟电竞赛事'" class="topic-name" /><span v-else class="topic-name topic-name-text">{{ topic.name }}</span><el-input v-if="topic.kind !== 'builtin'" :model-value="topicKeywords(topic)" placeholder="弹幕命中关键词，逗号分隔" class="topic-keywords" @update:model-value="setTopicKeywords(topic, String($event))" /><span v-else class="topic-kind">本地</span><el-input-number v-model="topic.weight" :min="0" :max="100" size="small" :disabled="!topic.enabled" /><el-button v-if="topic.kind === 'news'" size="small" :loading="isRefreshing(topic.id)" @click="refreshNewsTopic(topic.id)">刷新</el-button><el-button v-if="topic.kind !== 'builtin'" size="small" text type="danger" @click="removeNewsTopic(topic.id)">删除</el-button></div><div v-if="topic.kind === 'news'" class="news-topic-status"><template v-if="newsById.get(topic.id)?.status.running">收集中…</template><template v-else-if="newsById.get(topic.id)?.status.lastError"><span class="news-topic-error">上次失败：{{ newsById.get(topic.id)?.status.lastError }}</span></template><template v-else-if="newsById.get(topic.id)?.status.lastOkAt">上次成功 {{ fmtNewsTime(newsById.get(topic.id)?.status.lastOkAt ?? 0) }} · {{ newsById.get(topic.id)?.entries.length ?? 0 }} 条可用</template><template v-else>尚未收集</template></div><div v-if="topic.kind === 'news'" v-for="entry in (newsById.get(topic.id)?.entries ?? [])" :key="entry.id" class="news-entry"><div class="news-entry-head"><strong>{{ entry.title }}</strong><small>{{ entry.source }} · 收集于 {{ fmtNewsTime(entry.fetchedAt) }}</small><el-button text type="danger" size="small" @click="removeNewsEntry(topic.id, entry.id)">删除</el-button></div><p>{{ entry.summary }}</p></div></div></div></div></div></section>
+          <div class="panel-header"><div><h2 class="panel-title">场景设定</h2></div><div class="panel-heading-actions"><el-button type="primary" size="small" :loading="refreshingIds.size > 0" @click="refreshAllNews">全部刷新资讯</el-button></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播场景描述</label><el-input v-model="config.liveScenario" placeholder="例如：深夜电台唱歌聊天、王者荣耀上分、美妆带货" /></div><div class="form-block"><label class="form-label">直播话题预设</label><div class="topic-toolbar"><el-button size="small" @click="addNewsTopic">新建话题</el-button><el-button size="small" @click="newsSettingsDialog = true">收集设置</el-button></div><div class="topic-list"><div v-for="topic in config.newsCollector.topics" :key="topic.id" class="topic-item"><div class="topic-item-row"><el-switch v-model="topic.enabled" /><el-input v-if="topic.kind !== 'builtin'" v-model="topic.name" :placeholder="topic.kind === 'text' ? '自定义话题' : '主题名称，如：英雄联盟电竞赛事'" class="topic-name" /><span v-else class="topic-name topic-name-text">{{ topic.name }}</span><el-input v-if="topic.kind !== 'builtin'" :model-value="topicKeywords(topic)" placeholder="弹幕命中关键词，逗号分隔" class="topic-keywords" @update:model-value="setTopicKeywords(topic, String($event))" @blur="commitTopicKeywords(topic)" /><span v-else class="topic-kind">本地</span><el-input-number v-model="topic.weight" :min="0" :max="100" size="small" :disabled="!topic.enabled" /><el-button v-if="topic.kind === 'news'" size="small" :loading="isRefreshing(topic.id)" @click="refreshNewsTopic(topic.id)">刷新</el-button><el-button v-if="topic.kind !== 'builtin'" size="small" text type="danger" @click="removeNewsTopic(topic.id)">删除</el-button></div><div v-if="topic.kind === 'news'" class="news-topic-status"><template v-if="newsById.get(topic.id)?.status.running">收集中…</template><template v-else-if="newsById.get(topic.id)?.status.lastError"><span class="news-topic-error">上次失败：{{ newsById.get(topic.id)?.status.lastError }}</span></template><template v-else-if="newsById.get(topic.id)?.status.lastOkAt">上次成功 {{ fmtNewsTime(newsById.get(topic.id)?.status.lastOkAt ?? 0) }} · {{ newsById.get(topic.id)?.entries.length ?? 0 }} 条可用</template><template v-else>尚未收集</template></div><div v-if="topic.kind === 'news'" v-for="entry in (newsById.get(topic.id)?.entries ?? [])" :key="entry.id" class="news-entry"><div class="news-entry-head"><strong>{{ entry.title }}</strong><small>{{ entry.source }} · 收集于 {{ fmtNewsTime(entry.fetchedAt) }}</small><el-button text type="danger" size="small" @click="removeNewsEntry(topic.id, entry.id)">删除</el-button></div><p>{{ entry.summary }}</p></div></div></div></div></div></section>
 
         <section class="panel scene-panel">
           <div class="panel-header"><div><h2 class="panel-title">AI 互动预设</h2></div><div class="panel-heading-actions"><el-button type="primary" @click="editRule()">新建场景</el-button></div></div><div class="assistant-rule-list"><div v-for="(rule, index) in config.rules" :key="rule.id" class="assistant-rule"><el-switch v-model="rule.enabled" :disabled="!config.interactionEnabled" /><div class="rule-main"><strong>{{ rule.name }}</strong><small v-if="rule.aiPrompt">AI 要求：{{ rule.aiPrompt }}</small></div><div class="rule-actions"><el-button text @click="moveRule(index, -1)">上移</el-button><el-button text @click="moveRule(index, 1)">下移</el-button><el-button text type="primary" @click="editRule(rule)">编辑</el-button><el-button text type="danger" @click="removeRule(rule)">删除</el-button></div></div></div></section>
@@ -1151,7 +1210,7 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <el-dialog v-model="ruleDialog" :title="ruleForm.name || '新场景'" width="680px" append-to-body>
-      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="场景名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="AI 补充要求（生成目标说明）"><el-input v-model="ruleForm.aiPrompt" type="textarea" :rows="3" placeholder="例如：结合礼物数量表达感谢，不重复同一开头" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="场景每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="优先级"><el-select v-model="ruleForm.priority" class="full-width" clearable placeholder="跟随来源默认"><el-option :value="null" label="跟随来源默认" /><el-option value="P1" label="P1（礼物/进场/关注/点歌）" /><el-option value="P2" label="P2（弹幕/关键词/升级）" /><el-option value="P3" label="P3（点赞/朗读/系统）" /><el-option value="P4" label="P4（AI 暖场）" /></el-select></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">场景命中后由 AI 现场生成回复：匹配、限流和优先级由规则控制，正文与表演由 AI 生成。</div></el-form></div>
+      <div class="rule-form-grid"><el-form label-position="top"><el-form-item label="场景名称"><el-input v-model="ruleForm.name" /></el-form-item><el-form-item label="事件类型"><el-select v-model="ruleForm.scope" class="full-width"><el-option value="chat" label="弹幕" /><el-option value="gift" label="礼物" /><el-option value="member" label="进场" /><el-option value="follow" label="关注" /><el-option value="like" label="点赞" /><el-option value="level_up" label="亲密度升级" /><el-option value="any" label="任意事件" /></el-select></el-form-item><template v-if="ruleForm.scope !== 'level_up'"><el-form-item label="匹配方式"><el-select v-model="ruleForm.matchMode" class="full-width"><el-option value="contains" label="包含关键词" /><el-option value="exact" label="完全等于" /><el-option value="prefix" label="前缀" /><el-option value="regex" label="正则表达式" /><el-option value="any" label="不限制" /></el-select></el-form-item><el-form-item label="关键词 / 正则（每行一个）"><el-input v-model="patternsText" type="textarea" :rows="3" /></el-form-item></template><el-form-item label="AI 补充要求（生成目标说明）"><el-input v-model="ruleForm.aiPrompt" type="textarea" :rows="3" placeholder="例如：结合礼物数量表达感谢，不重复同一开头" /></el-form-item><el-form-item v-if="ruleForm.scope === 'gift'" label="限定礼物名（每行一个）"><el-input v-model="giftNamesText" type="textarea" :rows="2" /></el-form-item></el-form><el-form label-position="top"><el-form-item label="同一用户冷却（秒）"><el-input-number v-model="ruleForm.cooldownSec" :min="0" :max="3600" /></el-form-item><el-form-item label="场景每分钟上限"><el-input-number v-model="ruleForm.maxPerMin" :min="0" :max="600" /></el-form-item><el-form-item label="最少礼物数量"><el-input-number v-model="ruleForm.minGiftCount" :min="0" /></el-form-item><el-form-item label="最少点赞数量"><el-input-number v-model="ruleForm.minLikeCount" :min="1" /></el-form-item><el-form-item label="优先级"><el-select v-model="ruleForm.priority" class="full-width" clearable placeholder="跟随来源默认"><el-option :value="null" label="跟随来源默认" /><el-option value="p1" label="P1（礼物/进场/关注/点歌）" /><el-option value="p2" label="P2（弹幕/关键词/升级）" /><el-option value="p3" label="P3（点赞/朗读/系统）" /><el-option value="p4" label="P4（AI 暖场）" /></el-select></el-form-item><el-checkbox v-model="ruleForm.ignoreCase">忽略大小写</el-checkbox><el-checkbox v-model="ruleForm.perUserOnce">每个用户只回复一次</el-checkbox><div class="template-help">场景命中后由 AI 现场生成回复：匹配、限流和优先级由规则控制，正文与表演由 AI 生成。</div></el-form></div>
       <template #footer><el-button @click="ruleDialog = false">取消</el-button><el-button type="primary" @click="saveRule">保存场景</el-button></template>
     </el-dialog>
   </div>

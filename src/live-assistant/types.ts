@@ -82,7 +82,7 @@ export type TaskSource =
   | "system"
   | "chat_readback";
 
-export type TaskPriority = "P0" | "P1" | "P2" | "P3" | "P4";
+export type TaskPriority = "p0" | "p1" | "p2" | "p3" | "p4";
 
 export type TaskStatus =
   | "queued"
@@ -579,6 +579,7 @@ export interface Song {
   requestedBy: string;
   requesterId: string;
   priority: boolean;
+  playMode?: "player" | "sing";
   /** 本地音源路径；非空表示不通过 QQ 音乐下载 */
   localPath?: string;
 }

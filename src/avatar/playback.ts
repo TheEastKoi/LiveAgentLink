@@ -70,6 +70,8 @@ export class AvatarPlayback {
   private motionTimer = 0;
   /** 自增令牌：模型重载/新动作触发后，过期的计时器不再生效 */
   private motionToken = 0;
+  /** 当前表情的结束通知：被打断/重载时立即触发，避免上游表演回执超时兜底 */
+  private expressionEndNotify: (() => void) | null = null;
   /** 当前动作的结束通知：被打断/重载时立即触发，避免上游表演回执只能靠超时兜底 */
   private motionEndNotify: (() => void) | null = null;
 
@@ -78,6 +80,8 @@ export class AvatarPlayback {
   /** 模型重载/销毁时调用：清掉挂起的恢复计时，避免作用到新模型 */
   clear(): void {
     this.motionToken += 1;
+    this.expressionEndNotify?.();
+    this.expressionEndNotify = null;
     this.motionEndNotify?.();
     this.motionEndNotify = null;
     window.clearTimeout(this.expressionTimer);
@@ -91,24 +95,44 @@ export class AvatarPlayback {
    * onEnded：淡回完成后回调（统一回复队列的表演结束回执）。
    */
   applyExpression(name: string, autoRevert = false, onEnded?: () => void): void {
-    const model = this.getModel();
-    if (!model) return;
     window.clearTimeout(this.expressionTimer);
+    this.expressionEndNotify?.();
+    this.expressionEndNotify = null;
+    const model = this.getModel();
+    if (!model) {
+      onEnded?.();
+      return;
+    }
     if (!name) {
       stopAllExpressions(model);
+      onEnded?.();
       return;
     }
     model.setExpression(name);
-    if (!autoRevert) return;
+    if (!autoRevert) {
+      onEnded?.();
+      return;
+    }
+    let ended = false;
+    const fireEnded = () => {
+      if (ended) return;
+      ended = true;
+      if (this.expressionEndNotify === fireEnded) this.expressionEndNotify = null;
+      onEnded?.();
+    };
+    this.expressionEndNotify = fireEnded;
     this.expressionTimer = window.setTimeout(() => {
       const current = this.getModel();
-      if (!current) return;
+      if (!current) {
+        fireEnded();
+        return;
+      }
       const defaultName = DEFAULT_EXPRESSIONS.find(
         (candidate) => (current.expressions as unknown as { getValue?: (key: string) => unknown }).getValue?.(candidate) !== null,
       );
       if (!defaultName) {
         stopAllExpressions(current);
-        onEnded?.();
+        fireEnded();
         return;
       }
       // 平滑恢复：直接播默认表情（与手动点「默认体型」同一效果），
@@ -119,7 +143,7 @@ export class AvatarPlayback {
       } | null;
       motion?.setFadeInTime?.(EXPRESSION_FADE_IN_MS / 1000);
       current.setExpression(defaultName);
-      onEnded?.();
+      fireEnded();
     }, EXPRESSION_REVERT_MS);
   }
 
@@ -131,7 +155,10 @@ export class AvatarPlayback {
    */
   async applyMotion(group: string, onEnded?: () => void): Promise<boolean> {
     const model = this.getModel();
-    if (!model || !group) return false;
+    if (!model || !group) {
+      onEnded?.();
+      return false;
+    }
     window.clearTimeout(this.motionTimer);
     // 旧动作被打断：它的表演随之结束，立即触发上游结束回执
     this.motionEndNotify?.();
@@ -165,6 +192,7 @@ export class AvatarPlayback {
     });
     if (handle === undefined) {
       window.clearTimeout(this.motionTimer);
+      fireEnded();
       return false;
     }
     this.motionTimer = window.setTimeout(holdEndFrame, holdMs);

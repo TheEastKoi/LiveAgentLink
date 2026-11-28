@@ -325,6 +325,19 @@ pub fn sing_cache_name(songmid: &str, converted: bool) -> String {
     }
 }
 
+/// 带说话人与升降调参数的 SVC 缓存文件名：避免切换 spk / pitch 命中旧声线缓存
+pub fn sing_svc_cache_name(songmid: &str, spk: &str, pitch: i32) -> String {
+    if songmid.is_empty() {
+        return String::new();
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in spk.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{songmid}.svc.{hash:08x}.{pitch}.wav")
+}
+
 /// 本地音源目录支持的音频扩展名（与 pick_local_sing_source 的文件过滤保持一致）。
 pub const LOCAL_SOURCE_EXTS: [&str; 6] = ["wav", "flac", "mp3", "m4a", "aac", "mflac"];
 
@@ -415,15 +428,21 @@ pub async fn prepare_sing(
         return Err("这首歌缺少 songmid，无法准备演唱音频".to_owned());
     }
     let use_svc = !svc.base_url.trim().is_empty();
-    let file_name = if song.local_path.is_empty() {
-        sing_cache_name(&song.songmid, use_svc)
+    let file_name = if !song.local_path.is_empty() {
+        if use_svc {
+            sing_svc_cache_name(&song.songmid, &svc.spk, svc.pitch)
+        } else {
+            local_sing_cache_name(&song.songmid, &song.local_path, false)
+        }
+    } else if use_svc {
+        sing_svc_cache_name(&song.songmid, &svc.spk, svc.pitch)
     } else {
-        local_sing_cache_name(&song.songmid, &song.local_path, use_svc)
+        sing_cache_name(&song.songmid, false)
     };
     let target = cache.join(&file_name);
     if target.is_file()
-        && target
-            .metadata()
+        && tokio::fs::metadata(&target)
+            .await
             .map(|meta| meta.len() > 0)
             .unwrap_or(false)
     {
@@ -432,20 +451,30 @@ pub async fn prepare_sing(
             converted: use_svc,
         });
     }
-    std::fs::create_dir_all(cache).map_err(|error| format!("无法创建演唱缓存目录:{error}"))?;
+    tokio::fs::create_dir_all(cache)
+        .await
+        .map_err(|error| format!("无法创建演唱缓存目录:{error}"))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|error| error.to_string())?;
 
     if !song.local_path.is_empty() {
-        // 目录优先：同目录已有 AI 成品（<歌名>_AI.wav）时直接复用，不再走引擎
+        // 目录优先：同目录已有 AI 成品（<歌名>_AI.wav）且未指定不同说话人时直接复用；
+        // 若显式更改了 pitch/spk，则走带参数的缓存与转换
         if use_svc {
             let cover = cover_path_for(Path::new(&song.local_path));
-            if cover.is_file() && cover.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
-                let bytes =
-                    std::fs::read(&cover).map_err(|error| format!("读取 AI 成品失败:{error}"))?;
-                std::fs::write(&target, &bytes)
+            if cover.is_file()
+                && tokio::fs::metadata(&cover)
+                    .await
+                    .map(|meta| meta.len() > 0)
+                    .unwrap_or(false)
+            {
+                let bytes = tokio::fs::read(&cover)
+                    .await
+                    .map_err(|error| format!("读取 AI 成品失败:{error}"))?;
+                tokio::fs::write(&target, &bytes)
+                    .await
                     .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
                 return Ok(SingAudio {
                     file: file_name,
@@ -453,13 +482,15 @@ pub async fn prepare_sing(
                 });
             }
         }
-        let source_bytes = std::fs::read(&song.local_path)
+        let source_bytes = tokio::fs::read(&song.local_path)
+            .await
             .map_err(|error| format!("读取本地音源失败：{error}"))?;
         if source_bytes.is_empty() {
             return Err("本地音源文件为空".to_owned());
         }
         if !use_svc {
-            std::fs::write(&target, &source_bytes)
+            tokio::fs::write(&target, &source_bytes)
+                .await
                 .map_err(|error| format!("写入本地音源缓存失败：{error}"))?;
             return Ok(SingAudio {
                 file: file_name,
@@ -467,10 +498,12 @@ pub async fn prepare_sing(
             });
         }
         let converted = convert_with_svc(&client, svc, source_bytes).await?;
-        std::fs::write(&target, &converted).map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+        tokio::fs::write(&target, &converted)
+            .await
+            .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
         // 成品存回音源目录，下次直接复用；保存失败不阻断本次播放
         let cover = cover_path_for(Path::new(&song.local_path));
-        if let Err(error) = std::fs::write(&cover, &converted) {
+        if let Err(error) = tokio::fs::write(&cover, &converted).await {
             eprintln!("save AI cover to source folder failed: {error}");
         }
         return Ok(SingAudio {
@@ -481,8 +514,8 @@ pub async fn prepare_sing(
 
     let source_path = cache.join(sing_cache_name(&song.songmid, false));
     let source_bytes = if source_path.is_file()
-        && source_path
-            .metadata()
+        && tokio::fs::metadata(&source_path)
+            .await
             .map(|meta| meta.len() > 0)
             .unwrap_or(false)
     {
@@ -505,7 +538,7 @@ pub async fn prepare_sing(
         if bytes.is_empty() {
             return Err("下载的试听音频为空".to_owned());
         }
-        if let Err(error) = std::fs::write(&source_path, &bytes) {
+        if let Err(error) = tokio::fs::write(&source_path, &bytes).await {
             eprintln!("sing cache write failed: {error}");
         }
         bytes
@@ -517,7 +550,9 @@ pub async fn prepare_sing(
         });
     }
     let converted = convert_with_svc(&client, svc, source_bytes).await?;
-    std::fs::write(&target, &converted).map_err(|error| format!("写入演唱缓存失败:{error}"))?;
+    tokio::fs::write(&target, &converted)
+        .await
+        .map_err(|error| format!("写入演唱缓存失败:{error}"))?;
     Ok(SingAudio {
         file: file_name,
         converted: true,
@@ -709,7 +744,9 @@ async fn convert_with_svc(
     svc: &SingConfig,
     wav_bytes: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    let wav_bytes = decode_audio_to_wav(&wav_bytes)?;
+    let wav_bytes = tokio::task::spawn_blocking(move || decode_audio_to_wav(&wav_bytes))
+        .await
+        .map_err(|error| format!("解码任务中断：{error}"))??;
     let base = svc.base_url.trim().trim_end_matches('/');
     let part = reqwest::multipart::Part::bytes(wav_bytes)
         .file_name("sing.wav")
@@ -1061,7 +1098,9 @@ impl SongManager {
             let limit = if full_play {
                 song.duration_ms as i64
             } else {
-                (min_play_sec as i64 * 1000).clamp(15_000, song.duration_ms as i64)
+                (min_play_sec as i64 * 1000)
+                    .max(15_000)
+                    .min(song.duration_ms as i64)
             };
             now - state.started_at >= limit
         });
@@ -1075,6 +1114,14 @@ impl SongManager {
 
     pub fn snapshot(&self, now: i64) -> SongSnapshot {
         snapshot(&self.state.lock().expect("song lock poisoned"), now)
+    }
+
+    /// 演唱音频实际开始播放时重置计时起点，避免 RVC 转换耗时占用播放时长导致提前切歌
+    pub fn reset_current_started_at(&self, now: i64) {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        if state.current.is_some() {
+            state.started_at = now;
+        }
     }
 
     pub fn play_current(&self) -> Result<String, String> {
@@ -1508,6 +1555,12 @@ mod tests {
         assert_eq!(sing_cache_name("001abc", false), "001abc.m4a");
         assert_eq!(sing_cache_name("001abc", true), "001abc.svc.wav");
         assert_eq!(sing_cache_name("", true), "");
+        let a = sing_svc_cache_name("001abc", "spkA", 0);
+        let b = sing_svc_cache_name("001abc", "spkB", 0);
+        let c = sing_svc_cache_name("001abc", "spkA", 2);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(sing_svc_cache_name("", "spkA", 0), "");
     }
 
     #[test]
@@ -1647,6 +1700,33 @@ mod tests {
         assert!(wav.starts_with(b"RIFF"));
         assert!(wav.len() > 44);
         std::fs::write(output, wav).expect("write decoded wav");
+    }
+
+    #[test]
+    fn tick_does_not_panic_when_song_shorter_than_15s() {
+        let manager = SongManager::new().unwrap();
+        let short_song = Song {
+            id: "short-1".to_owned(),
+            songmid: "short-mid-1".to_owned(),
+            title: "短间奏".to_owned(),
+            artist: "测试".to_owned(),
+            duration_ms: 8_000,
+            cover: String::new(),
+            web_url: String::new(),
+            requested_by: "u1".to_owned(),
+            requester_id: "u1".to_owned(),
+            priority: false,
+            play_mode: "player".to_owned(),
+            autoplay: false,
+            local_path: String::new(),
+        };
+        {
+            let mut state = manager.state.lock().expect("song lock poisoned");
+            state.current = Some(short_song);
+            state.started_at = 1_000;
+        }
+        assert!(!manager.tick(5_000, 60, false));
+        assert!(manager.tick(10_000, 60, false));
     }
 }
 

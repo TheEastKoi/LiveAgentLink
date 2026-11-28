@@ -63,8 +63,13 @@ export function createPluginContext(): PluginContext {
       }
       // 无文本：不占播报队列，礼物/进场这类需要即时反馈
       const taskId = `plugin-${Date.now()}-${++taskSeed}`;
-      if (performance.acting) {
-        await emit("avatar-acting-plan", { taskId, acting: performance.acting });
+      if (performance.acting || performance.emotion !== "neutral") {
+        await emit("avatar-acting-plan", {
+          taskId,
+          acting: performance.acting ?? { gaze: "audience", gesture: "none", beats: [] },
+          emotion: performance.emotion,
+          intensity: performance.intensity,
+        });
       }
       if (performance.expression) {
         // force 绕过 2.5s 限流（礼物连击不应丢），autoRevert 几秒后淡回默认表情

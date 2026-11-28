@@ -13,6 +13,7 @@ import type {
 } from "./types";
 import type {
   AiPerformanceAllow,
+  AssistantDispatch,
   AssistantEvent,
   AssistantProcessResult,
   AudiencePage,
@@ -122,7 +123,7 @@ export const api = {
     invoke<void>("set_interaction_output_blocked", { blocked, reason: reason ?? null }),
   /** 系统/旧规则引擎的观众输出入队（App.vue 旧规则 TTS） */
   enqueueSystemMessage: (text: string, withPublic?: boolean) =>
-    invoke<AssistantProcessResult>("enqueue_system_message", { text, withPublic: withPublic ?? null }),
+    invoke<AssistantDispatch>("enqueue_system_message", { text, withPublic: withPublic ?? null }),
   listAudience: () => invoke<AudienceRecord[]>("list_audience"),
   /** AI 资讯收集（阶段四）：手动刷新单个主题并返回最新快照 */
   collectNewsTopic: (topicId: string) => invoke<NewsTopicSnapshot[]>("collect_news_topic", { topicId }),
@@ -154,6 +155,7 @@ export const api = {
   stopSongPlaylist: () => invoke<boolean>("song_playlist_stop"),
   songPlaylistPlaying: () => invoke<boolean>("song_playlist_playing"),
   skipSong: () => invoke<SongSnapshot>("skip_song"),
+  markSongStarted: () => invoke<void>("mark_song_started"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
   songLyrics: (songmid: string) => invoke<LyricLine[]>("song_lyrics", { songmid }),
   songCover: (url: string) => invoke<string>("song_cover", { url }),

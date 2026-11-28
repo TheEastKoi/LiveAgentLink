@@ -7,3 +7,15 @@ import { createDefaultAssistantConfig, type AssistantConfig } from "./types";
  * 其他 tab（如语音与变声的演唱引擎配置）绑定同一份数据，改动同样触发自动保存
  */
 export const assistantConfig = reactive<AssistantConfig>(createDefaultAssistantConfig());
+
+let configFlusher: (() => Promise<void>) | null = null;
+
+export function registerConfigFlusher(flusher: (() => Promise<void>) | null): void {
+  configFlusher = flusher;
+}
+
+export async function flushAssistantConfig(): Promise<void> {
+  if (configFlusher) {
+    await configFlusher();
+  }
+}

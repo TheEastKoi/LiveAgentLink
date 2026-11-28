@@ -4,12 +4,14 @@ import { readFileSync } from "node:fs";
 import {
   cameraKeyFromPreset,
   cameraPosition,
+  cameraStateToKey,
   createDefaultPerformance,
   defaultCameraKey,
   normalizeLive3dPerformance,
   sampleCamera,
   serializeLive3dPerformance,
 } from "../src/avatar/live3d/core/performance.ts";
+import { mapEmotionToVrmWeights, mapMouthToVisemes } from "../src/avatar/live3d/core/acting.ts";
 import { motionCatalogJson, parseAiLive3dPerformance } from "../src/avatar/live3d/core/ai.ts";
 
 test("默认表演只有正面首帧，且不共享可变 target", () => {
@@ -134,4 +136,33 @@ test("原创 Demo 是带必需人形骨骼及 Idle/Dance 的真实 VRM 1.0 GLB",
   for (const bone of required) assert.ok(Number.isInteger(vrm.humanoid.humanBones[bone]?.node), bone);
   assert.deepEqual(document.animations.map((clip) => clip.name), ["Idle", "Dance"]);
   assert.ok(document.buffers[0].byteLength > 0);
+});
+
+test("cameraStateToKey 与 cameraPosition 可准确互转前向与侧向镜头", () => {
+  const sampleKey = { ...defaultCameraKey(), azimuth: 45, elevation: 15, distance: 3.2, target: [0.1, 1.2, -0.2] };
+  const pos = cameraPosition(sampleKey);
+  const back = cameraStateToKey(pos, sampleKey.target, 35, 2.5, "采样", "cam-1");
+  assert.ok(Math.abs(back.azimuth - 45) < 0.1, `azimuth 偏差: ${back.azimuth}`);
+  assert.ok(Math.abs(back.elevation - 15) < 0.1, `elevation 偏差: ${back.elevation}`);
+  assert.ok(Math.abs(back.distance - 3.2) < 0.05, `distance 偏差: ${back.distance}`);
+  assert.equal(back.time, 2.5);
+  assert.equal(back.id, "cam-1");
+});
+
+test("mapEmotionToVrmWeights 与 mapMouthToVisemes 输出落在 0~1 内并区分元音", () => {
+  for (const emotion of ["neutral", "happy", "excited", "shy", "pout", "apologetic", "curious", "surprised"]) {
+    const weights = mapEmotionToVrmWeights(emotion, 0.8);
+    for (const [k, v] of Object.entries(weights)) {
+      assert.ok(v >= 0 && v <= 1, `${emotion}.${k} 越界: ${v}`);
+    }
+  }
+  assert.ok(mapEmotionToVrmWeights("happy", 0.8).happy > 0.5);
+  assert.ok(mapEmotionToVrmWeights("surprised", 0.8).surprised > 0.6);
+
+  const closed = mapMouthToVisemes(0, 0);
+  assert.deepEqual(closed, { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 });
+  const round = mapMouthToVisemes(0.8, -0.8);
+  assert.ok(round.ou > 0.2 && round.oh > 0.2 && round.ee === 0);
+  const spread = mapMouthToVisemes(0.8, 0.8);
+  assert.ok(spread.ee > 0.2 && spread.ih > 0.2 && spread.ou === 0);
 });

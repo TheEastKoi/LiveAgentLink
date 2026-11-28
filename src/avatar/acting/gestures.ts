@@ -7,6 +7,8 @@ interface GestureState {
   channelValues: ChannelValues;
   /** 是否已经过了峰值，正在回中立 */
   released: boolean;
+  /** 波形类型：pulse=单次 / oscillate=正弦往复 / multi=多周期脉冲 */
+  wave?: "pulse" | "oscillate" | "double" | "bounce";
 }
 
 /** 简单脉冲：0 → 1 → 0，带一点缓出 */
@@ -39,12 +41,20 @@ function createGesture(
 ): GestureState {
   const s = strength;
   const values: ChannelValues = {};
+  let wave: GestureState["wave"] = "pulse";
+  let effectiveDuration = durationMs;
   switch (intent) {
     case "nod":
       values.headPitch = -0.45 * s;
       break;
+    case "doubleNod":
+      values.headPitch = -0.38 * s;
+      wave = "double";
+      effectiveDuration = 1100;
+      break;
     case "shake":
       values.headYaw = 0.55 * s;
+      wave = "oscillate";
       break;
     case "tiltLeft":
       values.headRoll = -0.4 * s;
@@ -52,9 +62,26 @@ function createGesture(
     case "tiltRight":
       values.headRoll = 0.4 * s;
       break;
+    case "leanIn":
+      values.headPitch = 0.22 * s;
+      values.bodyYaw = 0.14 * s;
+      values.browY_L = 0.22 * s;
+      values.browY_R = 0.22 * s;
+      values.eyeOpenL = 0.12 * s;
+      values.eyeOpenR = 0.12 * s;
+      effectiveDuration = 1050;
+      break;
+    case "excitedBounce":
+      values.headPitch = 0.26 * s;
+      values.bodyRoll = 0.2 * s;
+      values.browY_L = 0.25 * s;
+      values.browY_R = 0.25 * s;
+      wave = "bounce";
+      effectiveDuration = 950;
+      break;
     case "lowerHead":
-      values.headPitch = 0.35 * s;
-      values.gazeY = -0.15 * s;
+      values.headPitch = -0.35 * s;
+      values.gazeY = -0.25 * s;
       break;
     case "lookThinking":
       values.gazeX = -0.35 * s;
@@ -67,7 +94,13 @@ function createGesture(
     default:
       break;
   }
-  return { startMs, durationMs, channelValues: values, released: false };
+  return {
+    startMs,
+    durationMs: effectiveDuration,
+    channelValues: values,
+    released: false,
+    wave,
+  };
 }
 
 function createBeat(
@@ -146,7 +179,19 @@ export class GestureLayer {
     this.active = this.active.filter((g) => nowMs - g.startMs < g.durationMs + 50);
     for (const g of this.active) {
       const t = Math.min(1, Math.max(0, (nowMs - g.startMs) / g.durationMs));
-      const factor = g.released ? damped(t) : pulse(t);
+      let factor: number;
+      if (g.wave === "oscillate") {
+        factor = Math.sin(2 * Math.PI * t) * Math.sin(Math.PI * t);
+      } else if (g.wave === "double") {
+        // 连续两次干净点头：两段独立脉冲
+        factor = t < 0.5 ? pulse(t * 2) : pulse((t - 0.5) * 2) * 0.85;
+      } else if (g.wave === "bounce") {
+        factor = Math.abs(Math.sin(2 * Math.PI * t)) * Math.sin(Math.PI * t);
+      } else if (g.released) {
+        factor = damped(t);
+      } else {
+        factor = pulse(t);
+      }
       for (const [channel, value] of Object.entries(g.channelValues)) {
         const ch = channel as ActingChannel;
         out[ch] = (out[ch] ?? 0) + (value ?? 0) * factor;

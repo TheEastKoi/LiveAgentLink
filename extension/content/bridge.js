@@ -303,10 +303,20 @@
   }
 
   let lastHref = location.href;
+  let lastHasInput = Boolean(findInput());
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(reportPage, 1000), { once: true });
+  } else {
+    setTimeout(reportPage, 1000);
+  }
   setInterval(() => {
-    if (location.href !== lastHref) {
+    const nowHasInput = Boolean(findInput());
+    if (location.href !== lastHref || (!lastHasInput && nowHasInput)) {
       lastHref = location.href;
+      lastHasInput = nowHasInput;
       reportPage();
+    } else {
+      lastHasInput = nowHasInput;
     }
   }, 1500);
 

@@ -2,10 +2,12 @@ import type { AvatarLive2DModel } from "../live2d";
 import { emotionBaseline, allChannels } from "./emotions";
 import { GestureLayer } from "./gestures";
 import { IdleLayer } from "./idle";
+import { SessionMood } from "./mood";
 import { buildActingProfile, denormalize, readModelParameters, readParameter, toModelOffset } from "./parameters";
 import type {
   ActingChannel,
   ActingController,
+  ActingCueKind,
   ActingFrameInput,
   ActingModelProfile,
   ActingPlan,
@@ -15,17 +17,37 @@ import type {
 } from "./types";
 
 const GAZE_DIRECTIONS: Record<GazeIntent, { gazeX: number; gazeY: number }> = {
-  audience: { gazeX: 0, gazeY: 0.05 },
+  audience: { gazeX: 0, gazeY: -0.05 },
   center: { gazeX: 0, gazeY: 0 },
   left: { gazeX: -0.8, gazeY: 0 },
   right: { gazeX: 0.8, gazeY: 0 },
-  up: { gazeX: 0, gazeY: -0.5 },
-  down: { gazeX: 0, gazeY: 0.5 },
+  up: { gazeX: 0, gazeY: 0.5 },
+  down: { gazeX: 0, gazeY: -0.5 },
   away: { gazeX: -0.6, gazeY: 0.15 },
 };
 
-/** 平滑系数：越接近 1 越跟手，越小越滞后 */
-const SMOOTH_FACTOR = 0.12;
+/** 帧率无关指数平滑时间常数（秒）：按生理惯性分层 */
+function channelTauSec(channel: ActingChannel): number {
+  if (channel === "eyeOpenL" || channel === "eyeOpenR" || channel === "gazeX" || channel === "gazeY") {
+    return 0.04; // 眨眼与眼跳扫视需快响应
+  }
+  if (
+    channel === "mouthForm" ||
+    channel === "browY_L" ||
+    channel === "browY_R" ||
+    channel === "browAngle_L" ||
+    channel === "browAngle_R" ||
+    channel === "browForm_L" ||
+    channel === "browForm_R"
+  ) {
+    return 0.1; // 眉眼与元音嘴型
+  }
+  return 0.22; // 头颈与躯干具有惯性阻尼感
+}
+
+function expSmoothingAlpha(dtSec: number, tauSec: number): number {
+  return 1 - Math.exp(-Math.max(0.001, dtSec) / Math.max(0.01, tauSec));
+}
 
 /** 本地固定展示时长（无 TTS 时） */
 const STATIC_PLAN_DURATION_MS = 4000;
@@ -38,6 +60,7 @@ export class AvatarActingController implements ActingController {
   private settings: ActingSettings;
   private idle: IdleLayer;
   private gestures = new GestureLayer();
+  private mood = new SessionMood();
 
   // 当前计划状态
   private currentTaskId: string | null = null;
@@ -47,6 +70,10 @@ export class AvatarActingController implements ActingController {
   private planStartMs = 0;
   private planDurationMs = STATIC_PLAN_DURATION_MS;
   private firedBeats = new Set<number>();
+
+  // 生成前预表现状态（listening / thinking）
+  private activeCue: { kind: ActingCueKind; untilMs: number } | null = null;
+  private lastUpdateMs = 0;
 
   // 平滑后的通道值
   private smoothed: ChannelValues = {};
@@ -60,9 +87,24 @@ export class AvatarActingController implements ActingController {
     this.model = model;
     this.profile = profile;
     this.smoothed = {};
+    this.lastUpdateMs = 0;
+  }
+
+  applyCue(kind: ActingCueKind, durationMs = 2600, nowMs = performance.now()): void {
+    this.activeCue = { kind, untilMs: nowMs + Math.max(400, durationMs) };
+    if (kind === "thinking") {
+      this.gestures.trigger("lookThinking", 0.55, nowMs);
+    } else {
+      this.gestures.trigger("leanIn", 0.45, nowMs);
+    }
+  }
+
+  boostMood(energyDelta: number, valenceDelta = 0, nowMs = performance.now()): void {
+    this.mood.boost(energyDelta, valenceDelta, nowMs);
   }
 
   applyPlan(taskId: string, plan: ActingPlan, emotion: string, intensity: number): void {
+    this.activeCue = null;
     this.currentTaskId = taskId;
     this.currentPlan = plan;
     this.currentEmotion = emotion;
@@ -72,6 +114,11 @@ export class AvatarActingController implements ActingController {
     this.firedBeats.clear();
     this.gestures.startPlan(taskId, this.planStartMs);
     this.gestures.trigger(plan.gesture, intensity, this.planStartMs);
+    if (emotion === "happy" || emotion === "excited" || emotion === "moved") {
+      this.mood.boost(0.08 * intensity, 0.08 * intensity, this.planStartMs);
+    } else if (emotion === "shy" || emotion === "gentle") {
+      this.mood.boost(0.04 * intensity, 0.06 * intensity, this.planStartMs);
+    }
   }
 
   setSpeechDuration(taskId: string, durationMs: number): void {
@@ -111,12 +158,41 @@ export class AvatarActingController implements ActingController {
   update(input: ActingFrameInput): void {
     if (!this.model || !this.profile) return;
 
-    // 1. 情绪基线
+    const dtSec =
+      this.lastUpdateMs > 0
+        ? Math.min(0.12, Math.max(0.004, (input.nowMs - this.lastUpdateMs) / 1000))
+        : 1 / 30;
+    this.lastUpdateMs = input.nowMs;
+
+    if (this.activeCue && input.nowMs >= this.activeCue.untilMs) {
+      this.activeCue = null;
+    }
+
+    // 1. 情绪基线 + 场内氛围底噪
     const baseline = emotionBaseline(this.currentEmotion);
+    const moodBase = this.settings.enabled ? this.mood.baselineOffsets(input.nowMs) : {};
+    const moodSample = this.mood.sample(input.nowMs);
     const intensity = this.settings.enabled ? this.settings.intensity * this.currentIntensity : 0;
 
-    // 2. 语义动作 / 节拍
+    // 2. 语义动作 / 节拍 / 语音韵律伴随微动 / 演唱摇曳
     const gestureValues = this.gestures.sample(input.nowMs);
+    const prosodyValues: ChannelValues = {};
+    if (this.settings.enabled || this.settings.idleLifeEnabled) {
+      if (input.speech === "speaking") {
+        const mouthEnergy = Math.max(0, Math.min(1, input.mouthOpen ?? 0));
+        const t = input.nowMs / 1000;
+        const energyScale = (0.35 + mouthEnergy * 0.65) * Math.max(0.3, this.settings.intensity);
+        prosodyValues.headPitch = Math.sin(t * 5.2) * 0.06 * energyScale - mouthEnergy * 0.05;
+        prosodyValues.headRoll = Math.sin(t * 2.1 + 0.7) * 0.06 * energyScale;
+        prosodyValues.headYaw = Math.sin(t * 1.4) * 0.04 * energyScale;
+      } else if (input.speech === "singing") {
+        const t = input.nowMs / 1000;
+        const swayScale = Math.max(0.4, this.settings.intensity);
+        prosodyValues.headRoll = Math.sin(t * 2.6) * 0.18 * swayScale;
+        prosodyValues.bodyRoll = Math.sin(t * 2.6 - 0.35) * 0.14 * swayScale;
+        prosodyValues.headPitch = Math.cos(t * 5.2) * 0.06 * swayScale;
+      }
+    }
 
     // 3. 待机生命感
     const idleValues = this.settings.idleLifeEnabled
@@ -125,46 +201,81 @@ export class AvatarActingController implements ActingController {
           gaze: this.settings.channels.gaze,
           breath: this.settings.channels.breath,
           head: this.settings.channels.head,
+          body: this.settings.channels.body,
         })
       : ({} as ChannelValues);
 
-    // 4. 注视目标
+    // 惊讶高强度时暂时抑制自动闭眼眨眼，避免违和
+    if (this.currentEmotion === "surprised" && intensity > 0.35) {
+      idleValues.eyeOpenL = 0;
+      idleValues.eyeOpenR = 0;
+    }
+
+    // 4. 注视目标（支持生成前思考/倾听线索）
+    const cueActive = this.activeCue !== null;
     const gazeTarget = this.currentPlan
       ? GAZE_DIRECTIONS[this.currentPlan.gaze] ?? GAZE_DIRECTIONS.audience
-      : GAZE_DIRECTIONS.audience;
+      : this.activeCue?.kind === "thinking"
+        ? { gazeX: -0.35, gazeY: 0.2 }
+        : GAZE_DIRECTIONS.audience;
 
     // 5. 按通道合并（只计算被开启且有来源的通道）
     const target: ChannelValues = {};
     for (const channel of allChannels()) {
       if (!this.isChannelEnabled(channel)) continue;
-      const hasActing = this.settings.enabled;
+      const planActive =
+        this.settings.enabled &&
+        (this.currentPlan !== null ||
+          this.currentIntensity > 0.001 ||
+          cueActive ||
+          moodBase[channel] !== undefined ||
+          Math.abs(this.smoothed[channel] ?? 0) > 0.005);
+      const hasGesture =
+        (this.settings.enabled || cueActive) && gestureValues[channel] !== undefined;
       const hasIdle = this.settings.idleLifeEnabled && idleValues[channel] !== undefined;
+      const hasProsody = prosodyValues[channel] !== undefined;
+      const hasMouthForm =
+        channel === "mouthForm" && input.speech !== "idle" && input.mouthForm !== undefined;
       const hasGaze =
-        (channel === "gazeX" || channel === "gazeY") && this.currentPlan;
-      if (!hasActing && !hasIdle && !hasGaze) continue;
+        this.settings.enabled &&
+        (channel === "gazeX" || channel === "gazeY") &&
+        (this.currentPlan !== null || cueActive);
+      if (!planActive && !hasGesture && !hasIdle && !hasGaze && !hasProsody && !hasMouthForm) {
+        continue;
+      }
 
       const base = baseline[channel] ?? 0;
-      const gesture = gestureValues[channel] ?? 0;
-      const idle = idleValues[channel] ?? 0;
+      const gesture = this.settings.enabled || cueActive ? (gestureValues[channel] ?? 0) : 0;
+      const idleScale =
+        channel === "headYaw" || channel === "headPitch" || channel === "headRoll"
+          ? moodSample.headActivity
+          : 1;
+      const idle = (idleValues[channel] ?? 0) * idleScale;
+      const prosody = prosodyValues[channel] ?? 0;
+      const moodDelta = moodBase[channel] ?? 0;
 
-      let value = base * intensity + idle;
+      let value = base * intensity + moodDelta + idle + prosody;
       if (channel === "gazeX" || channel === "gazeY") {
         // 注视目标作为情绪基线的补充，不被 idle 完全覆盖
-        const gazeBase = gazeTarget[channel] * intensity;
+        const gazeWeight = this.currentPlan ? intensity : cueActive ? 0.5 : 0;
+        const gazeBase = gazeTarget[channel] * gazeWeight;
         value = gazeBase + idle + gesture;
+      } else if (channel === "mouthForm" && input.speech !== "idle" && input.mouthForm !== undefined) {
+        value = value + gesture + input.mouthForm * 0.45;
       } else {
         value = value + gesture;
       }
       target[channel] = value;
     }
 
-    // 6. 平滑并写入模型（未激活的通道不覆盖，避免把 motion/expression 刷回默认值）
+    // 6. 帧率无关指数平滑并写入模型（未激活的通道不覆盖，避免把 motion/expression 刷回默认值）
     for (const channel of allChannels()) {
       const binding = this.profile.bindings[channel];
       if (!binding || !(channel in target)) continue;
       const desired = target[channel] ?? 0;
       const current = this.smoothed[channel] ?? 0;
-      const next = current + (desired - current) * SMOOTH_FACTOR;
+      const alpha = expSmoothingAlpha(dtSec, channelTauSec(channel));
+      const next = current + (desired - current) * alpha;
       this.smoothed[channel] = next;
 
       const targetValue =
@@ -176,7 +287,7 @@ export class AvatarActingController implements ActingController {
 
     // 7. 计划过期后自然淡出（回中立由 baseline=neutral + intensity 衰减完成）
     if (this.currentPlan && input.nowMs - this.planStartMs > this.planDurationMs + 1000) {
-      this.currentIntensity = Math.max(0, this.currentIntensity - 0.02);
+      this.currentIntensity = Math.max(0, this.currentIntensity - dtSec * 0.6);
       if (this.currentIntensity <= 0.001) {
         this.currentEmotion = "neutral";
         this.currentPlan = null;
@@ -188,6 +299,7 @@ export class AvatarActingController implements ActingController {
   reset(): void {
     this.gestures.reset();
     this.idle.reset();
+    this.activeCue = null;
     this.currentPlan = null;
     this.currentTaskId = null;
     this.currentEmotion = "neutral";

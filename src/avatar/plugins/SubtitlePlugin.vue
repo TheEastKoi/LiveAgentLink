@@ -49,10 +49,39 @@ const typewriter = computed(() => props.config.typewriter !== false);
 const typed = ref(0);
 let typeTimer = 0;
 
+function stopTypeTimer(): void {
+  if (typeTimer) {
+    window.clearInterval(typeTimer);
+    typeTimer = 0;
+  }
+}
+
+function startTypeTimer(): void {
+  if (typeTimer) return;
+  typeTimer = window.setInterval(() => {
+    const text = newest.value?.text ?? "";
+    if (!active.value || !typewriter.value || typed.value >= text.length) {
+      if (!typewriter.value) typed.value = text.length;
+      stopTypeTimer();
+      return;
+    }
+    typed.value = Math.min(text.length, typed.value + 1);
+  }, 45);
+}
+
 watch(
-  () => newest.value?.id ?? "",
-  () => {
-    typed.value = typewriter.value ? 0 : (newest.value?.text ?? "").length;
+  () => [newest.value?.id ?? "", newest.value?.text ?? "", active.value] as const,
+  ([id, text, isActive], prev) => {
+    const prevId = prev?.[0];
+    if (id !== prevId) {
+      typed.value = typewriter.value ? 0 : text.length;
+    }
+    if (isActive && typewriter.value && typed.value < text.length) {
+      startTypeTimer();
+    } else if (!isActive || !typewriter.value) {
+      if (!typewriter.value) typed.value = text.length;
+      stopTypeTimer();
+    }
   },
   { immediate: true },
 );
@@ -72,35 +101,44 @@ onMounted(() => {
   tickTimer = window.setInterval(() => {
     now.value = Date.now();
   }, 500);
-  typeTimer = window.setInterval(() => {
-    const text = newest.value?.text ?? "";
-    if (!typewriter.value) {
-      typed.value = text.length;
-      return;
-    }
-    if (typed.value < text.length) typed.value = Math.min(text.length, typed.value + 1);
-  }, 50);
 });
 
 onBeforeUnmount(() => {
   window.clearInterval(tickTimer);
-  window.clearInterval(typeTimer);
+  stopTypeTimer();
 });
 </script>
 
 <template>
-  <PluginShell v-if="active" :appearance="appearance" :font-scale="2.4">
-    <div class="plugin-subtitle" :class="{ 'is-active': active }">
-      <div v-for="line in lines" v-show="active" :key="line.id" class="ps-line">
-        <span class="ps-text">
-          {{ shownText(line) }}<span v-if="typing && line.id === newest?.id" class="ps-caret" />
-        </span>
+  <div class="plugin-subtitle-wrap" :class="{ 'is-active': active }">
+    <PluginShell :appearance="appearance" :font-scale="2.4">
+      <div class="plugin-subtitle" :class="{ 'is-active': active }">
+        <div v-for="line in lines" :key="line.id" class="ps-line">
+          <span class="ps-text">
+            {{ shownText(line) }}<span v-if="typing && line.id === newest?.id" class="ps-caret" />
+          </span>
+        </div>
       </div>
-    </div>
-  </PluginShell>
+    </PluginShell>
+  </div>
 </template>
 
 <style scoped>
+.plugin-subtitle-wrap {
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transform: translateY(0.5em);
+  pointer-events: none;
+  transition:
+    opacity 360ms ease,
+    transform 360ms cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+
+.plugin-subtitle-wrap.is-active {
+  opacity: 1;
+  transform: none;
+}
 .plugin-subtitle {
   display: flex;
   flex-direction: column;

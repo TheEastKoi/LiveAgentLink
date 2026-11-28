@@ -32,7 +32,24 @@ const maxLines = computed(() => {
 /** 面板模式：最近 N 条，最新的在底部 */
 const panelLines = computed(() => (feed?.danmaku ?? []).slice(-maxLines.value));
 
-/** 漂浮模式：屏幕内漂浮的若干条 */
+/** 漂浮模式：每条弹幕分配稳定轨道序号，避免旧消息淘汰时导致存活项动画延迟跳变 */
+const floatDelays = new Map<string, number>();
+let floatSeq = 0;
+
+function delayOfLine(id: string): string {
+  let slot = floatDelays.get(id);
+  if (slot === undefined) {
+    slot = floatSeq % 4;
+    floatSeq += 1;
+    floatDelays.set(id, slot);
+    if (floatDelays.size > 60) {
+      const oldest = floatDelays.keys().next().value;
+      if (oldest) floatDelays.delete(oldest);
+    }
+  }
+  return `${(slot * 0.45).toFixed(2)}s`;
+}
+
 const floatLines = computed(() => {
   const list = feed?.danmaku ?? [];
   return list.slice(-Math.min(maxLines.value, 6));
@@ -69,7 +86,7 @@ function formatTime(ts: number): string {
   <div v-else class="plugin-danmaku-float" :style="{ fontSize: floatFontSize }">
     <div class="pdf-track">
       <span
-        v-for="(line, index) in floatLines"
+        v-for="line in floatLines"
         :key="line.id"
         class="pdf-line"
         :style="{
@@ -77,7 +94,7 @@ function formatTime(ts: number): string {
           fontFamily: appearance.fontFamily || undefined,
           fontWeight: appearance.bold ? 700 : 400,
           animationDuration: `${Math.round(9 / speed)}s`,
-          animationDelay: `${index * 1.1}s`,
+          animationDelay: delayOfLine(line.id),
         }"
       >
         <template v-if="showUser">{{ line.user }}：</template>{{ line.text }}

@@ -278,21 +278,26 @@ async fn save_assistant_config(
             &serde_json::to_value(&config).map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
+    let prev = state.assistant.config();
+    let danmaku_target_changed = prev.danmaku_source != config.danmaku_source
+        || prev.room_url.trim() != config.room_url.trim();
     state.assistant.update_config(config);
     // 弹幕来源或房间变化时同步直连客户端（插件模式则确保直连已停止）
-    let config = state.assistant.config();
-    if config.danmaku_source == "direct" && !config.room_url.trim().is_empty() {
-        state
-            .danmaku
-            .restart(
-                app,
-                bridge.inner().clone(),
-                config.room_url,
-                state.danmaku_device_id.clone(),
-            )
-            .await;
-    } else {
-        state.danmaku.stop().await;
+    if danmaku_target_changed {
+        let config = state.assistant.config();
+        if config.danmaku_source == "direct" && !config.room_url.trim().is_empty() {
+            state
+                .danmaku
+                .restart(
+                    app,
+                    bridge.inner().clone(),
+                    config.room_url,
+                    state.danmaku_device_id.clone(),
+                )
+                .await;
+        } else {
+            state.danmaku.stop().await;
+        }
     }
     Ok(())
 }
@@ -369,7 +374,7 @@ fn enqueue_host_message(
     } else {
         None
     };
-    let outcome = state.reply_queue.enqueue(
+    let outcome = state.reply_queue.enqueue_with_performance(
         NewTask {
             room_id: String::new(),
             event_id: None,
@@ -388,16 +393,9 @@ fn enqueue_host_message(
             output_policy: policy,
             host_insert_mode: Some(HostInsertMode::Next),
         },
+        task_performance,
         now_ms(),
     );
-    // performance 在入队后回填（NewTask 不携带，避免与生成结果混淆）
-    if outcome.accepted {
-        if let Some(performance) = task_performance {
-            state
-                .reply_queue
-                .set_task_performance(&outcome.task.task_id, performance);
-        }
-    }
     if !outcome.accepted {
         let detail = outcome
             .task
@@ -571,7 +569,12 @@ fn get_acting_bindings(
 
 /// 解析皮肤目录，并拒绝越界路径。
 fn live2d_model_dir(state: &AppState, model_id: &str) -> Result<std::path::PathBuf, String> {
-    if model_id.trim().is_empty() || model_id.contains("..") || model_id.contains(':') {
+    if model_id.trim().is_empty()
+        || model_id.contains("..")
+        || model_id.contains(':')
+        || model_id.starts_with('/')
+        || model_id.starts_with('\\')
+    {
         return Err("皮肤 ID 不合法".to_owned());
     }
     let root = state
@@ -579,11 +582,14 @@ fn live2d_model_dir(state: &AppState, model_id: &str) -> Result<std::path::PathB
         .read()
         .map_err(|error| error.to_string())?
         .clone();
+    let canon_root = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
     let dir = root.join(model_id.replace('\\', "/"));
-    if !dir.is_dir() {
-        return Err(format!("皮肤目录不存在：{}", dir.to_string_lossy()));
+    let canon_dir = std::fs::canonicalize(&dir)
+        .map_err(|_| format!("皮肤目录不存在：{}", dir.to_string_lossy()))?;
+    if !canon_dir.starts_with(&canon_root) || !canon_dir.is_dir() {
+        return Err("皮肤 ID 不合法".to_owned());
     }
-    Ok(dir)
+    Ok(canon_dir)
 }
 
 /// 动作编排：读取皮肤的 cdi3 参数表与已有动作列表。
@@ -1554,6 +1560,11 @@ fn song_snapshot(state: State<'_, AppState>) -> SongSnapshot {
 }
 
 #[tauri::command]
+fn mark_song_started(state: State<'_, AppState>) {
+    state.songs.reset_current_started_at(now_ms());
+}
+
+#[tauri::command]
 fn list_audience(state: State<'_, AppState>) -> Vec<AudienceRecord> {
     state.audience.list()
 }
@@ -1597,33 +1608,34 @@ fn list_audience_page(
     AudiencePage { total, items }
 }
 
-fn persist_audience(state: &AppState) -> Result<(), String> {
-    let audience: std::collections::HashMap<_, _> = state
-        .audience
-        .list()
-        .into_iter()
-        .map(|record| (record.user_id.clone(), record))
-        .collect();
+fn persist_audience_user(state: &AppState, user_id: &str, nickname: &str) -> Result<(), String> {
+    let Some((key, record)) = state.audience.record_snapshot(user_id, nickname) else {
+        return Ok(());
+    };
+    let json = serde_json::to_string(&record).map_err(|error| error.to_string())?;
     state
         .repository
-        .save_json_setting(
-            "assistant_audience",
-            &serde_json::to_value(audience).map_err(|error| error.to_string())?,
-        )
+        .upsert_audience_record(&key, &record.nickname, &json, record.last_seen_at)
         .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 fn remove_audience(user_ids: Vec<String>, state: State<'_, AppState>) -> Result<usize, String> {
-    let removed = state.audience.remove(&user_ids);
-    persist_audience(&state)?;
+    let (removed, keys) = state.audience.remove_returning_keys(&user_ids);
+    state
+        .repository
+        .delete_audience_records(&keys)
+        .map_err(|error| error.to_string())?;
     Ok(removed)
 }
 
 #[tauri::command]
 fn clear_audience(state: State<'_, AppState>) -> Result<(), String> {
     state.audience.clear();
-    persist_audience(&state)
+    state
+        .repository
+        .clear_audience_records()
+        .map_err(|error| error.to_string())
 }
 
 /// 来源 → 前端可读标签
@@ -1740,6 +1752,22 @@ fn scene_hit_task(
     } else {
         hit.user_id.clone()
     };
+    let mut targets = Vec::new();
+    if !user_id.is_empty() || !nickname.is_empty() {
+        targets.push(AudienceTarget {
+            user_id,
+            nickname_snapshot: nickname,
+        });
+    }
+    for extra_id in &hit.extra_users {
+        let extra = extra_id.trim();
+        if !extra.is_empty() && !targets.iter().any(|t| t.user_id == extra) {
+            targets.push(AudienceTarget {
+                user_id: extra.to_owned(),
+                nickname_snapshot: String::new(),
+            });
+        }
+    }
     NewTask {
         room_id: room_id.to_owned(),
         event_id: Some(hit.event_id.clone()),
@@ -1747,14 +1775,7 @@ fn scene_hit_task(
         scene_id: Some(hit.rule.id.clone()),
         source,
         priority,
-        targets: if user_id.is_empty() && nickname.is_empty() {
-            Vec::new()
-        } else {
-            vec![AudienceTarget {
-                user_id,
-                nickname_snapshot: nickname,
-            }]
-        },
+        targets,
         trigger_text: hit.trigger_text.clone(),
         dispatch_context: DispatchContextSnapshot { tab_id, simulated },
         generation_context,
@@ -2124,19 +2145,11 @@ async fn process_assistant_event(
     let config = state.assistant.config();
     let mut records: Vec<AssistantDispatch> = Vec::new();
     if let Some(update) = state.audience.record_event(&event, now_ms()) {
-        let audience: std::collections::HashMap<_, _> = state
-            .audience
-            .list()
-            .into_iter()
-            .map(|record| (record.user_id.clone(), record))
-            .collect();
-        state
-            .repository
-            .save_json_setting(
-                "assistant_audience",
-                &serde_json::to_value(audience).map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
+        persist_audience_user(
+            state.inner(),
+            &update.record.user_id,
+            &update.record.nickname,
+        )?;
         if update.level_up && settings.enabled {
             for hit in state
                 .assistant
@@ -2205,10 +2218,10 @@ async fn process_assistant_event(
         });
     }
 
-    // 观众记忆：问“还记得我吗/上次”时按记忆原文回一句（原文入队，不经 AI）
-    let mut has_reply = !records.is_empty();
+    // 观众记忆：问“还记得我吗/上次”时；开启 AI 时注入结构化老粉记忆由 AI 自然作答，未开 AI 时走模板兜底
+    let mut has_reply = false;
     if !has_reply {
-        if let Some(memory) = state.audience.memory_reply(&event) {
+        if let Some(fallback_memory) = state.audience.memory_reply(&event) {
             if let Err(error) = state
                 .assistant
                 .reserve_external(&event_user_id_for_memory(&event))
@@ -2222,6 +2235,7 @@ async fn process_assistant_event(
                 });
             } else {
                 has_reply = true;
+                let use_ai = config.ai_enabled && config.interaction_enabled;
                 records.push(submit_task(
                     state.inner(),
                     NewTask {
@@ -2248,10 +2262,17 @@ async fn process_assistant_event(
                         trigger_text: event.content.clone().unwrap_or_default(),
                         dispatch_context: DispatchContextSnapshot { tab_id, simulated },
                         generation_context: GenerationContextSnapshot {
+                            event_type: "chat".to_owned(),
+                            trigger_kind: "memory".to_owned(),
                             scene_name: Some("观众记忆".to_owned()),
+                            scene_ai_prompt: if use_ai {
+                                Some("这是老粉在考你是否记得他：结合下方亲密度等级、连续签到天数和具体互动记忆，温暖自然地回应，不要机械念清单。".to_owned())
+                            } else {
+                                None
+                            },
                             ..GenerationContextSnapshot::default()
                         },
-                        text: Some(memory),
+                        text: if use_ai { None } else { Some(fallback_memory) },
                         output_policy: voice_policy(&config, config.ai_tts_enabled),
                         host_insert_mode: None,
                     },
@@ -2264,6 +2285,7 @@ async fn process_assistant_event(
     let scene_hits: Vec<SceneHit>;
     if !has_reply && config.interaction_enabled {
         let planned = state.assistant.plan_event(&event, now_ms());
+        let no_skipped = planned.skipped.is_empty();
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
             task_id: None,
             rule_name: "规则限流".to_owned(),
@@ -2290,7 +2312,14 @@ async fn process_assistant_event(
                 scene_hit_task(hit, &event.room_id, tab_id, simulated, &config, news_topic),
             ));
         }
-        if scene_hits.is_empty() && event.event_type == protocol::AssistantEventType::Chat {
+        if scene_hits.is_empty()
+            && no_skipped
+            && event.event_type == protocol::AssistantEventType::Chat
+            && state
+                .assistant
+                .reserve_general_chat(&event, now_ms())
+                .is_ok()
+        {
             if let Some(user) = event.user.as_ref() {
                 let (nickname, user_id) = (user.nickname.clone(), user.id.clone());
                 let trigger_text = event.content.clone().unwrap_or_default();
@@ -2585,7 +2614,7 @@ impl LiveInteractionIO {
             .and_then(|value| serde_json::from_value::<AiPerformanceAllow>(value.clone()).ok());
         let allowed = |name: &str, list: &Option<Vec<String>>| {
             list.as_ref()
-                .is_none_or(|allowed| allowed.iter().any(|item| item == name))
+                .is_none_or(|allowed| allowed.is_empty() || allowed.iter().any(|item| item == name))
         };
         let motions = catalog
             .motions
@@ -2680,7 +2709,7 @@ impl InteractionIO for LiveInteractionIO {
                 );
             }
             system.push_str(&format!(
-                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）、\\\"acting\\\"（可选对象，包含 gaze/gesture/beats）。",
+                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）、\"acting\"（可选对象，包含 gaze/gesture/beats）。",
                 if performance_only {
                     String::new()
                 } else {
@@ -2689,7 +2718,7 @@ impl InteractionIO for LiveInteractionIO {
                 interaction::EMOTIONS.join("/")
             ));
             system.push_str(&format!(
-                "\\nacting.gaze 取值 {}；acting.gesture 取值 {}；acting.beats 为数组，元素 {{\\\"at\\\":0~1, \\\"action\\\":\\\"{}\\\", \\\"strength\\\":0~1}}，at 是相对本轮语音时长的触发位置。",
+                "\nacting.gaze 取值 {}；acting.gesture 取值 {}；acting.beats 为数组，元素 {{\"at\":0~1, \"action\":\"{}\", \"strength\":0~1}}，at 是相对本轮语音时长的触发位置。",
                 interaction::GAZE_INTENTS.join("/"),
                 interaction::GESTURE_INTENTS.join("/"),
                 interaction::BEAT_ACTIONS.join("/")
@@ -2777,13 +2806,16 @@ impl InteractionIO for LiveInteractionIO {
                     user.push_str(&format!("{role}: {content}\n"));
                 }
             }
-            // 阶段三：观众记忆以结构化方式注入（只使用明确发生过的互动）
-            let memories = state.audience.memories(&target.user_id);
-            if !memories.is_empty() {
-                user.push_str("【他的互动记忆】\n");
-                for memory in memories.iter().rev().take(4).rev() {
-                    user.push_str(&format!("- {memory}\n"));
-                }
+            // 阶段三+：结构化老粉记忆（亲密度等级、连续天数、关注状态与近期具体互动）
+            if let Some(memory_summary) = state
+                .audience
+                .memory_context(&target.user_id, &target.nickname_snapshot)
+            {
+                user.push_str(
+                    "【他的老粉档案与互动记忆（真实记录，可在合适时自然提及，不要机械背诵）】\n",
+                );
+                user.push_str(&memory_summary);
+                user.push('\n');
             }
         }
         // 阶段三：观众情绪类弹幕优先共情，不插入无关话题或资讯
@@ -2923,9 +2955,14 @@ impl InteractionIO for LiveInteractionIO {
     fn enqueue_public(&self, task: &QueueTask, text: &str) -> Result<String, String> {
         let state = self.app.state::<AppState>();
         let bridge = self.app.state::<BridgeService>();
-        // 任务使用入队时保存的 tab_id，不读当前最新标签页
+        // 优先使用入队时记录的 tab_id；直连/系统/主播等入队时 tab_id<=0 则回落到当前已连接的浏览器标签页
+        let tab_id = if task.dispatch_context.tab_id > 0 {
+            task.dispatch_context.tab_id
+        } else {
+            bridge.latest_tab_id()
+        };
         let ticket = bridge
-            .enqueue(task.dispatch_context.tab_id, text.to_owned())
+            .enqueue(tab_id, text.to_owned())
             .map(|command| command.id)?;
         // 防自回显：自己刚发出去的公屏内容不再触发回复
         state.assistant.note_sent(text, now_ms());
@@ -2934,6 +2971,20 @@ impl InteractionIO for LiveInteractionIO {
 
     fn emit(&self, event: &str, payload: serde_json::Value) {
         let _ = self.app.emit(event, payload);
+    }
+
+    fn on_generating_started(&self, task: &QueueTask) {
+        if task.source == TaskSource::Host || task.source == TaskSource::System {
+            return;
+        }
+        let _ = self.app.emit(
+            "avatar-acting-cue",
+            serde_json::json!({
+                "kind": "thinking",
+                "taskId": task.task_id,
+                "source": task.source,
+            }),
+        );
     }
 
     fn on_task_finished(&self, _task: &QueueTask) {}
@@ -2953,13 +3004,36 @@ impl TextGenerator for OpenAiTextGenerator {
     {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            let max_chars = state.assistant.config().max_reply_chars;
+            let config = state.assistant.config();
+            let json_mode =
+                config.ai_performance_enabled || task.generation_context.performance_only;
             let messages = vec![
                 serde_json::json!({ "role": "system", "content": system }),
                 serde_json::json!({ "role": "user", "content": user }),
             ];
-            let _ = task;
-            let (text, tokens) = state.assistant.generate_text(max_chars, messages).await?;
+            let (text, tokens) = if json_mode {
+                state
+                    .assistant
+                    .generate_with(1200, 450, "", false, messages)
+                    .await?
+            } else {
+                let app_handle = self.app.clone();
+                let task_id = task.task_id.clone();
+                let source = task.source;
+                state
+                    .assistant
+                    .generate_text_stream(config.effective_max_chars(), messages, |partial| {
+                        let _ = app_handle.emit(
+                            "assistant-subtitle-stream",
+                            serde_json::json!({
+                                "taskId": task_id,
+                                "text": partial,
+                                "source": source,
+                            }),
+                        );
+                    })
+                    .await?
+            };
             Ok(reply_queue::GenerationOutput {
                 text,
                 tokens,
@@ -3082,16 +3156,51 @@ pub fn run() {
             bridge
                 .set_room_url(&assistant_config.room_url)
                 .map_err(std::io::Error::other)?;
-            let audience = repository
-                .load_json_setting("assistant_audience")
+            // 优先从规范化 audience_records 表加载；若为空且存在旧版 settings.assistant_audience JSON，
+            // 则在事务中一次性迁移并清理旧 JSON 键，避免高并发写入整包瓶颈。
+            let mut audience: std::collections::HashMap<String, AudienceRecord> = repository
+                .load_audience_records()
                 .map_err(std::io::Error::other)?
-                .and_then(|value| {
-                    serde_json::from_value::<std::collections::HashMap<String, AudienceRecord>>(
-                        value,
-                    )
-                    .ok()
+                .into_iter()
+                .filter_map(|(key, json_str)| {
+                    serde_json::from_str::<AudienceRecord>(&json_str)
+                        .ok()
+                        .map(|record| (key, record))
                 })
-                .unwrap_or_default();
+                .collect();
+            if audience.is_empty() {
+                if let Some(legacy_audience) = repository
+                    .load_json_setting("assistant_audience")
+                    .map_err(std::io::Error::other)?
+                    .and_then(|value| {
+                        serde_json::from_value::<std::collections::HashMap<String, AudienceRecord>>(
+                            value,
+                        )
+                        .ok()
+                    })
+                {
+                    if !legacy_audience.is_empty() {
+                        let batch: Vec<(String, String, String, i64)> = legacy_audience
+                            .iter()
+                            .filter_map(|(key, record)| {
+                                serde_json::to_string(record).ok().map(|json| {
+                                    (
+                                        key.clone(),
+                                        record.nickname.clone(),
+                                        json,
+                                        record.last_seen_at,
+                                    )
+                                })
+                            })
+                            .collect();
+                        repository
+                            .upsert_audience_batch(&batch)
+                            .map_err(std::io::Error::other)?;
+                        audience = legacy_audience;
+                    }
+                    let _ = repository.delete_json_setting("assistant_audience");
+                }
+            }
             let startup_danmaku_source = assistant_config.danmaku_source.clone();
             let startup_room_url = assistant_config.room_url.clone();
             let danmaku_device_id = match repository.load_json_setting("danmaku_device_id") {
@@ -3248,6 +3357,7 @@ pub fn run() {
             song_playlist_playing,
             skip_song,
             song_snapshot,
+            mark_song_started,
             song_lyrics,
             song_cover,
             check_sing_engine,

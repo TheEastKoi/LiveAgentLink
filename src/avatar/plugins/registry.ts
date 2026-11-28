@@ -93,6 +93,12 @@ export function appearanceOf(config: Record<string, unknown> | undefined): Plugi
     borderType = raw.borderType;
   } else if (image(raw.borderImage)) {
     borderType = "image";
+  } else if (
+    typeof raw.borderColor === "string" &&
+    raw.borderColor.trim() &&
+    num(raw.borderWidth, 0, 40, base.borderWidth) > 0
+  ) {
+    borderType = "solid";
   } else {
     borderType = "none";
   }
@@ -154,10 +160,15 @@ export function backdropStyle(appearance: PluginAppearance): Record<string, stri
   };
   if (appearance.bgImage && appearance.bgImageLayer !== "top") {
     // 背景图叠在填充色之上（「内容上」图层时移到内容层之上，见 bgImageTop）
-    style.backgroundImage =
-      colorLayer === "transparent"
-        ? `url("${appearance.bgImage}")`
-        : `url("${appearance.bgImage}"), ${colorLayer}`;
+    if (appearance.bgType === "solid") {
+      style.backgroundColor = colorLayer;
+      style.backgroundImage = `url("${appearance.bgImage}")`;
+    } else {
+      style.backgroundImage =
+        colorLayer === "transparent"
+          ? `url("${appearance.bgImage}")`
+          : `url("${appearance.bgImage}"), ${colorLayer}`;
+    }
     style.backgroundSize = "100% 100%";
     style.backgroundPosition = "center";
     style.backgroundRepeat = "no-repeat";

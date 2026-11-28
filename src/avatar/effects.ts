@@ -517,6 +517,7 @@ export function startAvatarBurst(
   const cleanup = (): void => {
     window.clearTimeout(fadeTimer);
     stop();
+    canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
     canvas.style.opacity = "";
     canvas.style.transition = "";
   };

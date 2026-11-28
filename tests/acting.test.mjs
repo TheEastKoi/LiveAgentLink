@@ -8,10 +8,24 @@ import {
   toModelOffset,
   readModelParameters,
 } from "../src/avatar/acting/parameters.ts";
-import { IdleLayer } from "../src/avatar/acting/idle.ts";
+import { IdleLayer, SaccadeGazeState } from "../src/avatar/acting/idle.ts";
 import { GestureLayer } from "../src/avatar/acting/gestures.ts";
+import { SessionMood } from "../src/avatar/acting/mood.ts";
+import { AvatarActingController, defaultSettings } from "../src/avatar/acting/AvatarActingController.ts";
 
-const EMOTIONS = ["neutral", "gentle", "happy", "excited", "moved", "surprised", "calm"];
+const EMOTIONS = [
+  "neutral",
+  "gentle",
+  "happy",
+  "excited",
+  "moved",
+  "surprised",
+  "calm",
+  "shy",
+  "pout",
+  "apologetic",
+  "curious",
+];
 
 function fakeModel(ids, { min = -1, max = 1, def = 0 } = {}) {
   const n = ids.length;
@@ -132,4 +146,125 @@ test("参数数量为 0 的模型不产生绑定也不会抛错", () => {
   assert.deepEqual(readModelParameters(fakeModel([])), []);
   const profile = buildActingProfile("empty", fakeModel([]));
   assert.deepEqual(profile.bindings, {});
+});
+
+test("待机层双眼同步眨眼，且 body 通道可独立关闭", () => {
+  const idle = new IdleLayer(3);
+  let sawBlink = false;
+  for (let ms = 0; ms <= 15_000; ms += 33) {
+    const values = idle.sample(ms, { blink: true, gaze: false, breath: false, head: true, body: false });
+    assert.equal(values.eyeOpenL, values.eyeOpenR, `第 ${ms}ms 左右眼眨眼应完全同步`);
+    if ((values.eyeOpenL ?? 0) < -0.1) sawBlink = true;
+    assert.equal(values.bodyYaw, undefined, "关闭 body 通道后不应产生 bodyYaw");
+    assert.equal(values.bodyRoll, undefined, "关闭 body 通道后不应产生 bodyRoll");
+    assert.notEqual(values.headYaw, undefined, "开启 head 通道后应保留 headYaw");
+  }
+  assert.equal(sawBlink, true, "15 秒内应至少触发一次同步眨眼");
+});
+
+test("摇头动作在周期内包含正负双向摆动并平滑回零", () => {
+  const layer = new GestureLayer();
+  layer.startPlan("shake-test", 0);
+  layer.trigger("shake", 0.8, 0);
+  let minYaw = 0;
+  let maxYaw = 0;
+  for (let ms = 0; ms <= 900; ms += 20) {
+    const yaw = layer.sample(ms).headYaw ?? 0;
+    if (yaw < minYaw) minYaw = yaw;
+    if (yaw > maxYaw) maxYaw = yaw;
+  }
+  assert.ok(maxYaw > 0.1, `摇头应向正方向摆动，实际 max=${maxYaw}`);
+  assert.ok(minYaw < -0.1, `摇头应向负方向摆动，实际 min=${minYaw}`);
+  const endYaw = layer.sample(1100).headYaw ?? 0;
+  assert.ok(Math.abs(endYaw) < 0.01, `摇头结束后应归零，实际 ${endYaw}`);
+});
+
+test("新增手势 doubleNod/leanIn/excitedBounce 产生有效偏移并在结束后归零", () => {
+  for (const gesture of ["doubleNod", "leanIn", "excitedBounce"]) {
+    const layer = new GestureLayer();
+    layer.startPlan(`g-${gesture}`, 0);
+    layer.trigger(gesture, 0.85, 0);
+    let maxAbs = 0;
+    for (let ms = 0; ms <= 1000; ms += 25) {
+      const sample = layer.sample(ms);
+      for (const value of Object.values(sample)) {
+        assert.equal(Number.isFinite(value), true);
+        maxAbs = Math.max(maxAbs, Math.abs(value));
+      }
+    }
+    assert.ok(maxAbs > 0.05, `${gesture} 未产生有效动作幅度: ${maxAbs}`);
+    const later = layer.sample(2000);
+    for (const value of Object.values(later)) {
+      assert.ok(Math.abs(value) < 0.01, `${gesture} 未归零: ${value}`);
+    }
+  }
+});
+
+test("SessionMood 按半衰期衰减并在上下界内累计", () => {
+  const mood = new SessionMood();
+  mood.boost(0.6, 0.5, 1000);
+  const s1 = mood.sample(1000);
+  assert.equal(s1.energy, 0.6);
+  assert.equal(s1.valence, 0.5);
+  assert.ok(s1.headActivity > 1);
+  // 过界 clamp
+  mood.boost(2, 2, 1000);
+  const sMax = mood.sample(1000);
+  assert.equal(sMax.energy, 1);
+  assert.equal(sMax.valence, 1);
+  // 经过一个 energy 半衰期（90s），energy 衰减到约 0.5
+  const sHalf = mood.sample(1000 + 90_000);
+  assert.ok(sHalf.energy > 0.45 && sHalf.energy < 0.55, `energy 半衰期偏差: ${sHalf.energy}`);
+});
+
+test("SaccadeGazeState 在注视期间保持有限值并在多次采样间切换注视点", () => {
+  const gaze = new SaccadeGazeState();
+  const points = [];
+  for (let ms = 0; ms <= 10_000; ms += 250) {
+    const pt = gaze.sample(ms, 5);
+    assert.equal(Number.isFinite(pt.gazeX), true);
+    assert.equal(Number.isFinite(pt.gazeY), true);
+    assert.ok(Math.abs(pt.gazeX) <= 0.6 && Math.abs(pt.gazeY) <= 0.5);
+    points.push(pt);
+  }
+  const minX = Math.min(...points.map((p) => p.gazeX));
+  const maxX = Math.max(...points.map((p) => p.gazeX));
+  assert.ok(maxX - minX > 0.05, `扫视范围过小: ${maxX - minX}`);
+});
+
+test("AvatarActingController applyCue 与 boostMood 正常驱动模型写入有限值", () => {
+  const written = new Map();
+  const base = fakeModel([
+    "ParamAngleX",
+    "ParamAngleY",
+    "ParamAngleZ",
+    "ParamEyeBallX",
+    "ParamEyeBallY",
+    "ParamEyeLOpen",
+    "ParamEyeROpen",
+    "ParamMouthForm",
+    "ParamBreath",
+  ]);
+  base.getParameterValue = (id) => written.get(id) ?? 0;
+  base.setParameterRaw = (id, v) => {
+    written.set(id, v);
+  };
+  const settings = defaultSettings();
+  settings.enabled = true;
+  const controller = new AvatarActingController(settings);
+  controller.rebuildProfile("m1", base);
+  controller.boostMood(0.3, 0.25, 100);
+  controller.applyCue("thinking", 2000, 100);
+  controller.update({
+    nowMs: 133,
+    speech: "speaking",
+    mouthOpen: 0.7,
+    mouthForm: 0.4,
+    motionPlaying: false,
+    expressionActive: false,
+  });
+  assert.ok(written.size >= 4, "应至少写入多个面部与头部参数");
+  for (const [id, val] of written) {
+    assert.equal(Number.isFinite(val), true, `${id} 非有限值: ${val}`);
+  }
 });

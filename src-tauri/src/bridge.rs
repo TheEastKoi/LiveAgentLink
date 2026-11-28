@@ -1,4 +1,12 @@
-use std::{collections::VecDeque, net::TcpListener, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use axum::{
     extract::State,
@@ -94,6 +102,7 @@ pub struct BridgeService {
     commands: std::sync::Arc<Mutex<VecDeque<OutgoingCommand>>>,
     notify: std::sync::Arc<Notify>,
     room_id: std::sync::Arc<std::sync::RwLock<String>>,
+    latest_tab_id: std::sync::Arc<AtomicI32>,
     live2d_root: SharedLive2dRoot,
     live3d_root: SharedLive3dRoot,
     sing_root: std::path::PathBuf,
@@ -117,6 +126,7 @@ impl BridgeService {
             commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             notify: std::sync::Arc::new(Notify::new()),
             room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
+            latest_tab_id: std::sync::Arc::new(AtomicI32::new(0)),
             live2d_root,
             live3d_root,
             sing_root,
@@ -141,9 +151,11 @@ impl BridgeService {
         if let Some(hook) = hook {
             let detail = result
                 .warning
-                .clone()
-                .or_else(|| result.error.clone())
-                .unwrap_or_default();
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(result.error.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_default()
+                .to_owned();
             hook(result.id.clone(), result.ok, detail);
         }
     }
@@ -189,6 +201,29 @@ impl BridgeService {
 
     pub fn sing_root(&self) -> std::path::PathBuf {
         self.sing_root.clone()
+    }
+
+    pub fn latest_tab_id(&self) -> i32 {
+        self.latest_tab_id.load(Ordering::Relaxed)
+    }
+
+    pub fn note_tab_id(&self, tab_id: i32, page_url: &str) {
+        if tab_id <= 0 {
+            return;
+        }
+        let bound = self
+            .room_id
+            .read()
+            .map(|room| room.clone())
+            .unwrap_or_default();
+        if !bound.is_empty() && !page_url.is_empty() {
+            let page_room = protocol::room_id_from_url(page_url);
+            if !page_room.is_empty() && page_room != bound && !should_adopt_room(&bound, &page_room)
+            {
+                return;
+            }
+        }
+        self.latest_tab_id.store(tab_id, Ordering::Relaxed);
     }
 
     pub fn set_room_url(&self, input: &str) -> Result<String, String> {
@@ -392,20 +427,28 @@ fn static_not_found() -> Response {
 }
 
 async fn serve_static_file(root: &std::path::Path, rel: &str, model_mimes: bool) -> Response {
-    if rel
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "..")
+    if rel.contains('\\')
+        || rel.contains(':')
+        || rel.starts_with('/')
+        || rel
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
         return static_not_found();
     }
-    let path = root.join(rel);
-    if !path.is_file() {
-        return static_not_found();
-    }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
         return static_not_found();
     };
-    let mime = match path
+    let Ok(canon_path) = std::fs::canonicalize(root.join(rel)) else {
+        return static_not_found();
+    };
+    if !canon_path.starts_with(&canon_root) || !canon_path.is_file() {
+        return static_not_found();
+    }
+    let Ok(bytes) = tokio::fs::read(&canon_path).await else {
+        return static_not_found();
+    };
+    let mime = match canon_path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
@@ -449,6 +492,7 @@ async fn receive_frame(
     Json(frame): Json<FrameEnvelope>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&service, &headers)?;
+    service.note_tab_id(frame.tab_id, &frame.page_url);
     let bytes = STANDARD
         .decode(frame.b64.as_bytes())
         .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -472,6 +516,7 @@ async fn receive_page(
     Json(page): Json<PageEnvelope>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&service, &headers)?;
+    service.note_tab_id(page.tab_id, &page.page_url);
     service
         .app
         .emit("assistant-page", page)

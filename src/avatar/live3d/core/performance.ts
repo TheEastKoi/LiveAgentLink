@@ -179,3 +179,38 @@ export function cameraPosition(key: Live3dCameraKey): [number, number, number] {
     key.target[2] + Math.cos(azimuth) * horizontal,
   ];
 }
+
+/** 相机笛卡尔坐标 + 注视点 → 球坐标关键帧（OrbitControls 交互采样用） */
+export function cameraStateToKey(
+  position: [number, number, number],
+  target: [number, number, number],
+  fov: number,
+  time: number,
+  label = "交互采样",
+  id = `camera-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+): Live3dCameraKey {
+  const dx = position[0] - target[0];
+  const dy = position[1] - target[1];
+  const dz = position[2] - target[2];
+  const rawDistance = Math.hypot(dx, dy, dz);
+  const distance = clamp(rawDistance || 3.4, 0.6, 12);
+  const sinEl = rawDistance > 1e-6 ? clamp(dy / rawDistance, -1, 1) : 0;
+  const elevation = clamp((Math.asin(sinEl) * 180) / Math.PI, -60, 75);
+  const azimuth = clamp((Math.atan2(dx, dz) * 180) / Math.PI, -360, 360);
+  return {
+    id,
+    time: rounded(Math.max(0, finite(time, 0))),
+    label,
+    azimuth: rounded(azimuth),
+    elevation: rounded(elevation),
+    distance: rounded(distance),
+    target: [
+      rounded(clamp(finite(target[0], 0), -10, 10)),
+      rounded(clamp(finite(target[1], 1), -10, 10)),
+      rounded(clamp(finite(target[2], 0), -10, 10)),
+    ],
+    fov: rounded(clamp(finite(fov, 35), 18, 70)),
+    roll: 0,
+    transition: "smooth",
+  };
+}

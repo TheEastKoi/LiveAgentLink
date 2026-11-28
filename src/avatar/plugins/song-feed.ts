@@ -89,8 +89,18 @@ export function buildPalette(hue: number, light: boolean): SongPalette {
   };
 }
 
+const CACHE_CAP = 64;
 const toneCache = new Map<string, number>();
 let coverLoading = "";
+
+function setCapped<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > CACHE_CAP) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
 
 /** 从图片里挑一个「有彩色感」的主色相：按饱和度×中间明度加权做色相直方图 */
 export async function hueFromImage(dataUrl: string): Promise<number | null> {
@@ -163,7 +173,7 @@ async function applyCover(url: string): Promise<void> {
     const hue = await hueFromImage(dataUrl);
     if (coverLoading !== url) return;
     if (hue === null) throw new Error("no tone");
-    toneCache.set(url, hue);
+    setCapped(toneCache, url, hue);
     coverTone.hue = hue;
     coverTone.ready = true;
   } catch {
@@ -186,7 +196,7 @@ async function loadLyrics(songmid: string): Promise<void> {
   try {
     const lines = (await api.songLyrics(songmid)) as LyricLine[];
     if (!Array.isArray(lines) || !lines.length) throw new Error("empty");
-    lyricCache.set(songmid, lines);
+    setCapped(lyricCache, songmid, lines);
     if (lyricState.songmid !== songmid) return;
     lyricState.lines = lines;
     lyricState.status = "ready";

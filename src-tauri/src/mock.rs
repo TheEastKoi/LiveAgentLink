@@ -158,8 +158,10 @@ impl MockService {
             // 只杀父进程会留下还在监听端口的孙子进程，所以整棵进程树一起收
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = Command::new("taskkill")
                     .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -210,8 +212,10 @@ pub fn cleanup_orphan() {
     };
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let Ok(output) = Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .output()
         else {
@@ -223,6 +227,7 @@ pub fn cleanup_orphan() {
         }
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

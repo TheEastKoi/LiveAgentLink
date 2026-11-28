@@ -244,8 +244,8 @@ pub enum AssistantEventType {
     Share,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AssistantUser {
     pub id: String,
     pub nickname: String,

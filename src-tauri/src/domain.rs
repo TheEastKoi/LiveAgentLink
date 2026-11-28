@@ -115,12 +115,19 @@ impl AppSettings {
                 if self.breeze_api_key.trim().is_empty() {
                     return Err("托管 API 需要 API Key".to_owned());
                 }
+                if !self.breeze_instruction.trim().is_empty()
+                    && !(1.0..=10.0).contains(&self.breeze_cfg_scale)
+                {
+                    return Err("cfg 强度必须在 1 到 10 之间".to_owned());
+                }
                 return Ok(());
             }
             if self.breeze_mode != "design" && self.breeze_ref_text.trim().is_empty() {
                 return Err("声音克隆模式需要参考音频的文字稿".to_owned());
             }
-            if self.breeze_mode == "clone" && self.breeze_ref_audio.trim().is_empty() {
+            if (self.breeze_mode == "clone" || self.breeze_mode == "direction")
+                && self.breeze_ref_audio.trim().is_empty()
+            {
                 return Err("声音克隆模式需要参考音频".to_owned());
             }
             if self.breeze_mode != "clone" && self.breeze_instruction.trim().is_empty() {

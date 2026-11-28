@@ -23,7 +23,6 @@ export function live3dAssetUrl(state: Live3dUiState, info: Live3dModelInfo, rela
 
 export async function selectLive3dModel(modelId: string): Promise<Live3dUiState> {
   const state = await api.selectLive3dModel(modelId);
-  await emit("avatar-render-mode", "live3d" satisfies AvatarRenderMode);
   await emit("avatar-load-live3d-model", modelId);
   return state;
 }

@@ -38,6 +38,7 @@ const aiVisible = ref(false);
 const aiBusy = ref(false);
 const aiPrompt = ref("");
 const aiMessages = ref<Array<{ role: "user" | "assistant"; text: string; error?: boolean }>>([]);
+let initializedMotion = false;
 
 const currentModel = computed<Live3dModelInfo | null>(() =>
   state.value?.models.find((item) => item.id === currentModelId.value) ?? null,
@@ -111,6 +112,7 @@ async function selectModel(id: string): Promise<void> {
     state.value = await selectLive3dModel(id);
     currentModelId.value = id;
     motionNames.value = [];
+    initializedMotion = false;
     resetDocument();
   } catch (error) {
     ElMessage.error(`Live3D 模型选择失败：${String(error)}`);
@@ -121,13 +123,16 @@ async function selectModel(id: string): Promise<void> {
 
 function onClips(names: string[]): void {
   motionNames.value = names;
-  if (!names.includes(performanceDocument.value.motion)) {
+  if (names.length === 0) return;
+  const currentMotion = performanceDocument.value.motion;
+  if ((!initializedMotion && !currentMotion) || (currentMotion && !names.includes(currentMotion))) {
     const preferred = names.find((name) => /dance|舞蹈/i.test(name))
       ?? names.find((name) => !/idle|待机/i.test(name))
       ?? names[0]
       ?? "";
     performanceDocument.value.motion = preferred;
   }
+  initializedMotion = true;
 }
 
 function normalized(): Live3dPerformance {
@@ -169,6 +174,27 @@ function addKey(presetId = "front"): void {
   documentValue.camera.keys.push(key);
   documentValue.camera.keys.sort((a, b) => a.time - b.time);
   selectedKeyId.value = key.id;
+}
+
+function captureCameraKey(): void {
+  if (!stage.value) return;
+  const documentValue = performanceDocument.value;
+  if (documentValue.camera.keys.length >= 24) {
+    ElMessage.warning("最多 24 个镜头关键帧");
+    return;
+  }
+  const time = Math.min(documentValue.duration, Math.max(0, playhead.value));
+  const key = stage.value.captureCameraKey(time, `采样 · ${time.toFixed(1)}s`);
+  const existingIndex = documentValue.camera.keys.findIndex((item) => Math.abs(item.time - time) < 0.05);
+  if (existingIndex >= 0) {
+    key.id = documentValue.camera.keys[existingIndex].id;
+    documentValue.camera.keys[existingIndex] = key;
+  } else {
+    documentValue.camera.keys.push(key);
+    documentValue.camera.keys.sort((a, b) => a.time - b.time);
+  }
+  selectedKeyId.value = key.id;
+  ElMessage.success("已采样当前交互镜头到时间轴");
 }
 
 function applyPreset(presetId: string): void {
@@ -297,7 +323,8 @@ async function generateAi(): Promise<void> {
   }
 }
 
-function formatTime(value: number): string {
+function formatTime(value: number | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "0.00 s";
   return `${value.toFixed(2)} s`;
 }
 
@@ -314,24 +341,24 @@ onMounted(() => void refresh(false));
       <span class="live3d-isolation">独立 Live3D 工作区 · 不修改 Live2D 数据</span>
     </div>
 
-    <section v-if="section === 'model'" class="panel live3d-model-panel">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Live3D 模型管理</h2>
-          <p class="panel-subtitle">扫描 VRM 1.0 模型；Demo 用于验证真实加载、骨骼动作和动态镜头</p>
-        </div>
-        <span class="soft-badge">{{ state?.models.length ?? 0 }} 个模型</span>
-      </div>
-      <div class="panel-body">
-        <div class="form-block">
-          <label class="form-label">Live3D 根目录</label>
-          <div class="root-input-row">
-            <el-input v-model="rootInput" placeholder="例如 E:\git_code\liveagentlink\live3D" />
-            <el-button :loading="loading" @click="applyRoot">应用</el-button>
-            <el-button :loading="loading" @click="refresh(true)">重新扫描</el-button>
+    <div class="live3d-stage-shell" :class="`mode-${section}`">
+      <section v-show="section === 'model'" class="panel live3d-model-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Live3D 模型管理</h2>
+            <p class="panel-subtitle">扫描 VRM 1.0 模型；Demo 用于验证真实加载、骨骼动作和动态镜头</p>
           </div>
+          <span class="soft-badge">{{ state?.models.length ?? 0 }} 个模型</span>
         </div>
-        <div class="live3d-model-layout">
+        <div class="panel-body">
+          <div class="form-block">
+            <label class="form-label">Live3D 根目录</label>
+            <div class="root-input-row">
+              <el-input v-model="rootInput" placeholder="例如 E:\git_code\liveagentlink\live3D" />
+              <el-button :loading="loading" @click="applyRoot">应用</el-button>
+              <el-button :loading="loading" @click="refresh(true)">重新扫描</el-button>
+            </div>
+          </div>
           <div class="live3d-model-list">
             <button
               v-for="model in state?.models ?? []"
@@ -350,74 +377,65 @@ onMounted(() => void refresh(false));
               没有找到 .vrm 文件。请把模型放入此目录，或使用项目附带的 Demo。
             </div>
           </div>
-          <div class="live3d-preview-shell">
-            <Live3DStage
-              ref="stage"
-              :state="state"
-              :model="currentModel"
-              :performance-document="performanceDocument"
-              :playhead="playhead"
-              @status="stageStatus = $event"
-              @clips="onClips"
-            />
+          <div class="live3d-model-actions">
+            <span>当前动作：{{ motionNames.join("、") || "等待模型加载" }}</span>
+            <el-button type="primary" :disabled="!ready" @click="section = 'motion'">编排动作与镜头</el-button>
           </div>
         </div>
-        <div class="live3d-model-actions">
-          <span>当前动作：{{ motionNames.join("、") || "等待模型加载" }}</span>
-          <el-button type="primary" :disabled="!ready" @click="section = 'motion'">编排动作与镜头</el-button>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <section v-if="section === 'motion'" class="panel live3d-motion-panel">
-      <div class="panel-header live3d-motion-header">
-        <div>
-          <h2 class="panel-title">动作与镜头编排</h2>
-          <p class="panel-subtitle">AI 只编排现成动作和镜头；复杂骨骼舞蹈请导入授权 VRMA / GLB</p>
-        </div>
-        <div class="panel-heading-actions">
-          <el-button @click="loadExample">示例镜头</el-button>
-          <el-button @click="aiVisible = !aiVisible">AI 导演</el-button>
-          <el-button :disabled="!ready" @click="save">保存编排</el-button>
-          <el-button v-if="!playing" type="primary" :disabled="!ready" @click="preview">试播</el-button>
-          <el-button v-else @click="stopPreview">停止</el-button>
-          <el-button type="success" :loading="liveSending" :disabled="!ready" @click="sendLive">发送到直播窗口</el-button>
-          <el-button text @click="stopLive">停止直播表演</el-button>
-        </div>
+      <div class="live3d-persistent-preview">
+        <Live3DStage
+          ref="stage"
+          :state="state"
+          :model="currentModel"
+          :interactive="section === 'motion' && !playing"
+          :performance-document="performanceDocument"
+          :playhead="playhead"
+          @status="stageStatus = $event"
+          @clips="onClips"
+          @ended="playing = false; playhead = 0"
+          @time="playhead = $event"
+        />
       </div>
-      <div class="panel-body">
-        <div class="live3d-performance-bar">
-          <label>表演名<el-input v-model="performanceDocument.name" /></label>
-          <label>模型<el-select :model-value="currentModelId" @change="selectModel(String($event))">
-            <el-option v-for="model in state?.models ?? []" :key="model.id" :label="model.name" :value="model.id" />
-          </el-select></label>
-          <label>现成动作<el-select v-model="performanceDocument.motion" filterable>
-            <el-option label="待机" value="" />
-            <el-option v-for="name in motionNames" :key="name" :label="name" :value="name" />
-          </el-select></label>
-          <label>时长（秒）<el-input-number v-model="performanceDocument.duration" :min="0.2" :max="120" :step="1" /></label>
-          <el-checkbox v-model="performanceDocument.loop">循环</el-checkbox>
-        </div>
 
-        <div class="live3d-editor-grid">
-          <div class="live3d-editor-preview">
-            <Live3DStage
-              v-if="section === 'motion'"
-              ref="stage"
-              :state="state"
-              :model="currentModel"
-              :performance-document="performanceDocument"
-              :playhead="playhead"
-              @status="stageStatus = $event"
-              @clips="onClips"
-              @ended="playing = false; playhead = 0"
-              @time="playhead = $event"
-            />
+      <aside v-show="section === 'motion'" class="panel live3d-motion-controls">
+        <div class="panel-header live3d-motion-header">
+          <div>
+            <h2 class="panel-title">动作与镜头编排</h2>
+            <p class="panel-subtitle">拖拽左栏画布旋转视角，或使用预设与 AI 导演；复杂舞蹈请导入 VRMA / GLB</p>
           </div>
-          <aside class="live3d-camera-editor">
+          <div class="panel-heading-actions">
+            <el-button @click="loadExample">示例镜头</el-button>
+            <el-button @click="aiVisible = !aiVisible">AI 导演</el-button>
+            <el-button :disabled="!ready" @click="save">保存编排</el-button>
+            <el-button v-if="!playing" type="primary" :disabled="!ready" @click="preview">试播</el-button>
+            <el-button v-else @click="stopPreview">停止</el-button>
+            <el-button type="success" :loading="liveSending" :disabled="!ready" @click="sendLive">发送到直播窗口</el-button>
+            <el-button text @click="stopLive">停止直播表演</el-button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="live3d-performance-bar">
+            <label>表演名<el-input v-model="performanceDocument.name" /></label>
+            <label>模型<el-select :model-value="currentModelId" @change="selectModel(String($event))">
+              <el-option v-for="model in state?.models ?? []" :key="model.id" :label="model.name" :value="model.id" />
+            </el-select></label>
+            <label>现成动作<el-select v-model="performanceDocument.motion" filterable>
+              <el-option label="待机" value="" />
+              <el-option v-for="name in motionNames" :key="name" :label="name" :value="name" />
+            </el-select></label>
+            <label>时长（秒）<el-input-number v-model="performanceDocument.duration" :min="0.2" :max="120" :step="1" /></label>
+            <el-checkbox v-model="performanceDocument.loop">循环</el-checkbox>
+          </div>
+
+          <div class="live3d-camera-editor">
             <div class="live3d-camera-title">
               <strong>镜头预设</strong>
-              <el-button size="small" @click="addKey()">添加关键帧</el-button>
+              <div class="live3d-camera-actions">
+                <el-button size="small" :disabled="!ready || playing" @click="captureCameraKey">采样当前镜头为关键帧</el-button>
+                <el-button size="small" @click="addKey()">添加关键帧</el-button>
+              </div>
             </div>
             <div class="live3d-preset-grid">
               <button v-for="preset in CAMERA_PRESETS" :key="preset.id" type="button" @click="applyPreset(preset.id)">
@@ -442,54 +460,56 @@ onMounted(() => void refresh(false));
                 </el-select></label>
               </div>
             </template>
-          </aside>
-        </div>
-
-        <div class="live3d-timeline">
-          <div class="live3d-timeline-meta">
-            <strong>镜头时间轴</strong><span>{{ formatTime(playhead) }} / {{ formatTime(performanceDocument.duration) }}</span>
-          </div>
-          <input v-model.number="playhead" class="live3d-playhead" type="range" min="0" :max="performanceDocument.duration" step="0.01" />
-          <div class="live3d-key-track">
-            <button
-              v-for="key in performanceDocument.camera.keys"
-              :key="key.id"
-              type="button"
-              :class="{ active: selectedKeyId === key.id }"
-              :style="{ left: `${Math.min(100, key.time / performanceDocument.duration * 100)}%` }"
-              :title="`${key.label} · ${formatTime(key.time)}`"
-              @click="selectedKeyId = key.id; playhead = key.time"
-            >◆</button>
           </div>
         </div>
+      </aside>
+    </div>
 
-        <div v-if="aiVisible" class="live3d-ai-panel">
-          <div class="live3d-ai-copy">
-            <strong>AI 表演导演</strong>
-            <span>例如“右前推近，再环绕半圈”。AI 不会生成新的骨骼动作。</span>
-          </div>
-          <div class="live3d-ai-examples">
-            <button v-for="example in examples" :key="example" type="button" @click="aiPrompt = example">{{ example }}</button>
-          </div>
-          <div v-if="aiMessages.length" class="live3d-ai-messages">
-            <div v-for="(message, index) in aiMessages.slice(-6)" :key="index" :class="[message.role, { error: message.error }]">
-              <strong>{{ message.role === 'user' ? '你' : 'AI' }}</strong>{{ message.text }}
-            </div>
-          </div>
-          <div class="live3d-ai-input">
-            <el-input v-model="aiPrompt" type="textarea" :rows="3" resize="none" placeholder="描述动作顺序、镜头角度、推拉和节奏…" @keydown.ctrl.enter="generateAi" />
-            <el-button type="primary" :loading="aiBusy" @click="generateAi">生成草稿</el-button>
-          </div>
+    <template v-if="section === 'motion'">
+      <div class="live3d-timeline">
+        <div class="live3d-timeline-meta">
+          <strong>镜头时间轴</strong><span>{{ formatTime(playhead) }} / {{ formatTime(performanceDocument.duration) }}</span>
         </div>
-
-        <div v-if="currentModel?.performances.length" class="live3d-saved-list">
-          <strong>已保存编排</strong>
-          <button v-for="path in currentModel.performances" :key="path" type="button" @click="loadPerformance(path)">
-            {{ path.split('/').pop()?.replace('.live3d.json', '') }}
-          </button>
+        <input v-model.number="playhead" class="live3d-playhead" type="range" min="0" :max="performanceDocument.duration" step="0.01" />
+        <div class="live3d-key-track">
+          <button
+            v-for="key in performanceDocument.camera.keys"
+            :key="key.id"
+            type="button"
+            :class="{ active: selectedKeyId === key.id }"
+            :style="{ left: `${Math.min(100, key.time / performanceDocument.duration * 100)}%` }"
+            :title="`${key.label} · ${formatTime(key.time)}`"
+            @click="selectedKeyId = key.id; playhead = key.time"
+          >◆</button>
         </div>
       </div>
-    </section>
+
+      <div v-if="aiVisible" class="live3d-ai-panel">
+        <div class="live3d-ai-copy">
+          <strong>AI 表演导演</strong>
+          <span>例如“右前推近，再环绕半圈”。AI 不会生成新的骨骼动作。</span>
+        </div>
+        <div class="live3d-ai-examples">
+          <button v-for="example in examples" :key="example" type="button" @click="aiPrompt = example">{{ example }}</button>
+        </div>
+        <div v-if="aiMessages.length" class="live3d-ai-messages">
+          <div v-for="(message, index) in aiMessages.slice(-6)" :key="index" :class="[message.role, { error: message.error }]">
+            <strong>{{ message.role === 'user' ? '你' : 'AI' }}</strong>{{ message.text }}
+          </div>
+        </div>
+        <div class="live3d-ai-input">
+          <el-input v-model="aiPrompt" type="textarea" :rows="3" resize="none" placeholder="描述动作顺序、镜头角度、推拉和节奏…" @keydown.ctrl.enter="generateAi" />
+          <el-button type="primary" :loading="aiBusy" @click="generateAi">生成草稿</el-button>
+        </div>
+      </div>
+
+      <div v-if="currentModel?.performances.length" class="live3d-saved-list">
+        <strong>已保存编排</strong>
+        <button v-for="path in currentModel.performances" :key="path" type="button" @click="loadPerformance(path)">
+          {{ path.split('/').pop()?.replace('.live3d.json', '') }}
+        </button>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -501,9 +521,13 @@ onMounted(() => void refresh(false));
 .live3d-sub-tabs button:hover { color: #5367a8; }
 .live3d-sub-tabs button.active { background: #ffffff; color: #4a5fc4; font-weight: 600; box-shadow: 0 2px 10px rgba(80, 100, 190, 0.16); }
 .live3d-isolation { margin-left: auto; color: #98a1b3; font-size: 12px; }
-.live3d-model-panel, .live3d-motion-panel { min-height: 0; }
-.live3d-model-layout { display: grid; grid-template-columns: minmax(240px, 0.7fr) minmax(480px, 1.6fr); gap: 18px; min-height: 480px; }
-.live3d-model-list { display: flex; flex-direction: column; gap: 10px; max-height: 560px; overflow: auto; }
+.live3d-stage-shell { display: grid; gap: 16px; min-height: 520px; align-items: start; }
+.live3d-stage-shell.mode-model { grid-template-columns: minmax(280px, 0.78fr) minmax(480px, 1.5fr); }
+.live3d-stage-shell.mode-motion { grid-template-columns: minmax(480px, 1.45fr) minmax(340px, 0.9fr); }
+.live3d-model-panel, .live3d-motion-controls { min-height: 0; }
+.live3d-persistent-preview { min-height: 520px; height: 100%; border: 1px solid #e2e7f1; border-radius: 12px; overflow: hidden; background-color: #f5f7fc; background-image: linear-gradient(45deg, #e9edf6 25%, transparent 25%), linear-gradient(-45deg, #e9edf6 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #e9edf6 75%), linear-gradient(-45deg, transparent 75%, #e9edf6 75%); background-size: 24px 24px; background-position: 0 0, 0 12px, 12px -12px, -12px 0; }
+.live3d-camera-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.live3d-model-list { display: flex; flex-direction: column; gap: 10px; max-height: 400px; overflow: auto; margin-top: 12px; }
 .live3d-model-card { display: grid; grid-template-columns: 48px 1fr; gap: 4px 12px; padding: 14px; text-align: left; color: #2e3654; background: rgba(255, 255, 255, 0.65); border: 1px solid rgba(120, 134, 180, 0.22); border-radius: 12px; cursor: pointer; transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease; }
 .live3d-model-card:hover { border-color: rgba(103, 124, 220, 0.55); box-shadow: 0 8px 20px rgba(63, 79, 140, 0.12); transform: translateY(-2px); }
 .live3d-model-card.active { border-color: #5f74d8; background: #ffffff; box-shadow: 0 0 0 2px rgba(95, 116, 216, 0.2); }
@@ -549,7 +573,7 @@ onMounted(() => void refresh(false));
 .live3d-ai-input { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 10px; }
 .live3d-saved-list { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; color: #7e899e; }
 @media (max-width: 1180px) {
-  .live3d-model-layout, .live3d-editor-grid { grid-template-columns: 1fr; }
+  .live3d-stage-shell.mode-model, .live3d-stage-shell.mode-motion { grid-template-columns: 1fr; }
   .live3d-model-list { max-height: 260px; }
   .live3d-isolation { display: none; }
 }

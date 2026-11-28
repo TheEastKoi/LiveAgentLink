@@ -1,9 +1,35 @@
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use edge_tts_rust::{EdgeTtsClient, SpeakOptions};
 use futures_util::StreamExt;
 use serde::Serialize;
 
 use crate::domain::AppSettings;
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn clean_tts_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with("```") {
+        crate::interaction::parse_generation(trimmed, 0, true).text
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 #[derive(Clone)]
 pub struct TtsService {
@@ -37,7 +63,7 @@ impl TtsService {
         settings: AppSettings,
         voice_override: Option<String>,
     ) -> Result<SpeechAudio, String> {
-        let text = crate::interaction::parse_generation(text.trim(), 0, true).text;
+        let text = clean_tts_text(&text);
         if text.is_empty() {
             return Err("播报内容不能为空".to_owned());
         }
@@ -113,8 +139,9 @@ async fn breeze_response(
             if settings.breeze_ref_text.trim().is_empty() {
                 return Err("该音色模式需要参考音频的文字稿".to_owned());
             }
-            let audio =
-                std::fs::read(path).map_err(|error| format!("读取参考音频失败：{error}"))?;
+            let audio = tokio::fs::read(path)
+                .await
+                .map_err(|error| format!("读取参考音频失败：{error}"))?;
             let part = reqwest::multipart::Part::bytes(audio)
                 .file_name("reference.wav")
                 .mime_str("audio/wav")
@@ -133,12 +160,10 @@ async fn breeze_response(
             .text("instruction", instruction)
             .text("cfg_scale", settings.breeze_cfg_scale.to_string());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = shared_http_client()?;
     let mut request = client
         .post(format!("{base}/v1/audio/speech"))
+        .timeout(Duration::from_secs(120))
         .multipart(form);
     if !settings.breeze_api_key.trim().is_empty() {
         request = request.bearer_auth(settings.breeze_api_key.trim());
@@ -197,7 +222,7 @@ pub async fn breeze_synthesize_streaming<F>(
 where
     F: FnMut(SpeechAudioChunk) -> Result<(), String>,
 {
-    let text = crate::interaction::parse_generation(text.trim(), 0, true).text;
+    let text = clean_tts_text(&text);
     if text.is_empty() {
         return Err("播报内容不能为空".to_owned());
     }
@@ -263,12 +288,10 @@ async fn hosted_synthesize(
             "guidance_scale": settings.breeze_cfg_scale,
         });
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = shared_http_client()?;
     let response = client
         .post(format!("{base}/v1/text-to-speech/{voice_id}"))
+        .timeout(Duration::from_secs(120))
         .header("xi-api-key", api_key)
         .json(&body)
         .send()
@@ -309,27 +332,29 @@ pub async fn list_hosted_voices(settings: &AppSettings) -> Result<Vec<(String, S
     if api_key.is_empty() {
         return Err("托管 API 需要 API Key".to_owned());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = shared_http_client()?;
     let response = client
         .get(format!("{base}/v1/voices"))
+        .timeout(Duration::from_secs(20))
         .header("xi-api-key", api_key)
         .send()
         .await
         .map_err(|error| format!("请求音色库失败：{error}"))?;
     let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("读取响应失败：{error}"));
+        return Err(format!(
+            "Breeze 返回 {status}:{}",
+            body.chars().take(180).collect::<String>()
+        ));
+    }
     let data: serde_json::Value = response
         .json()
         .await
         .map_err(|error| format!("音色库返回不是 JSON：{error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "Breeze 返回 {status}:{}",
-            data.to_string().chars().take(180).collect::<String>()
-        ));
-    }
     let voices: Vec<(String, String)> = data["voices"]
         .as_array()
         .map(|items| {

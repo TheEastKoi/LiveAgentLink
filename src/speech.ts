@@ -8,6 +8,13 @@ export interface SpeechItem {
   voice?: string;
 }
 
+export interface MouthFrame {
+  open: number;
+  /** -1=圆唇(o/u) ~ +1=展唇(i/e) */
+  form: number;
+  energy: number;
+}
+
 interface SpeechCallbacks {
   /** 某一条开始播音（音频已就绪，即将开播） */
   onItemStart?: (taskId: string, text: string) => void;
@@ -16,14 +23,49 @@ interface SpeechCallbacks {
   /** 队列整体进入空闲（每轮 drain 结束只调一次） */
   onIdle?: () => void;
   /**
-   * 实时口型能量（0~1），播放期间每帧回调。
-   * 来自 Web Audio 时域 RMS，与出声严格同源——杜绝「嘴先动/声先停」的假口型不同步。
+   * 实时口型能量（0~1）与多频段元音嘴型（form -1~1），播放期间以 ~30Hz 节流回调。
+   * 来自 Web Audio 时域 RMS 与频谱元音比值，与出声严格同源。
    */
-  onMouth?: (value: number) => void;
+  onMouth?: (value: number, frame?: MouthFrame) => void;
   /** 音频解码完成，通知本次语音实际时长（毫秒），用于 AI 节拍映射 */
   onItemDuration?: (taskId: string, durationMs: number) => void;
   /** 播放进度 0~1，低频回调（约 100ms 一次），用于触发语义 beats */
   onItemProgress?: (taskId: string, progress: number) => void;
+}
+
+/** 从 AnalyserNode 抽出开口幅度（RMS）与元音嘴型（低频 / 中高频能量比） */
+function analyzeAudioMouth(
+  analyser: AnalyserNode,
+  wave: Float32Array<ArrayBuffer>,
+  bins: Uint8Array<ArrayBuffer>,
+  sampleRate: number,
+  prevForm: number,
+): MouthFrame {
+  analyser.getFloatTimeDomainData(wave);
+  let sum = 0;
+  for (let i = 0; i < wave.length; i += 1) sum += wave[i] * wave[i];
+  const rms = Math.sqrt(sum / wave.length);
+  const open = Math.min(1, Math.max(0, (rms - 0.015) * 5));
+  if (open < 0.03) {
+    return { open: 0, form: prevForm * 0.8, energy: rms };
+  }
+  analyser.getByteFrequencyData(bins);
+  const binHz = sampleRate / analyser.fftSize;
+  const lowStart = Math.max(1, Math.floor(220 / binHz));
+  const lowEnd = Math.min(bins.length - 1, Math.ceil(850 / binHz));
+  const highStart = Math.max(lowEnd + 1, Math.floor(1100 / binHz));
+  const highEnd = Math.min(bins.length - 1, Math.ceil(3000 / binHz));
+  let low = 0;
+  for (let i = lowStart; i <= lowEnd; i += 1) low += bins[i];
+  low /= Math.max(1, lowEnd - lowStart + 1);
+  let high = 0;
+  for (let i = highStart; i <= highEnd; i += 1) high += bins[i];
+  high /= Math.max(1, highEnd - highStart + 1);
+  // 中高频明显占优 → 展唇(i/e)；低频能量集中 → 圆唇(o/u)
+  const ratio = (high - low * 0.68) / Math.max(24, high + low);
+  const rawForm = Math.max(-1, Math.min(1, ratio * 2.1));
+  const form = prevForm * 0.55 + rawForm * 0.45;
+  return { open, form, energy: rms };
 }
 
 /** 两个播报队列（弹幕 + 助手回复）共用一路输出，单例避免多 AudioContext 抢设备 */
@@ -38,21 +80,32 @@ class PcmStreamPlayback {
   private readonly ctx = getAudioContext();
   private readonly analyser: AnalyserNode;
   private readonly sources = new Set<AudioBufferSourceNode>();
-  private readonly wave = new Float32Array(512);
+  private readonly wave = new Float32Array(new ArrayBuffer(512 * 4));
+  private readonly bins = new Uint8Array(new ArrayBuffer(256));
   private readonly donePromise: Promise<void>;
   private resolveDone: () => void = () => {};
   private nextStart = 0;
+  private startAnchor = 0;
   private received = false;
   private finished = false;
   private disposed = false;
   private raf: number | undefined;
   private watchdog: number | undefined;
   private failure: Error | null = null;
+  private prevForm = 0;
+  private lastMouthEmitAt = 0;
+  private lastProgress = -1;
+  private estimatedDurationSec: number;
 
-  constructor(private onMouth?: (value: number) => void) {
+  constructor(
+    private onMouth?: (value: number, frame?: MouthFrame) => void,
+    private onProgress?: (progress: number) => void,
+    estimatedDurationMs = 2400,
+  ) {
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 512;
     this.analyser.connect(this.ctx.destination);
+    this.estimatedDurationSec = Math.max(0.8, estimatedDurationMs / 1000);
     this.donePromise = new Promise((resolve) => { this.resolveDone = resolve; });
   }
 
@@ -97,10 +150,17 @@ class PcmStreamPlayback {
         if (this.finished && this.sources.size === 0) this.dispose();
       };
       const startAt = this.received
-        ? Math.max(this.nextStart, this.ctx.currentTime + 0.2)
-        : this.ctx.currentTime + 0.8;
+        ? Math.max(this.nextStart, this.ctx.currentTime + 0.08)
+        : this.ctx.currentTime + 0.18;
+      if (!this.received) {
+        this.startAnchor = startAt;
+      }
       source.start(startAt);
       this.nextStart = startAt + buffer.duration / playbackRate;
+      this.estimatedDurationSec = Math.max(
+        this.estimatedDurationSec,
+        this.nextStart - this.startAnchor,
+      );
       this.received = true;
       this.startMouthPump();
     } catch (error) {
@@ -130,11 +190,27 @@ class PcmStreamPlayback {
     const pump = (): void => {
       if (this.disposed) return;
       this.raf = window.requestAnimationFrame(pump);
-      this.analyser.getFloatTimeDomainData(this.wave);
-      let sum = 0;
-      for (let index = 0; index < this.wave.length; index += 1) sum += this.wave[index] * this.wave[index];
-      const rms = Math.sqrt(sum / this.wave.length);
-      this.onMouth?.(Math.min(1, Math.max(0, (rms - 0.015) * 5)));
+      const elapsed = Math.max(0, this.ctx.currentTime - this.startAnchor);
+      const progress = Math.min(
+        1,
+        Math.max(0, this.estimatedDurationSec > 0 ? elapsed / this.estimatedDurationSec : 0),
+      );
+      if (Math.abs(progress - this.lastProgress) >= 0.05 || progress === 1) {
+        this.lastProgress = progress;
+        this.onProgress?.(progress);
+      }
+      const now = performance.now();
+      if (now - this.lastMouthEmitAt < 32) return;
+      this.lastMouthEmitAt = now;
+      const frame = analyzeAudioMouth(
+        this.analyser,
+        this.wave,
+        this.bins,
+        this.ctx.sampleRate || 48000,
+        this.prevForm,
+      );
+      this.prevForm = frame.form;
+      this.onMouth?.(frame.open, frame);
     };
     pump();
   }
@@ -151,7 +227,7 @@ class PcmStreamPlayback {
     if (this.raf !== undefined) window.cancelAnimationFrame(this.raf);
     if (this.watchdog !== undefined) window.clearTimeout(this.watchdog);
     this.analyser.disconnect();
-    this.onMouth?.(0);
+    this.onMouth?.(0, { open: 0, form: 0, energy: 0 });
     this.resolveDone();
   }
 }
@@ -233,11 +309,17 @@ export class SpeechQueue {
       }
       const item = this.queue.shift();
       if (!item) continue;
+      const taskId = item.taskId;
       this.current = item;
       try {
         // 本地 Breeze 收到首个音频块即开播；其他供应商仍在完整音频就绪后开播。
         // onItemStart 只由真实音频触发，避免网络等待期间皮套空动。
-        const stream = new PcmStreamPlayback(this.callbacks.onMouth);
+        const estimatedMs = Math.max(1200, item.text.length * 220);
+        const stream = new PcmStreamPlayback(
+          this.callbacks.onMouth,
+          (progress) => this.callbacks.onItemProgress?.(taskId, progress),
+          estimatedMs,
+        );
         let streamStarted = false;
         this.cancelPlayback = () => stream.cancel();
         try {
@@ -247,19 +329,23 @@ export class SpeechQueue {
             stream.push(chunk.audioBase64, chunk.playbackRate);
             if (stream.hasAudio && !streamStarted) {
               streamStarted = true;
-              this.callbacks.onItemStart?.(item.taskId, item.text);
+              this.callbacks.onItemStart?.(taskId, item.text);
+              this.callbacks.onItemDuration?.(taskId, estimatedMs);
             }
           });
           if (this.stopped || generation !== this.generation) break;
           if (result === null) {
+            if (!streamStarted) {
+              throw new Error("合成音频为空");
+            }
             await stream.finish();
           } else {
             stream.cancel();
-            this.callbacks.onItemStart?.(item.taskId, item.text);
-            await this.play(result.audioBase64, result.playbackRate);
+            this.callbacks.onItemStart?.(taskId, item.text);
+            await this.play(taskId, result.audioBase64, result.playbackRate, generation);
           }
           if (this.stopped || generation !== this.generation) break;
-          this.callbacks.onItemEnd?.(item.taskId, true);
+          this.callbacks.onItemEnd?.(taskId, true);
         } finally {
           stream.cancel();
           this.cancelPlayback = null;
@@ -267,10 +353,12 @@ export class SpeechQueue {
       } catch (error) {
         if (!this.stopped && generation === this.generation) {
           const message = error instanceof Error ? error.message : String(error);
-          this.callbacks.onItemEnd?.(item.taskId, false, message);
+          this.callbacks.onItemEnd?.(taskId, false, message);
         }
       } finally {
-        this.current = null;
+        if (generation === this.generation) {
+          this.current = null;
+        }
       }
     }
 
@@ -285,7 +373,12 @@ export class SpeechQueue {
    * 口型能量直接取自播放链路里的真实波形（RMS），与听到的声音同源同帧，
    * 比 HTMLAudioElement 的 ended 事件驱动精确，也不受元素缓冲影响。
    */
-  private async play(audioBase64: string, playbackRate: number): Promise<void> {
+  private async play(
+    taskId: string,
+    audioBase64: string,
+    playbackRate: number,
+    generation: number,
+  ): Promise<void> {
     const binary = atob(audioBase64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) {
@@ -301,52 +394,61 @@ export class SpeechQueue {
         throw new Error("音频输出被系统阻止（AudioContext 未唤醒）");
       });
     }
+    if (this.stopped || generation !== this.generation) return;
     // decodeAudioData 会 detach 传入的 buffer，必须传副本
     const audioBuffer = await ctx.decodeAudioData(
       bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
     );
+    if (this.stopped || generation !== this.generation) return;
 
-    const durationMs = audioBuffer.duration * 1000;
-    this.callbacks.onItemDuration?.(this.current!.taskId, durationMs);
+    const rate = Math.max(0.25, playbackRate || 1);
+    const durationSec = audioBuffer.duration / rate;
+    const durationMs = durationSec * 1000;
+    this.callbacks.onItemDuration?.(taskId, durationMs);
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.playbackRate.value = playbackRate;
+    source.playbackRate.value = rate;
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
     analyser.connect(ctx.destination);
 
-    const wave = new Float32Array(analyser.fftSize);
+    const wave = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+    const bins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
     let pumping = true;
     let raf = 0;
     let lastProgress = -1;
+    let lastMouthEmitAt = 0;
+    let prevForm = 0;
     const startTime = ctx.currentTime;
     const pump = (): void => {
       if (!pumping) return;
       raf = window.requestAnimationFrame(pump);
-      analyser.getFloatTimeDomainData(wave);
       const elapsed = ctx.currentTime - startTime;
-      const progress = Math.min(1, Math.max(0, elapsed / audioBuffer.duration));
+      const progress = Math.min(1, Math.max(0, durationSec > 0 ? elapsed / durationSec : 1));
       if (Math.abs(progress - lastProgress) >= 0.05 || progress === 1) {
         lastProgress = progress;
-        this.callbacks.onItemProgress?.(this.current!.taskId, progress);
+        this.callbacks.onItemProgress?.(taskId, progress);
       }
-      let sum = 0;
-      for (let i = 0; i < wave.length; i += 1) sum += wave[i] * wave[i];
-      const rms = Math.sqrt(sum / wave.length);
-      // 语音 RMS 典型 0.05~0.3：去底噪后放大到 0~1
-      const value = Math.min(1, Math.max(0, (rms - 0.015) * 5));
-      this.callbacks.onMouth?.(value);
+      const now = performance.now();
+      if (now - lastMouthEmitAt < 32) return;
+      lastMouthEmitAt = now;
+      const frame = analyzeAudioMouth(
+        analyser,
+        wave,
+        bins,
+        ctx.sampleRate || 48000,
+        prevForm,
+      );
+      prevForm = frame.form;
+      this.callbacks.onMouth?.(frame.open, frame);
     };
     pump();
 
     // 看门狗：正常情况下 onended 会先到；个别环境播放完却丢事件，
     // 按音频时长兜底放行，避免队列卡死、皮套嘴一直动
-    let watchdog = window.setTimeout(
-      () => resolveOnce(),
-      (audioBuffer.duration * 1000) / playbackRate + 8_000,
-    );
+    let watchdog = window.setTimeout(() => resolveOnce(), durationMs + 8_000);
     let settled = false;
     let resolveOnce: () => void = () => {};
     try {
@@ -364,6 +466,10 @@ export class SpeechQueue {
           }
           resolveOnce();
         };
+        if (this.stopped || generation !== this.generation) {
+          resolveOnce();
+          return;
+        }
         source.onended = () => resolveOnce();
         source.start();
       });
@@ -372,7 +478,7 @@ export class SpeechQueue {
       window.cancelAnimationFrame(raf);
       window.clearTimeout(watchdog);
       this.cancelPlayback = null;
-      this.callbacks.onMouth?.(0);
+      this.callbacks.onMouth?.(0, { open: 0, form: 0, energy: 0 });
       try {
         analyser.disconnect();
         source.disconnect();

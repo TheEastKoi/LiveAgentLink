@@ -225,7 +225,7 @@ fn extract_user_unique_id(html: &str) -> Option<String> {
         if idx >= html.len() {
             break;
         }
-        let tail = &html[idx..(idx + 80).min(html.len())];
+        let tail: String = html[idx..].chars().take(80).collect();
         let digits: String = tail
             .chars()
             .skip_while(|ch| !ch.is_ascii_digit())
@@ -457,7 +457,12 @@ impl DanmakuHandle {
         room_url: String,
         user_unique_id: String,
     ) {
-        self.stop().await;
+        let mut guard = self.task.lock().await;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        if let Some(task) = guard.take() {
+            task.abort();
+        }
         let generation = self.generation.load(Ordering::SeqCst);
         let notify = self.stop_notify.clone();
         let task = tauri::async_runtime::spawn(client_loop(
@@ -468,7 +473,7 @@ impl DanmakuHandle {
             generation,
             notify,
         ));
-        *self.task.lock().await = Some(task);
+        *guard = Some(task);
     }
 }
 
@@ -758,5 +763,15 @@ mod tests {
         );
         assert_eq!(web_rid_of("7706555218732944168"), "7706555218732944168");
         assert_eq!(web_rid_of(""), "");
+    }
+
+    #[test]
+    fn extract_user_unique_id_handles_multibyte_utf8() {
+        let padding = "中".repeat(30);
+        let html = format!("prefix user_unique_id{padding}\"1234567890123\"");
+        assert_eq!(
+            extract_user_unique_id(&html).as_deref(),
+            Some("1234567890123")
+        );
     }
 }

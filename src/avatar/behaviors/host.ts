@@ -24,21 +24,28 @@ function performanceOf(step: BehaviorStep) {
   };
 }
 
-/** 关键词触发器里第一个匹配词，用来从弹幕里剥掉「点歌」这类命令前缀 */
-function matchTokenOf(trigger: BehaviorTrigger): string {
-  return (trigger.match.split(/[,，、]+/)[0] ?? "").trim();
+/** 关键词触发器里的全部匹配前缀，按长度降序排列（避免短词抢先剥离导致残余字符） */
+function matchTokensOf(trigger: BehaviorTrigger): string[] {
+  return trigger.match
+    .split(/[,，、]+/)
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
 }
 
-/** 从弹幕原文里取出点歌关键词：优先用步骤里写死的歌名，否则剥掉前缀取剩余部分 */
-function songQueryOf(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): string {
+/** 从弹幕原文里取出点歌关键词：优先用步骤里写死的歌名，否则剥掉任一匹配别名取剩余部分 */
+export function songQueryOf(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): string {
   const explicit = (step.songName ?? "").trim();
   if (explicit) return explicit;
   const text = (context.text ?? "").trim();
   if (!text) return "";
-  const token = matchTokenOf(trigger);
+  const lower = text.toLowerCase();
   let rest = text;
-  if (token && rest.toLowerCase().startsWith(token.toLowerCase())) {
-    rest = rest.slice(token.length);
+  for (const token of matchTokensOf(trigger)) {
+    if (lower.startsWith(token.toLowerCase())) {
+      rest = text.slice(token.length);
+      break;
+    }
   }
   return rest.replace(/^[\s:：,，、]+/, "").trim();
 }
