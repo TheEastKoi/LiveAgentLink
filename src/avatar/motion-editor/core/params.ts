@@ -181,6 +181,25 @@ export function collectEditableParams(cdi: unknown): EditableParam[] {
   return result;
 }
 
+/** 过滤掉 .moc3 里没有任何关键帧绑定（keyCounts === 0）的无效参数，避免点选后人物纹丝不动。 */
+export function filterBoundEditableParams(
+  params: EditableParam[],
+  runtime?: { ids?: ArrayLike<string>; keyCounts?: ArrayLike<number> } | null,
+): EditableParam[] {
+  const ids = runtime?.ids;
+  const keyCounts = runtime?.keyCounts;
+  if (!ids || !keyCounts) return params;
+  const count = Math.min(ids.length, keyCounts.length);
+  if (count <= 0) return params;
+  const bound = new Map<string, number>();
+  for (let i = 0; i < count; i += 1) {
+    const id = ids[i];
+    if (typeof id === "string") bound.set(id, keyCounts[i] ?? 0);
+  }
+  const filtered = params.filter((param) => (bound.get(param.id) ?? 0) > 0);
+  return filtered.length > 0 ? filtered : params;
+}
+
 /** 模型的全部参数，供动捕映射使用；这里保留物理与高级目标。 */
 export function collectAllParams(cdi: unknown): EditableParam[] {
   const { params, groupName } = readCdi(cdi);

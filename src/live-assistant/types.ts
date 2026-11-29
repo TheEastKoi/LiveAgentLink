@@ -133,14 +133,18 @@ export interface Performance {
   emotion: string;
   expression?: string | null;
   motion?: string | null;
+  dance?: string | null;
   intensity: number;
   acting?: ActingPlan | null;
 }
 
-/** 某皮肤的「允许 AI 使用」表演清单（空数组 = 全部允许） */
+/** 某皮肤的「允许 AI 使用」表演清单（v1 空数组 = 全部允许；v2 显式带 emotions/gestures/dances 时按列表严格过滤） */
 export interface AiPerformanceAllow {
   motions: string[];
   expressions: string[];
+  emotions?: string[] | null;
+  gestures?: string[] | null;
+  dances?: string[] | null;
 }
 
 export interface DropDisposition {

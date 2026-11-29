@@ -429,6 +429,9 @@ fn report_avatar_catalog(
     model_id: String,
     motions: Vec<String>,
     expressions: Vec<String>,
+    emotions: Option<Vec<AvatarEmotionOption>>,
+    gestures: Option<Vec<String>>,
+    dances: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     *state
@@ -438,23 +441,32 @@ fn report_avatar_catalog(
         model_id,
         motions,
         expressions,
+        emotions: emotions.unwrap_or_default(),
+        gestures: gestures.unwrap_or_default(),
+        dances: dances.unwrap_or_default(),
     });
     state.interaction.kick_generation();
     Ok(())
 }
 
-/// 保存某皮肤的「允许 AI 使用」清单（空数组 = 全部允许）。
+/// 保存某皮肤的「允许 AI 使用」清单（空数组 = 未选择该类，v2 字段存在时严格生效）。
 #[tauri::command]
 fn save_ai_performance_allow(
     model_id: String,
     motions: Vec<String>,
     expressions: Vec<String>,
+    emotions: Option<Vec<String>>,
+    gestures: Option<Vec<String>>,
+    dances: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut saved = live2d_saved_state(&state);
     let allow = AiPerformanceAllow {
         motions,
         expressions,
+        emotions,
+        gestures,
+        dances,
     };
     let value = serde_json::to_value(&allow).map_err(|error| error.to_string())?;
     match saved.get_mut("aiAllow") {
@@ -592,7 +604,7 @@ fn live2d_model_dir(state: &AppState, model_id: &str) -> Result<std::path::PathB
     Ok(canon_dir)
 }
 
-/// 动作编排：读取皮肤的 cdi3 参数表与已有动作列表。
+/// 动作编排：读取皮肤的 cdi3 参数表与已有动作/表情列表。
 #[tauri::command]
 fn read_motion_editor_model(
     model_id: String,
@@ -627,7 +639,30 @@ fn read_motion_editor_model(
         }
     }
     motions.sort();
-    Ok(serde_json::json!({ "cdi": cdi, "motions": motions }))
+
+    let mut expression_paths = Vec::new();
+    live2d::collect_files(&dir, ".exp3.json", 2, &mut expression_paths);
+    let mut expressions: Vec<serde_json::Value> = expression_paths
+        .iter()
+        .filter_map(|path| {
+            let rel = path.strip_prefix(&dir).ok()?;
+            let rel_str = live2d::to_slash(rel);
+            let file_name = path.file_name()?.to_str()?;
+            let name = file_name
+                .strip_suffix(".exp3.json")
+                .or_else(|| file_name.strip_suffix(".json"))
+                .unwrap_or(file_name)
+                .to_owned();
+            Some(serde_json::json!({ "name": name, "rel": rel_str }))
+        })
+        .collect();
+    expressions.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        na.cmp(nb)
+    });
+
+    Ok(serde_json::json!({ "cdi": cdi, "motions": motions, "expressions": expressions }))
 }
 
 /// AI 动作设计：复用助手模型配置，多模态附件不会被静默丢弃。
@@ -757,6 +792,246 @@ fn save_motion3(
     let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())?;
     Ok(format!("Animation/{clean}.motion3.json"))
+}
+
+/// 动作编排：把 exp3.json 写入皮肤的表情目录（Exp3 / Expression）。
+#[tauri::command]
+fn save_exp3(
+    model_id: String,
+    name: String,
+    json: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    let clean = name.trim().trim_end_matches(".exp3.json");
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains(':')
+    {
+        return Err("表情名不能为空，且不能包含路径分隔符".to_owned());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&json).map_err(|error| format!("表情 JSON 解析失败：{error}"))?;
+    let kind = value.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind != "Live2D Expression" {
+        return Err("表情 JSON 缺少有效的 Type: Live2D Expression".to_owned());
+    }
+    let params = value
+        .get("Parameters")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "表情 JSON 缺少 Parameters 数组".to_owned())?;
+    if params.is_empty() {
+        return Err("表情至少需要一条参数".to_owned());
+    }
+    for param in params {
+        let id = param
+            .get("Id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() {
+            return Err("表情参数 Id 不能为空".to_owned());
+        }
+        let val = param.get("Value").and_then(|v| v.as_f64());
+        if !val.is_some_and(f64::is_finite) {
+            return Err(format!("表情参数 {id} 的 Value 非法"));
+        }
+        let blend = param.get("Blend").and_then(|v| v.as_str()).unwrap_or("Add");
+        if !matches!(blend, "Add" | "Multiply" | "Overwrite") {
+            return Err(format!("表情参数 {id} 的 Blend 类型非法：{blend}"));
+        }
+    }
+
+    let exp3_dir = dir.join("Exp3");
+    let expr_dir = dir.join("Expression");
+    let target_dir = if exp3_dir.is_dir() {
+        exp3_dir
+    } else if expr_dir.is_dir() {
+        expr_dir
+    } else {
+        let mut existing = Vec::new();
+        live2d::collect_files(&dir, ".exp3.json", 2, &mut existing);
+        existing
+            .first()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or(exp3_dir)
+    };
+    if !target_dir.is_dir() {
+        std::fs::create_dir_all(&target_dir).map_err(|error| error.to_string())?;
+    }
+    let target = target_dir.join(format!("{clean}.exp3.json"));
+    let pretty = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())?;
+    let rel = target
+        .strip_prefix(&dir)
+        .map(live2d::to_slash)
+        .unwrap_or_else(|_| format!("Exp3/{clean}.exp3.json"));
+    Ok(rel)
+}
+
+/// 选择本地舞蹈视频文件（mp4/webm/mov/m4v），返回原始路径。
+#[tauri::command]
+async fn pick_dance_video() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        Ok(rfd::FileDialog::new()
+            .set_title("选择舞蹈视频")
+            .add_filter("视频文件", &["mp4", "webm", "mov", "m4v"])
+            .pick_file()
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| format!("打开视频选择窗口失败：{error}"))?
+}
+
+fn sanitize_dance_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        format!("dance-{}", now_ms())
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 导入舞蹈视频到皮肤的 Dances 目录，返回相对模型目录的斜杠路径（例如 Dances/dance-xxx.mp4）。
+#[tauri::command]
+fn import_dance_video(
+    model_id: String,
+    source_path: String,
+    dance_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    let source = std::path::PathBuf::from(source_path.trim());
+    if !source.is_file() {
+        return Err("所选视频文件不存在".to_owned());
+    }
+    let ext = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "webm" | "mov" | "m4v") {
+        return Err("仅支持 mp4 / webm / mov / m4v 格式视频".to_owned());
+    }
+    let dances_dir = dir.join("Dances");
+    if !dances_dir.is_dir() {
+        std::fs::create_dir_all(&dances_dir).map_err(|error| error.to_string())?;
+    }
+    let safe_id = sanitize_dance_id(&dance_id);
+    let file_name = format!("{safe_id}.{ext}");
+    let target = dances_dir.join(&file_name);
+    std::fs::copy(&source, &target).map_err(|error| format!("复制视频失败：{error}"))?;
+    Ok(format!("Dances/{file_name}"))
+}
+
+/// 保存皮肤的舞蹈清单配置到 Dances/dances.json。
+#[tauri::command]
+fn save_model_dances(
+    model_id: String,
+    dances: serde_json::Value,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    if !dances.is_array() {
+        return Err("舞蹈配置必须是数组".to_owned());
+    }
+    let dances_dir = dir.join("Dances");
+    if !dances_dir.is_dir() {
+        std::fs::create_dir_all(&dances_dir).map_err(|error| error.to_string())?;
+    }
+    let target = dances_dir.join("dances.json");
+    let pretty = serde_json::to_string_pretty(&dances).map_err(|error| error.to_string())?;
+    std::fs::write(&target, format!("{pretty}\n")).map_err(|error| error.to_string())
+}
+
+/// 删除皮肤 Dances 目录内指定的舞蹈视频文件（仅限 Dances/ 子目录内）。
+#[tauri::command]
+fn delete_dance_video(
+    model_id: String,
+    video_rel: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let dir = live2d_model_dir(&state, &model_id)?;
+    let rel = video_rel.trim().replace('\\', "/");
+    if rel.is_empty()
+        || rel.contains(':')
+        || rel.starts_with('/')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("舞蹈视频路径不合法".to_owned());
+    }
+    let dances_dir = dir.join("Dances");
+    if !dances_dir.is_dir() {
+        return Ok(());
+    }
+    let Ok(canon_dances) = std::fs::canonicalize(&dances_dir) else {
+        return Ok(());
+    };
+    let candidate = dir.join(&rel);
+    if !candidate.exists() {
+        return Ok(());
+    }
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|error| error.to_string())?;
+    if !canon_target.starts_with(&canon_dances) || !canon_target.is_file() {
+        return Err("只允许删除皮肤 Dances 目录内的视频文件".to_owned());
+    }
+    std::fs::remove_file(&canon_target).map_err(|error| error.to_string())
+}
+
+/// 导出标准舞蹈绿幕底图为 PNG 文件（供 LibTV / 可灵动作迁移使用）。
+#[tauri::command]
+async fn save_dance_reference_png(
+    file_name: String,
+    png_base64: String,
+) -> Result<Option<String>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let clean_b64 = png_base64
+        .trim()
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(png_base64.trim());
+    let bytes = STANDARD
+        .decode(clean_b64.as_bytes())
+        .map_err(|error| format!("底图 PNG 解码失败：{error}"))?;
+    let safe_name = {
+        let base = file_name
+            .trim()
+            .trim_end_matches(".png")
+            .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        if base.is_empty() {
+            "dance-reference.png".to_owned()
+        } else {
+            format!("{base}.png")
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出标准舞蹈底图")
+            .set_file_name(&safe_name)
+            .add_filter("PNG 图片", &["png"])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        std::fs::write(&path, &bytes).map_err(|error| format!("保存底图失败：{error}"))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| format!("导出底图窗口失败：{error}"))?
 }
 
 // ── Live3D：独立目录、状态和表演文件，不复用 live2d_state ───────────────
@@ -2577,12 +2852,23 @@ fn set_live2d_root(
 
 // ── interaction 的生产实现：经 AppHandle 取受管状态 ────────────────────
 
-/// 当前皮套模型的动作/表情清单（前端模型加载时上报，白名单校验的依据）。
+/// 可供 AI 选用的情绪条目（含内置与动作编排新建的自定义情绪）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AvatarEmotionOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// 当前皮套模型的动作/表情/情绪/语义动作/视频舞蹈清单（前端加载时上报，白名单校验依据）。
 #[derive(Debug, Clone, Default)]
 pub struct AvatarCatalog {
     pub model_id: String,
     pub motions: Vec<String>,
     pub expressions: Vec<String>,
+    pub emotions: Vec<AvatarEmotionOption>,
+    pub gestures: Vec<String>,
+    pub dances: Vec<String>,
 }
 
 /// 表演允许清单（按皮肤持久化在 live2d_state.aiAllow，缺省 = 全部允许）。
@@ -2591,6 +2877,124 @@ pub struct AvatarCatalog {
 struct AiPerformanceAllow {
     motions: Vec<String>,
     expressions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emotions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gestures: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dances: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PerformanceWhitelist {
+    motions: Vec<String>,
+    expressions: Vec<String>,
+    emotions: Vec<AvatarEmotionOption>,
+    gestures: Vec<String>,
+    dances: Vec<String>,
+}
+
+fn default_catalog_emotions() -> Vec<AvatarEmotionOption> {
+    interaction::EMOTIONS
+        .iter()
+        .map(|id| AvatarEmotionOption {
+            id: (*id).to_owned(),
+            label: (*id).to_owned(),
+        })
+        .collect()
+}
+
+fn default_catalog_gestures() -> Vec<String> {
+    interaction::GESTURE_INTENTS
+        .iter()
+        .filter(|id| **id != "none")
+        .map(|id| (*id).to_owned())
+        .collect()
+}
+
+fn compute_performance_whitelist(
+    catalog: &AvatarCatalog,
+    allow: Option<&AiPerformanceAllow>,
+) -> PerformanceWhitelist {
+    let base_emotions = if catalog.emotions.is_empty() {
+        default_catalog_emotions()
+    } else {
+        catalog.emotions.clone()
+    };
+    let base_gestures: Vec<String> = if catalog.gestures.is_empty() {
+        default_catalog_gestures()
+    } else {
+        catalog
+            .gestures
+            .iter()
+            .filter(|id| id.as_str() != "none")
+            .cloned()
+            .collect()
+    };
+
+    let dances = if let Some(allowed_dances) = allow.and_then(|a| a.dances.as_deref()) {
+        catalog
+            .dances
+            .iter()
+            .filter(|name| allowed_dances.iter().any(|item| item == *name))
+            .cloned()
+            .collect()
+    } else {
+        catalog.dances.clone()
+    };
+
+    let has_v2 = allow.is_some_and(|a| a.emotions.is_some() || a.gestures.is_some());
+    if let (Some(allow), true) = (allow, has_v2) {
+        let allowed_emotions = allow.emotions.as_deref().unwrap_or(&[]);
+        let allowed_gestures = allow.gestures.as_deref().unwrap_or(&[]);
+        return PerformanceWhitelist {
+            motions: catalog
+                .motions
+                .iter()
+                .filter(|name| allow.motions.iter().any(|item| item == *name))
+                .cloned()
+                .collect(),
+            expressions: catalog
+                .expressions
+                .iter()
+                .filter(|name| allow.expressions.iter().any(|item| item == *name))
+                .cloned()
+                .collect(),
+            emotions: base_emotions
+                .into_iter()
+                .filter(|entry| allowed_emotions.iter().any(|item| item == &entry.id))
+                .collect(),
+            gestures: base_gestures
+                .into_iter()
+                .filter(|name| allowed_gestures.iter().any(|item| item == name))
+                .collect(),
+            dances,
+        };
+    }
+
+    let allowed = |name: &str, list: &Option<Vec<String>>| {
+        list.as_ref()
+            .is_none_or(|items| items.is_empty() || items.iter().any(|item| item == name))
+    };
+    let motion_list = allow.map(|a| a.motions.clone());
+    let expression_list = allow.map(|a| a.expressions.clone());
+    PerformanceWhitelist {
+        motions: catalog
+            .motions
+            .iter()
+            .filter(|name| allowed(name, &motion_list))
+            .cloned()
+            .collect(),
+        expressions: catalog
+            .expressions
+            .iter()
+            .filter(|name| allowed(name, &expression_list))
+            .cloned()
+            .collect(),
+        emotions: base_emotions,
+        gestures: base_gestures,
+        dances,
+    }
 }
 
 struct LiveInteractionIO {
@@ -2599,7 +3003,7 @@ struct LiveInteractionIO {
 
 impl LiveInteractionIO {
     /// 当前模型的有效白名单：上报清单 ∩ 允许清单；未上报（皮套未加载）返回 None。
-    fn performance_whitelist(&self) -> Option<(Vec<String>, Vec<String>)> {
+    fn performance_whitelist(&self) -> Option<PerformanceWhitelist> {
         let state = self.app.state::<AppState>();
         let catalog = state
             .avatar_catalog
@@ -2612,23 +3016,7 @@ impl LiveInteractionIO {
             .get("aiAllow")
             .and_then(|value| value.get(&catalog.model_id))
             .and_then(|value| serde_json::from_value::<AiPerformanceAllow>(value.clone()).ok());
-        let allowed = |name: &str, list: &Option<Vec<String>>| {
-            list.as_ref()
-                .is_none_or(|allowed| allowed.is_empty() || allowed.iter().any(|item| item == name))
-        };
-        let motions = catalog
-            .motions
-            .iter()
-            .filter(|name| allowed(name, &allow.as_ref().map(|a| a.motions.clone())))
-            .cloned()
-            .collect();
-        let expressions = catalog
-            .expressions
-            .iter()
-            .filter(|name| allowed(name, &allow.as_ref().map(|a| a.expressions.clone())))
-            .cloned()
-            .collect();
-        Some((motions, expressions))
+        Some(compute_performance_whitelist(&catalog, allow.as_ref()))
     }
 }
 
@@ -2702,6 +3090,34 @@ impl InteractionIO for LiveInteractionIO {
         system.push_str("\n陪伴风格：");
         system.push_str(topics::companion_style_prompt(&config.companion_style));
         if json {
+            let whitelist = self.performance_whitelist();
+            let emotion_choices = match &whitelist {
+                Some(wl) if wl.emotions.is_empty() => "neutral".to_owned(),
+                Some(wl) => wl
+                    .emotions
+                    .iter()
+                    .map(|entry| {
+                        if interaction::EMOTIONS.contains(&entry.id.as_str())
+                            || entry.label.is_empty()
+                            || entry.label == entry.id
+                        {
+                            entry.id.clone()
+                        } else {
+                            format!("{}({})", entry.id, entry.label)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                None => interaction::EMOTIONS.join("/"),
+            };
+            let gesture_choices = match &whitelist {
+                Some(wl) => {
+                    let mut list = vec!["none".to_owned()];
+                    list.extend(wl.gestures.iter().cloned());
+                    list.join("/")
+                }
+                None => interaction::GESTURE_INTENTS.join("/"),
+            };
             system.push_str("\n输出格式：严格只输出一个 JSON 对象，不要输出任何其他内容。");
             if performance_only {
                 system.push_str(
@@ -2709,35 +3125,50 @@ impl InteractionIO for LiveInteractionIO {
                 );
             }
             system.push_str(&format!(
-                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、\"intensity\"（0 到 1 的小数）、\"acting\"（可选对象，包含 gaze/gesture/beats）。",
+                "\nJSON 字段：{}\"emotion\"（情绪，只能取 {} 之一）、\"expression\"（表情名或空字符串）、\"motion\"（动作名或空字符串）、{}\"intensity\"（0 到 1 的小数）、\"acting\"（可选对象，包含 gaze/gesture/beats）。",
                 if performance_only {
                     String::new()
                 } else {
                     "\"text\"（回复正文）、".to_owned()
                 },
-                interaction::EMOTIONS.join("/")
+                emotion_choices,
+                if whitelist.as_ref().is_some_and(|wl| !wl.dances.is_empty()) {
+                    "\"dance\"（可选视频舞蹈名，仅在观众点舞或庆祝大礼物时使用，平时留空字符串）、"
+                } else {
+                    ""
+                }
             ));
             system.push_str(&format!(
                 "\nacting.gaze 取值 {}；acting.gesture 取值 {}；acting.beats 为数组，元素 {{\"at\":0~1, \"action\":\"{}\", \"strength\":0~1}}，at 是相对本轮语音时长的触发位置。",
                 interaction::GAZE_INTENTS.join("/"),
-                interaction::GESTURE_INTENTS.join("/"),
+                gesture_choices,
                 interaction::BEAT_ACTIONS.join("/")
             ));
-            match self.performance_whitelist() {
-                Some((motions, expressions)) if !motions.is_empty() || !expressions.is_empty() => {
+            match &whitelist {
+                Some(wl)
+                    if !wl.motions.is_empty()
+                        || !wl.expressions.is_empty()
+                        || !wl.dances.is_empty() =>
+                {
                     system.push_str(&format!(
                         "\n当前皮肤可选表情：{}；可选动作：{}。只能使用列表中真实存在的名称，不确定就留空字符串。",
-                        if expressions.is_empty() {
+                        if wl.expressions.is_empty() {
                             "（无）".to_owned()
                         } else {
-                            expressions.join("、")
+                            wl.expressions.join("、")
                         },
-                        if motions.is_empty() {
+                        if wl.motions.is_empty() {
                             "（无）".to_owned()
                         } else {
-                            motions.join("、")
+                            wl.motions.join("、")
                         },
                     ));
+                    if !wl.dances.is_empty() {
+                        system.push_str(&format!(
+                            "\n当前皮肤可选视频舞蹈：{}（仅在明确要跳舞时填入 dance 字段，否则留空）。",
+                            wl.dances.join("、")
+                        ));
+                    }
                 }
                 Some(_) => {
                     system.push_str(
@@ -2907,18 +3338,58 @@ impl InteractionIO for LiveInteractionIO {
         state.assistant.other_audience_names(&task.room_id, exclude)
     }
 
+    fn custom_emotions(&self) -> Vec<String> {
+        let state = self.app.state::<AppState>();
+        let Ok(guard) = state.avatar_catalog.read() else {
+            return Vec::new();
+        };
+        let Some(catalog) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut extras = Vec::new();
+        for entry in &catalog.emotions {
+            if !interaction::EMOTIONS.contains(&entry.id.as_str()) {
+                extras.push(entry.id.clone());
+                if !entry.label.is_empty() && entry.label != entry.id {
+                    extras.push(entry.label.clone());
+                }
+            }
+        }
+        extras
+    }
+
     fn validate_performance(&self, _task: &QueueTask, performance: Performance) -> Performance {
         match self.performance_whitelist() {
-            Some((motions, expressions)) => Performance {
-                motion: performance
-                    .motion
-                    .filter(|name| motions.iter().any(|allowed| allowed == name)),
-                expression: performance
-                    .expression
-                    .filter(|name| expressions.iter().any(|allowed| allowed == name)),
-                intensity: performance.intensity.clamp(0.0, 1.0),
-                ..performance
-            },
+            Some(wl) => {
+                let emotion = wl
+                    .emotions
+                    .iter()
+                    .find(|entry| {
+                        entry.id == performance.emotion || entry.label == performance.emotion
+                    })
+                    .map(|entry| entry.id.clone())
+                    .unwrap_or_else(|| "neutral".to_owned());
+                let acting = performance.acting.map(|mut plan| {
+                    if plan.gesture != "none" && !wl.gestures.iter().any(|g| g == &plan.gesture) {
+                        plan.gesture = "none".to_owned();
+                    }
+                    plan
+                });
+                Performance {
+                    emotion,
+                    motion: performance
+                        .motion
+                        .filter(|name| wl.motions.iter().any(|allowed| allowed == name)),
+                    expression: performance
+                        .expression
+                        .filter(|name| wl.expressions.iter().any(|allowed| allowed == name)),
+                    dance: performance
+                        .dance
+                        .filter(|name| wl.dances.iter().any(|allowed| allowed == name)),
+                    intensity: performance.intensity.clamp(0.0, 1.0),
+                    acting,
+                }
+            }
             // 皮套未加载：无法校验，原样放行（播放层对不存在名称会安全失败）
             None => performance,
         }
@@ -3332,6 +3803,12 @@ pub fn run() {
             read_motion_editor_model,
             generate_motion_ai,
             save_motion3,
+            save_exp3,
+            pick_dance_video,
+            import_dance_video,
+            save_model_dances,
+            delete_dance_video,
+            save_dance_reference_png,
             process_assistant_event,
             test_assistant_ai,
             list_ai_models,
@@ -3409,5 +3886,99 @@ mod acting_binding_tests {
             Some("ParamMouthForm")
         );
         assert_eq!(ACTING_CHANNELS.len(), 17);
+    }
+}
+
+#[cfg(test)]
+mod ai_allow_tests {
+    use super::{
+        compute_performance_whitelist, AiPerformanceAllow, AvatarCatalog, AvatarEmotionOption,
+    };
+
+    fn sample_catalog() -> AvatarCatalog {
+        AvatarCatalog {
+            model_id: "m1".to_owned(),
+            motions: vec!["Idle".to_owned(), "Wave".to_owned()],
+            expressions: vec!["Smile".to_owned(), "Wink".to_owned()],
+            emotions: vec![
+                AvatarEmotionOption {
+                    id: "neutral".to_owned(),
+                    label: "平静".to_owned(),
+                },
+                AvatarEmotionOption {
+                    id: "happy".to_owned(),
+                    label: "开心".to_owned(),
+                },
+                AvatarEmotionOption {
+                    id: "custom-sajiao".to_owned(),
+                    label: "撒娇".to_owned(),
+                },
+            ],
+            gestures: vec!["nod".to_owned(), "shake".to_owned()],
+            dances: vec!["幽灵舞".to_owned(), "企鹅舞".to_owned()],
+        }
+    }
+
+    #[test]
+    fn unconfigured_and_v1_keep_all_emotions_and_gestures() {
+        let catalog = sample_catalog();
+        let all = compute_performance_whitelist(&catalog, None);
+        assert_eq!(all.motions, vec!["Idle", "Wave"]);
+        assert_eq!(all.expressions, vec!["Smile", "Wink"]);
+        assert_eq!(all.emotions.len(), 3);
+        assert_eq!(all.gestures, vec!["nod", "shake"]);
+        assert_eq!(all.dances, vec!["幽灵舞", "企鹅舞"]);
+
+        let v1 = AiPerformanceAllow {
+            motions: vec!["Wave".to_owned()],
+            expressions: vec![],
+            emotions: None,
+            gestures: None,
+            dances: None,
+        };
+        let migrated = compute_performance_whitelist(&catalog, Some(&v1));
+        assert_eq!(migrated.motions, vec!["Wave"]);
+        assert_eq!(migrated.expressions, vec!["Smile", "Wink"]);
+        assert_eq!(migrated.emotions.len(), 3);
+        assert_eq!(migrated.gestures, vec!["nod", "shake"]);
+        assert_eq!(migrated.dances, vec!["幽灵舞", "企鹅舞"]);
+    }
+
+    #[test]
+    fn v2_explicit_allow_filters_subset_and_empty_lists() {
+        let catalog = sample_catalog();
+        let subset = AiPerformanceAllow {
+            motions: vec!["Wave".to_owned()],
+            expressions: vec!["Smile".to_owned()],
+            emotions: Some(vec!["happy".to_owned(), "custom-sajiao".to_owned()]),
+            gestures: Some(vec!["nod".to_owned()]),
+            dances: Some(vec!["幽灵舞".to_owned()]),
+        };
+        let wl = compute_performance_whitelist(&catalog, Some(&subset));
+        assert_eq!(wl.motions, vec!["Wave"]);
+        assert_eq!(wl.expressions, vec!["Smile"]);
+        assert_eq!(
+            wl.emotions
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["happy", "custom-sajiao"]
+        );
+        assert_eq!(wl.gestures, vec!["nod"]);
+        assert_eq!(wl.dances, vec!["幽灵舞"]);
+
+        let blocked = AiPerformanceAllow {
+            motions: vec![],
+            expressions: vec![],
+            emotions: Some(vec![]),
+            gestures: Some(vec![]),
+            dances: Some(vec![]),
+        };
+        let empty = compute_performance_whitelist(&catalog, Some(&blocked));
+        assert!(empty.motions.is_empty());
+        assert!(empty.expressions.is_empty());
+        assert!(empty.emotions.is_empty());
+        assert!(empty.gestures.is_empty());
+        assert!(empty.dances.is_empty());
     }
 }

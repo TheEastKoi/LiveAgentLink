@@ -1,5 +1,6 @@
 import { api } from "../../api";
 import { assistantConfig } from "../../live-assistant/config-store";
+import { triggerDance } from "../link";
 import { pluginContext } from "../plugins/context";
 import { pushSubtitle } from "../plugins/feed";
 import {
@@ -67,6 +68,10 @@ export function createBehaviorHost(): BehaviorHost {
           ? { ...performance, text: step.text }
           : performance,
       );
+    },
+    async dance(step) {
+      const id = (step.danceId ?? "").trim();
+      if (id) await triggerDance(id);
     },
     async burst(step) {
       await pluginContext.burst(step.effect || "confetti", step.durationMs ?? 2400);

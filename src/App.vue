@@ -20,11 +20,14 @@ import {
   pushStageConfig,
   pushWindowRatio,
   snapToRatio,
+  resetAvatarPose,
   resetExpression,
   setModelCatalog,
   avatarSpeechStarted,
   avatarSpeechEnded,
   stemOf,
+  triggerDance,
+  stopDance,
   triggerExpression,
   triggerMotion,
   type AvatarDecoration,
@@ -33,7 +36,16 @@ import {
   type Live2dLinkage,
   type WindowRatioId,
 } from "./avatar/link";
-import type { ActingSettings } from "./avatar/acting/types";
+import type { ActingSettings, CustomEmotionPreset } from "./avatar/acting/types";
+import { normalizeDanceList } from "./avatar/dance/types";
+import { listEmotionOptions, setCustomEmotions } from "./avatar/acting/emotions";
+import {
+  resolveInitialAiAllow,
+  splitAllowedActions,
+  syncAiAllowWithOptions,
+  type AiAllowDraft,
+  type AiAllowOptionLists,
+} from "./avatar/acting/allowlist";
 import {
   DEFAULT_BEHAVIOR_SETTINGS,
   STEP_LABELS,
@@ -61,8 +73,15 @@ import { activateLive2dMode } from "./avatar/live3d/link";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import VoiceStudioPanel from "./components/VoiceStudioPanel.vue";
 import LogsPanel, { type LogEntry } from "./components/LogsPanel.vue";
-import ActingSettingsPanel from "./components/ActingSettingsPanel.vue";
+import ActingSettingsPanel, { type EditorAssetMode } from "./components/ActingSettingsPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
+import FlameEditorPanel from "./avatar/flame/FlameEditorPanel.vue";
+import {
+  defaultFlameConfig,
+  type FlameEffectConfig,
+  type FlamePinPoint,
+  type Live2dPartInfo,
+} from "./avatar/flame/types";
 import type { AppSettings, Live2dModelInfo } from "./types";
 
 type TabId = "assistant" | "ai" | "voice" | "live2d" | "live3d" | "logs";
@@ -141,6 +160,7 @@ const linkageDraft = reactive<Live2dLinkage>({
       breath: true,
     },
   },
+  customEmotions: [],
   behaviors: { ...DEFAULT_BEHAVIOR_SETTINGS, triggers: [] },
 });
 // 行为运行时直接读编辑中的草稿：面板里改了触发器，点模拟立即按新配置执行
@@ -157,43 +177,117 @@ const expressionOptions = computed(() =>
 const motionOptions = computed(() =>
   (currentModel.value?.motions ?? []).map((rel) => stemOf(rel)),
 );
+const EMOTION_OPTIONS = computed(() => listEmotionOptions(linkageDraft.customEmotions));
+const danceOptions = computed(() =>
+  normalizeDanceList(currentModel.value?.dances ?? []).map((item) => ({ id: item.id, name: item.name })),
+);
+const dancePlaying = ref(false);
+const GESTURE_OPTIONS = [
+  { value: "nod", label: "点头" },
+  { value: "doubleNod", label: "连点头" },
+  { value: "shake", label: "摇头" },
+  { value: "tiltLeft", label: "左歪头" },
+  { value: "tiltRight", label: "右歪头" },
+  { value: "leanIn", label: "凑近" },
+  { value: "excitedBounce", label: "雀跃" },
+  { value: "lowerHead", label: "低头" },
+  { value: "lookThinking", label: "思考" },
+];
 // 当前模型清单同步给 link.ts（主播手动表演候选），并上报 Rust 作为 AI 表演白名单依据
 watchEffect(() => {
   const model = currentModel.value;
   setModelCatalog(motionOptions.value, expressionOptions.value);
   if (model) {
-    void api.reportAvatarCatalog(model.id, motionOptions.value, expressionOptions.value);
+    void api.reportAvatarCatalog(
+      model.id,
+      motionOptions.value,
+      expressionOptions.value,
+      EMOTION_OPTIONS.value.map((emo) => ({ id: emo.value, label: emo.label })),
+      GESTURE_OPTIONS.map((gest) => gest.value),
+      danceOptions.value.map((dance) => dance.name),
+    );
   }
 });
-// 按皮肤持久化的「允许 AI 使用」表演清单：未配置 = 全部允许（UI 呈现为全选）
-const aiAllowDraft = reactive({ motions: [] as string[], expressions: [] as string[] });
+// 按皮肤持久化的「允许 AI 使用」表演清单（表情 / 情绪 / 动作 / 舞蹈四块同步）
+const aiAllowDraft = reactive<AiAllowDraft>({
+  expressions: [],
+  emotions: [],
+  actions: [],
+  dances: [],
+});
+let linkageReady = false;
+let loadedAllowModelId = "";
+let lastAllowOptions: AiAllowOptionLists | null = null;
+
+function currentAllowOptions(): AiAllowOptionLists {
+  return {
+    expressions: [...expressionOptions.value],
+    emotions: EMOTION_OPTIONS.value.map((emo) => emo.value),
+    motions: [...motionOptions.value],
+    gestures: GESTURE_OPTIONS.map((gest) => gest.value),
+    dances: danceOptions.value.map((dance) => dance.name),
+  };
+}
+
+function applyAiAllowDraft(next: AiAllowDraft): void {
+  aiAllowDraft.expressions = [...next.expressions];
+  aiAllowDraft.emotions = [...next.emotions];
+  aiAllowDraft.actions = [...next.actions];
+  aiAllowDraft.dances = [...next.dances];
+}
+
 async function loadAiAllow(): Promise<void> {
-  if (!currentModel.value) {
-    aiAllowDraft.motions = [];
-    aiAllowDraft.expressions = [];
+  const model = currentModel.value;
+  if (!model) {
+    loadedAllowModelId = "";
+    lastAllowOptions = null;
+    applyAiAllowDraft({ expressions: [], emotions: [], actions: [], dances: [] });
     return;
   }
+  const modelId = model.id;
+  const options = currentAllowOptions();
   try {
-    const allow = await api.getAiPerformanceAllow(currentModel.value.id);
-    aiAllowDraft.expressions =
-      allow.expressions.length || allow.motions.length
-        ? allow.expressions
-        : [...expressionOptions.value];
-    aiAllowDraft.motions =
-      allow.expressions.length || allow.motions.length ? allow.motions : [...motionOptions.value];
+    const allow = await api.getAiPerformanceAllow(modelId);
+    if (currentModel.value?.id !== modelId) return;
+    applyAiAllowDraft(resolveInitialAiAllow(allow, currentAllowOptions()));
   } catch {
-    aiAllowDraft.expressions = [...expressionOptions.value];
-    aiAllowDraft.motions = [...motionOptions.value];
+    if (currentModel.value?.id !== modelId) return;
+    applyAiAllowDraft(resolveInitialAiAllow(null, currentAllowOptions()));
   }
+  loadedAllowModelId = modelId;
+  lastAllowOptions = options;
 }
-watch(currentModel, () => void loadAiAllow(), { immediate: true });
+
+watch(
+  () => currentModel.value?.id ?? "",
+  () => {
+    if (linkageReady) void loadAiAllow();
+  },
+);
+
+watch([expressionOptions, motionOptions, EMOTION_OPTIONS, danceOptions], () => {
+  const model = currentModel.value;
+  if (!linkageReady || !model || loadedAllowModelId !== model.id || !lastAllowOptions) return;
+  const nextOptions = currentAllowOptions();
+  const synced = syncAiAllowWithOptions(aiAllowDraft, lastAllowOptions, nextOptions);
+  lastAllowOptions = nextOptions;
+  if (synced.changed) {
+    applyAiAllowDraft(synced.draft);
+    void saveAiAllow();
+  }
+});
+
 async function saveAiAllow(): Promise<void> {
   if (!currentModel.value) return;
   try {
+    const { motions, gestures } = splitAllowedActions(aiAllowDraft.actions);
     await api.saveAiPerformanceAllow(
       currentModel.value.id,
-      [...aiAllowDraft.motions],
+      motions,
       [...aiAllowDraft.expressions],
+      [...aiAllowDraft.emotions],
+      gestures,
+      [...aiAllowDraft.dances],
     );
   } catch (error) {
     ElMessage.error(String(error));
@@ -354,7 +448,13 @@ function syncLinkageDraft(): void {
   // 首次加载回到第一位场景；之后（重新扫描/切换目录）保留用户当前选中的场景
   const preserveScene = linkageDraft.decorationScenes.length > 0;
   Object.assign(linkageDraft, normalizeLinkage(live2dStore.state?.linkage, { preserveScene }));
+  setCustomEmotions(linkageDraft.customEmotions);
+  linkageReady = true;
+  if ((currentModel.value?.id ?? "") && loadedAllowModelId !== currentModel.value?.id) {
+    void loadAiAllow();
+  }
   void emit("avatar-acting-settings", linkageDraft.acting);
+  void emit("avatar-acting-emotions", linkageDraft.customEmotions);
   // 旧礼物插件映射只迁移一次；迁移结果写回配置，之后以行为触发器为准
   if (!linkageDraft.behaviors.migrated) {
     const migrated = migrateGiftMappings(linkageDraft.decorations);
@@ -497,33 +597,22 @@ function triggerActingDemo(emotion: string, gesture: string): void {
     gesture: gesture as import("./avatar/acting/types").GestureIntent,
     beats: [{ at: 0.3, action: "emphasize" as const, strength: 0.4 }],
   };
-  void emit("avatar-acting-demo", { plan, emotion, intensity: linkageDraft.acting.intensity });
+  void emit("avatar-acting-demo", { plan, emotion, intensity: 1 });
 }
 
-const EMOTION_OPTIONS = [
-  { value: "neutral", label: "平静" },
-  { value: "gentle", label: "温柔" },
-  { value: "happy", label: "开心" },
-  { value: "excited", label: "兴奋" },
-  { value: "moved", label: "感动" },
-  { value: "surprised", label: "惊讶" },
-  { value: "calm", label: "冷静" },
-  { value: "shy", label: "害羞" },
-  { value: "pout", label: "撒娇" },
-  { value: "apologetic", label: "委屈" },
-  { value: "curious", label: "好奇" },
-];
-const GESTURE_OPTIONS = [
-  { value: "nod", label: "点头" },
-  { value: "doubleNod", label: "连点头" },
-  { value: "shake", label: "摇头" },
-  { value: "tiltLeft", label: "左歪头" },
-  { value: "tiltRight", label: "右歪头" },
-  { value: "leanIn", label: "凑近" },
-  { value: "excitedBounce", label: "雀跃" },
-  { value: "lowerHead", label: "低头" },
-  { value: "lookThinking", label: "思考" },
-];
+const motionEditorMode = ref<EditorAssetMode>("motion");
+
+function openMotionEditor(mode: EditorAssetMode): void {
+  motionEditorMode.value = mode;
+  live2dSection.value = "motion";
+}
+
+function onSaveCustomEmotions(next: CustomEmotionPreset[]): void {
+  linkageDraft.customEmotions = [...next];
+  setCustomEmotions(linkageDraft.customEmotions);
+  saveLinkage();
+  void emit("avatar-acting-emotions", linkageDraft.customEmotions);
+}
 const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: string }[] = [
   { kind: "gift", label: "礼物", hint: "观众送出匹配的礼物时触发" },
   { kind: "keyword", label: "弹幕关键词", hint: "弹幕包含匹配的关键词时触发" },
@@ -534,6 +623,7 @@ const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: st
 ];
 const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "perform", label: "表演" },
+  { kind: "dance", label: "视频舞蹈" },
   { kind: "burst", label: "粒子" },
   { kind: "subtitle", label: "字幕" },
   { kind: "song", label: "点歌" },
@@ -929,6 +1019,59 @@ function toggleEffect(effectId: string): void {
     const index = linkageDraft.decorations.findIndex(
       (item) => item.kind === "effect" && item.effect === effectId,
     );
+    if (effectId === "flame") {
+      if (index >= 0) {
+        const existing = linkageDraft.decorations[index];
+        if (!existing.enabled) {
+          existing.enabled = true;
+          saveLinkage();
+          selectDecor(existing.id);
+          ElMessage.success("已重新开启「人物火焰」，可在右侧调整部位与配色");
+          return;
+        }
+        if (selectedDecorId.value !== existing.id) {
+          selectDecor(existing.id);
+          ElMessage.success("已选中「人物火焰」，可在右侧编辑人物部位或点击画面绑定挂点");
+          return;
+        }
+        linkageDraft.decorations.splice(index, 1);
+        flamePickMode.value = false;
+        if (selectedDecorId.value === existing.id) selectedDecorId.value = "";
+        saveLinkage();
+        ElMessage.success("已关闭动效「人物火焰」");
+        return;
+      }
+      const id = newId();
+      linkageDraft.decorations.push({
+        id,
+        kind: "effect",
+        name: "动效 · 人物火焰",
+        src: "",
+        effect: "flame",
+        effectScale: 1,
+        flameConfig: defaultFlameConfig(),
+        text: "",
+        color: "#ffffff",
+        fontSize: 8,
+        fontFamily: "",
+        strokeColor: "",
+        strokeWidth: 0,
+        bold: false,
+        role: "overlay",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        zIndex: 9,
+        opacity: 100,
+        rotation: 0,
+        enabled: true,
+      });
+      saveLinkage();
+      selectDecor(id);
+      ElMessage.success("已开启「人物火焰」，可在右侧选择全身/局部或直接在画面点击人物部位");
+      return;
+    }
     if (index >= 0) {
       const existing = linkageDraft.decorations[index];
       if (!existing.enabled) {
@@ -1021,6 +1164,91 @@ const previewZoom = ref(100);
 const selectedDecor = computed(
   () => linkageDraft.decorations.find((item) => item.id === selectedDecorId.value) ?? null,
 );
+
+const live2dParts = ref<Live2dPartInfo[]>([]);
+const flamePickMode = ref(false);
+const selectedFlameDecor = computed(() =>
+  selectedDecor.value?.kind === "effect" && selectedDecor.value.effect === "flame"
+    ? selectedDecor.value
+    : null,
+);
+
+watch(selectedFlameDecor, (decor) => {
+  if (!decor) {
+    flamePickMode.value = false;
+  }
+});
+
+function ensureSelectedFlameConfig(): FlameEffectConfig | null {
+  const decor = selectedFlameDecor.value;
+  if (!decor) return null;
+  if (!decor.flameConfig) {
+    decor.flameConfig = defaultFlameConfig();
+  }
+  return decor.flameConfig;
+}
+
+function updateSelectedFlameConfig(next: FlameEffectConfig): void {
+  const decor = selectedFlameDecor.value;
+  if (!decor) return;
+  decor.flameConfig = next;
+  saveLinkage();
+}
+
+function updateSelectedFlameOpacity(opacity: number): void {
+  const decor = selectedFlameDecor.value;
+  if (!decor) return;
+  decor.opacity = Math.min(100, Math.max(0, Math.round(opacity)));
+  saveLinkage();
+}
+
+function onPickFlamePin(hit: Omit<FlamePinPoint, "id" | "scale" | "depth">): void {
+  const cfg = ensureSelectedFlameConfig();
+  if (!cfg) return;
+  if (cfg.pins.length >= 16) {
+    ElMessage.warning("最多同时绑定 16 个火焰挂点");
+    flamePickMode.value = false;
+    return;
+  }
+  const samePartCount = cfg.pins.filter((p) => p.label.startsWith(hit.label)).length;
+  const label = samePartCount > 0 ? `${hit.label} #${samePartCount + 1}` : hit.label;
+  const pin: FlamePinPoint = {
+    id: newId(),
+    label,
+    drawableId: hit.drawableId,
+    triangle: hit.triangle,
+    barycentric: hit.barycentric,
+    scale: 1,
+    depth: "auto",
+    fallbackX: hit.fallbackX,
+    fallbackY: hit.fallbackY,
+  };
+  const nextMode = cfg.mode === "silhouette" ? "both" : cfg.mode;
+  updateSelectedFlameConfig({
+    ...cfg,
+    mode: nextMode,
+    pins: [...cfg.pins, pin],
+  });
+  ElMessage.success(`已在「${pin.label}」绑定跟随火焰`);
+}
+
+function onRemoveFlamePin(pinId: string): void {
+  const cfg = ensureSelectedFlameConfig();
+  if (!cfg) return;
+  updateSelectedFlameConfig({
+    ...cfg,
+    pins: cfg.pins.filter((item) => item.id !== pinId),
+  });
+}
+
+function onClearFlamePins(): void {
+  const cfg = ensureSelectedFlameConfig();
+  if (!cfg) return;
+  updateSelectedFlameConfig({
+    ...cfg,
+    pins: [],
+  });
+}
 
 /** 已添加元素列表：按层级从高到低显示 */
 const sortedDecorations = computed(() =>
@@ -1303,6 +1531,10 @@ async function previewMotion(rel: string): Promise<void> {
   await triggerMotion(stemOf(rel));
 }
 
+async function previewDance(danceId: string): Promise<void> {
+  await triggerDance(danceId);
+}
+
 /** 皮套窗口拖拽缩放后回传尺寸：锁比例时按该比例吸附，自定义时直接采用 */
 function onAvatarWindowSize(payload: { width: number; height: number }): void {
   const raw = normalizeWindowSize(payload);
@@ -1334,6 +1566,12 @@ function onAvatarWindowSize(payload: { width: number; height: number }): void {
   saveLinkage();
 }
 
+let unlistenDancePlay: UnlistenFn | undefined;
+let unlistenDanceStop: UnlistenFn | undefined;
+let unlistenDanceEnded: UnlistenFn | undefined;
+let unlistenDancesUpdated: UnlistenFn | undefined;
+let unlistenAvatarReset: UnlistenFn | undefined;
+
 onMounted(async () => {
   try {
     const savedSettings = await api.getSettings();
@@ -1363,6 +1601,7 @@ onMounted(async () => {
       ...linkageDraft.acting,
       channels: { ...linkageDraft.acting.channels },
     });
+    void emit("avatar-acting-emotions", linkageDraft.customEmotions);
   });
   // 皮套窗口加载模型后回报参数清单，绑定面板据此列出可选项
   unlistenActingCatalog = await listen<{ modelId: string; ids: string[] }>(
@@ -1371,6 +1610,28 @@ onMounted(async () => {
       actingCatalog.value = event.payload.ids;
     },
   );
+  unlistenDancePlay = await listen("avatar-dance-play", () => {
+    dancePlaying.value = true;
+    void api.setInteractionOutputBlocked(true, "dance");
+  });
+  unlistenDanceStop = await listen("avatar-dance-stop", () => {
+    dancePlaying.value = false;
+    void api.setInteractionOutputBlocked(false, "dance");
+  });
+  unlistenAvatarReset = await listen("avatar-reset", () => {
+    dancePlaying.value = false;
+    void api.setInteractionOutputBlocked(false, "dance");
+  });
+  unlistenDanceEnded = await listen<{ source?: string }>("avatar-dance-ended", (event) => {
+    const expected = avatarWindowVisible.value ? "avatar" : "preview";
+    if (!event.payload?.source || event.payload.source === expected) {
+      dancePlaying.value = false;
+      void api.setInteractionOutputBlocked(false, "dance");
+    }
+  });
+  unlistenDancesUpdated = await listen("avatar-dances-updated", () => {
+    void loadLive2dState(true);
+  });
 });
 
 onBeforeUnmount(() => {
@@ -1381,6 +1642,11 @@ onBeforeUnmount(() => {
   unlistenAvatarSize?.();
   unlistenAvatarStageRequest?.();
   unlistenActingCatalog?.();
+  unlistenDancePlay?.();
+  unlistenDanceStop?.();
+  unlistenDanceEnded?.();
+  unlistenDancesUpdated?.();
+  unlistenAvatarReset?.();
 });
 </script>
 
@@ -1771,6 +2037,33 @@ onBeforeUnmount(() => {
                                 @change="saveLinkage"
                             /></label>
                           </template>
+                          <template v-else-if="step.kind === 'dance'">
+                            <div class="behavior-grid">
+                              <label>
+                                视频舞蹈
+                                <el-select
+                                  v-model="step.danceId"
+                                  size="small"
+                                  clearable
+                                  placeholder="选择皮肤舞蹈"
+                                  @change="saveLinkage"
+                                >
+                                  <el-option
+                                    v-for="dance in danceOptions"
+                                    :key="dance.id"
+                                    :label="dance.name"
+                                    :value="dance.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <div v-if="!danceOptions.length" class="behavior-dance-tip">
+                                当前皮肤暂无舞蹈，
+                                <el-button type="primary" link size="small" @click="openMotionEditor('dance')"
+                                  >去动作编排导入 →</el-button
+                                >
+                              </div>
+                            </div>
+                          </template>
                           <template v-else-if="step.kind === 'burst'">
                             <div class="behavior-grid">
                               <label
@@ -1832,6 +2125,9 @@ onBeforeUnmount(() => {
                           <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'perform')">
                             + 表演
                           </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'dance')">
+                            + 舞蹈
+                          </button>
                           <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'burst')">
                             + 粒子
                           </button>
@@ -1853,6 +2149,18 @@ onBeforeUnmount(() => {
           </section>
 
         </div>
+        </div>
+        <div v-show="live2dSection === 'motion'" class="motion-stack">
+          <MotionEditor
+            :mode="motionEditorMode"
+            :preferred-model-id="currentModel?.id ?? ''"
+            :custom-emotions="linkageDraft.customEmotions"
+            @update:mode="motionEditorMode = $event"
+            @save-custom-emotions="onSaveCustomEmotions"
+          />
+        </div>
+
+        <div v-show="live2dSection === 'skin'" class="live2d-row-gap">
         <div class="live2d-grid">
           <ActingSettingsPanel
             :linkage-draft="linkageDraft"
@@ -1860,6 +2168,8 @@ onBeforeUnmount(() => {
             :current-model="currentModel"
             :expression-options="expressionOptions"
             :motion-options="motionOptions"
+            :dance-options="danceOptions"
+            :dance-playing="dancePlaying"
             :acting-catalog="actingCatalog"
             :acting-bindings="actingBindings"
             :emotion-options="EMOTION_OPTIONS"
@@ -1868,72 +2178,14 @@ onBeforeUnmount(() => {
             @save-ai-allow="saveAiAllow"
             @save-acting-bindings="saveActingBindings"
             @trigger-demo="triggerActingDemo"
+            @preview-expression="previewExpression"
+            @preview-motion="previewMotion"
+            @preview-dance="previewDance"
+            @stop-dance="stopDance"
+            @reset-expression="resetExpression"
+            @reset-avatar="resetAvatarPose"
+            @open-editor="openMotionEditor"
           />
-        </div>
-        </div>
-        <div v-show="live2dSection === 'motion'" class="motion-stack">
-          <MotionEditor />
-        </div>
-
-        <div v-show="live2dSection === 'skin'" class="live2d-row-gap">
-        <div class="live2d-grid">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 class="panel-title">动作与表情</h2>
-                <p class="panel-subtitle">
-                  {{ currentModel ? `当前皮肤：${currentModel.name}` : "先在上方选择一个皮肤" }}
-                </p>
-              </div>
-              <el-button
-                size="small"
-                text
-                :disabled="!currentModel"
-                @click="resetExpression"
-                >重置表情</el-button
-              >
-            </div>
-            <div class="panel-body">
-              <template v-if="currentModel">
-                <label class="form-label">表情（{{ currentModel.expressions.length }}）</label>
-                <div class="chip-group">
-                  <button
-                    v-for="rel in currentModel.expressions"
-                    :key="rel"
-                    type="button"
-                    class="action-chip"
-                    @click="previewExpression(stemOf(rel))"
-                  >
-                    {{ stemOf(rel) }}
-                  </button>
-                  <span
-                    v-if="!currentModel.expressions.length"
-                    class="field-help"
-                    >该皮肤没有表情文件（.exp3.json）</span
-                  >
-                </div>
-                <label class="form-label chip-gap">动作（{{ currentModel.motions.length }}）</label>
-                <div class="chip-group">
-                  <button
-                    v-for="rel in currentModel.motions"
-                    :key="rel"
-                    type="button"
-                    class="action-chip motion"
-                    @click="previewMotion(rel)"
-                  >
-                    {{ stemOf(rel) }}
-                  </button>
-                  <span v-if="!currentModel.motions.length" class="field-help"
-                    >该皮肤没有动作文件（.motion3.json）</span
-                  >
-                </div>
-              </template>
-              <div v-else class="empty-state compact">
-                <strong>未选择皮肤</strong>
-                <p>选择皮肤后即可在这里点按预览每个表情和动作</p>
-              </div>
-            </div>
-          </section>
         </div>
         <div class="live2d-grid">
           <section class="panel">
@@ -1942,9 +2194,18 @@ onBeforeUnmount(() => {
                 <h2 class="panel-title">直播间装扮</h2>
                 <p class="panel-subtitle">按场景管理皮套窗口的装扮元素，修改自动保存</p>
               </div>
-              <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
-                {{ avatarWindowVisible ? "关闭直播窗口" : "打开直播窗口" }}
-              </el-button>
+              <div class="panel-heading-actions">
+                <el-button
+                  size="small"
+                  plain
+                  :disabled="!currentModel"
+                  @click="resetAvatarPose"
+                  >初始化人物</el-button
+                >
+                <el-button size="small" @click="avatarWindowVisible ? hideAvatarWindow() : openAvatarWindow()">
+                  {{ avatarWindowVisible ? "关闭直播窗口" : "打开直播窗口" }}
+                </el-button>
+              </div>
             </div>
             <div class="panel-body">
               <input
@@ -2239,10 +2500,17 @@ onBeforeUnmount(() => {
                           :selected-id="selectedDecorId"
                           :model-selected="modelSelected"
                           :filter="previewFilter"
+                          :dance-muted="avatarWindowVisible"
+                          :flame-pick-mode="flamePickMode"
+                          :active-flame-decor-id="selectedFlameDecor?.id ?? ''"
                           @select="selectDecor"
                           @select-model="selectModel"
                           @init-model="onInitModelView"
                           @changed="saveLinkage"
+                          @model-parts="live2dParts = $event"
+                          @pick-flame-pin="onPickFlamePin"
+                          @remove-flame-pin="onRemoveFlamePin"
+                          @exit-flame-pick="flamePickMode = false"
                         />
                       </div>
                     </div>
@@ -2332,6 +2600,19 @@ onBeforeUnmount(() => {
                     <div v-else class="decor-elems-empty">还没有装扮元素</div>
                     <div class="decor-panel-title">元素属性</div>
                     <div v-if="selectedDecor" class="decor-props">
+                      <FlameEditorPanel
+                        v-if="selectedDecor.kind === 'effect' && selectedDecor.effect === 'flame'"
+                        :config="selectedDecor.flameConfig ?? defaultFlameConfig()"
+                        :opacity="selectedDecor.opacity"
+                        :model-parts="live2dParts"
+                        :pick-mode="flamePickMode"
+                        @update:config="updateSelectedFlameConfig"
+                        @update:opacity="updateSelectedFlameOpacity"
+                        @update:pick-mode="flamePickMode = $event"
+                        @remove-pin="onRemoveFlamePin"
+                        @clear-pins="onClearFlamePins"
+                      />
+                      <template v-else>
                       <template v-if="selectedDecor.role !== 'background'">
                         <div class="decor-prop-row">
                           <span class="decor-label">位置X</span>
@@ -2622,6 +2903,7 @@ onBeforeUnmount(() => {
                           @change="saveLinkage"
                         />
                       </div>
+                      </template>
                     </div>
                     <div v-else-if="modelSelected" class="decor-props">
                       <div class="decor-prop-row">

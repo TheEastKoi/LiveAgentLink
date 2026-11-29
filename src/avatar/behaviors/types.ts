@@ -11,7 +11,7 @@ import type { ActingPlan } from "../acting/types";
 /** 触发条件类型 */
 export type TriggerKind = "gift" | "keyword" | "enter" | "follow" | "timer";
 
-export type BehaviorStepKind = "perform" | "burst" | "subtitle" | "song";
+export type BehaviorStepKind = "perform" | "dance" | "burst" | "subtitle" | "song";
 
 export interface BehaviorStep {
   id: string;
@@ -32,6 +32,8 @@ export interface BehaviorStep {
   effect?: string;
   /** burst：持续毫秒 */
   durationMs?: number;
+  /** dance：视频舞蹈 id 或名称 */
+  danceId?: string;
   /** song：固定歌名；留空时从命中消息里取关键词之后的剩余内容 */
   songName?: string;
   songMode?: "listen" | "sing";
@@ -108,9 +110,10 @@ export interface BehaviorStepContext {
   userId?: string;
 }
 
-/** 触发器执行时的宿主出口（由 host.ts 实现） */
+  /** 触发器执行时的宿主出口（由 host.ts 实现） */
 export interface BehaviorHost {
   perform(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
+  dance(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
   burst(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
   subtitle(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
   song(step: BehaviorStep, trigger: BehaviorTrigger, context: BehaviorStepContext): Promise<void>;
@@ -126,6 +129,7 @@ export const TRIGGER_LABELS: Record<TriggerKind, string> = {
 
 export const STEP_LABELS: Record<BehaviorStepKind, string> = {
   perform: "表演",
+  dance: "视频舞蹈",
   burst: "粒子特效",
   subtitle: "字幕",
   song: "点歌",
@@ -153,6 +157,8 @@ export function createBehaviorStep(kind: BehaviorStepKind): BehaviorStep {
     step.motion = null;
     step.intensity = 0.6;
     step.acting = null;
+  } else if (kind === "dance") {
+    step.danceId = "";
   } else if (kind === "burst") {
     step.effect = "confetti";
     step.durationMs = 2400;
@@ -209,7 +215,7 @@ export function normalizeBehaviorStep(raw: unknown): BehaviorStep | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Partial<BehaviorStep>;
   const kind: BehaviorStepKind =
-    value.kind === "burst" || value.kind === "subtitle" || value.kind === "song"
+    value.kind === "dance" || value.kind === "burst" || value.kind === "subtitle" || value.kind === "song"
       ? value.kind
       : "perform";
   const step: BehaviorStep = {
@@ -224,6 +230,8 @@ export function normalizeBehaviorStep(raw: unknown): BehaviorStep | null {
     step.motion = typeof value.motion === "string" && value.motion ? value.motion : null;
     step.intensity = clampNum(value.intensity, 0, 1, 0.6);
     step.acting = normalizeActing(value.acting);
+  } else if (kind === "dance") {
+    step.danceId = cleanText(value.danceId).trim().slice(0, 80);
   } else if (kind === "burst") {
     step.effect = typeof value.effect === "string" && value.effect ? value.effect : "confetti";
     step.durationMs = clampNum(value.durationMs, 400, 15000, 2400);

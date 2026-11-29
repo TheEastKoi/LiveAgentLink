@@ -10,10 +10,15 @@ import { modelFileUrl, normalizeLinkage, normalizeWindowRatio, ratioAspect, stem
 import { pluginStageComponent } from "./plugins/registry";
 import { providePluginContext } from "./plugins/context";
 import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
-import { AvatarLive2DModel, enableHighPrecisionMask, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, setAnimating } from "./live2d";
+import { AvatarLive2DModel, enableHighPrecisionMask, installLive2dFrameHooks, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, resetHotkeyParams, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarBurst, startAvatarEffect } from "./effects";
+import { startFlameAura, type FlameAuraHandle } from "./flame/renderer";
+import { defaultFlameConfig } from "./flame/types";
 import type { Live2dModelInfo, Live2dUiState, Live3dModelInfo, Live3dUiState } from "../types";
+import DanceOverlay from "./dance/DanceOverlay.vue";
+import { measureLive2dAnchorFromCanvas } from "./dance/alignment";
+import { normalizeDanceList, type DanceAnchorBox, type DanceAsset, type DancePlayEvent } from "./dance/types";
 import Live3DStage from "./live3d/Live3DStage.vue";
 import { normalizeLive3dPerformance, type Live3dPerformance } from "./live3d/core/performance";
 import type { AvatarRenderMode } from "./live3d/link";
@@ -27,7 +32,8 @@ import type {
 } from "./link";
 import type { MouthFrame } from "../speech";
 import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
-import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings } from "./acting/types";
+import { setCustomEmotions } from "./acting/emotions";
+import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings, CustomEmotionPreset } from "./acting/types";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 type BackdropMode = "transparent" | "chroma-green" | "chroma-blue" | "dark-studio";
@@ -93,6 +99,8 @@ let actingSpeechState: ActingFrameInput["speech"] = "idle";
 let singingAt = 0;
 /** 运行中的粒子动效：图层 id → { effect, stop }（移除/停用/切换动效或卸载时调用） */
 const effectRuns = new Map<string, { effect: string; stop: () => void }>();
+/** 人物火焰特效：图层 id → FlameAuraHandle */
+const flameRuns = new Map<string, FlameAuraHandle>();
 /** 行为插件的一次性粒子爆发：独立临时画布，播完即停，不占装扮图层 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
@@ -103,11 +111,21 @@ provide(pluginFeedKey, feed);
 function stopEffect(id: string): void {
   effectRuns.get(id)?.stop();
   effectRuns.delete(id);
+  flameRuns.get(id)?.stop();
+  flameRuns.delete(id);
 }
 
 function stopAllEffects(): void {
   for (const run of effectRuns.values()) run.stop();
   effectRuns.clear();
+  for (const run of flameRuns.values()) run.stop();
+  flameRuns.clear();
+}
+
+function rebindFlameControllers(): void {
+  for (const run of flameRuns.values()) {
+    run.rebindModel();
+  }
 }
 
 /** 播放一次性粒子爆发：同一时刻只保留一个，新的爆发直接替换旧的 */
@@ -126,7 +144,19 @@ async function syncStage(config: AvatarStageConfig): Promise<void> {
   fitModel(); // 角色手动视图变化后立即重定位
   for (const [id, run] of effectRuns) {
     const decor = config.decorations.find((item) => item.id === id);
-    if (!decor || decor.kind !== "effect" || !decor.enabled || decor.effect !== run.effect) {
+    if (
+      !decor ||
+      decor.kind !== "effect" ||
+      decor.effect === "flame" ||
+      !decor.enabled ||
+      decor.effect !== run.effect
+    ) {
+      stopEffect(id);
+    }
+  }
+  for (const [id] of flameRuns) {
+    const decor = config.decorations.find((item) => item.id === id);
+    if (!decor || decor.kind !== "effect" || decor.effect !== "flame" || !decor.enabled) {
       stopEffect(id);
     }
   }
@@ -138,6 +168,7 @@ async function resyncStage(): Promise<void> {
   try {
     cachedState = await api.getLive2dState();
     const linkage = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
+    setCustomEmotions(linkage.customEmotions);
     await syncStage({ decorations: linkage.decorations, modelView: linkage.modelView });
   } catch {
     // 拉取失败保持现状，等下一次脏标记再补
@@ -150,7 +181,40 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
   if (!host) return;
   let pending = false;
   for (const decor of list) {
-    if (decor.kind !== "effect" || !decor.enabled || effectRuns.has(decor.id)) continue;
+    if (decor.kind !== "effect" || !decor.enabled) continue;
+    if (decor.effect === "flame") {
+      if (renderMode.value !== "live2d" || flameRuns.has(decor.id)) continue;
+      const behindCanvas = host.querySelector<HTMLCanvasElement>(
+        `canvas[data-flame-id="${decor.id}"][data-flame-layer="behind"]`,
+      );
+      const frontCanvas = host.querySelector<HTMLCanvasElement>(
+        `canvas[data-flame-id="${decor.id}"][data-flame-layer="front"]`,
+      );
+      if (behindCanvas && frontCanvas) {
+        const decorId = decor.id;
+        const handle = startFlameAura({
+          behindCanvas,
+          frontCanvas,
+          getModel: () => (renderMode.value === "live2d" ? l2d : null),
+          getConfig: () =>
+            decorations.value.find((item) => item.id === decorId)?.flameConfig ??
+            decor.flameConfig ??
+            defaultFlameConfig(),
+          getOpacity: () => {
+            if (renderMode.value !== "live2d" || danceVisible.value) return 0;
+            const current = decorations.value.find((item) => item.id === decorId);
+            if (!current || !current.enabled) return 0;
+            return (current.opacity ?? 100) / 100;
+          },
+        });
+        flameRuns.set(decor.id, handle);
+      } else {
+        pending = true;
+      }
+      continue;
+    }
+
+    if (effectRuns.has(decor.id)) continue;
     const canvas = host.querySelector<HTMLCanvasElement>(
       `canvas[data-decor-id="${decor.id}"]`,
     );
@@ -172,6 +236,8 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
 
 // live2d-renderer/Cubism 体积大且只在皮套窗口使用，随 AvatarWindow 异步 chunk 加载
 let l2d: AvatarLive2DModel | null = null;
+let loadedModelId = "";
+let idleMotionGroup = "";
 let canvasEl: HTMLCanvasElement | null = null;
 let audioContext: AudioContext | null = null;
 let mouthValue = 0;
@@ -186,6 +252,151 @@ let unlistenFns: UnlistenFn[] = [];
 let disposed = false;
 let sizeReportTimer = 0;
 let cachedState: Live2dUiState | null = null;
+
+const live2dAnchor = ref<DanceAnchorBox>({ centerX: 384, footY: 400, height: 340 });
+const activeDance = ref<DanceAsset | null>(null);
+const activeDanceUrl = ref("");
+const activeDanceTaskId = ref("");
+const danceVisible = ref(false);
+let danceRunToken = 0;
+let danceIntroTimer = 0;
+let danceClearIntroTimer = 0;
+let pendingIntroDance: DanceAsset | null = null;
+
+function fallbackDanceAnchor(hostWidth: number, hostHeight: number): DanceAnchorBox {
+  const view = modelView.value;
+  const x = ((view?.x ?? 50) / 100) * hostWidth;
+  const scale = (view?.scale ?? 100) / 100;
+  const height = Math.max(40, hostHeight * 0.88 * scale);
+  const footY = hostHeight * (0.5 + ((view?.y ?? 0) / 100)) + height * 0.5;
+  return { centerX: x, footY: Math.min(hostHeight, footY), height };
+}
+
+function updateLive2dAnchor(): void {
+  const host = stageHost.value;
+  if (!host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+  const fallback = fallbackDanceAnchor(host.clientWidth, host.clientHeight);
+  if (l2d && canvasEl) {
+    (l2d as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
+    live2dAnchor.value = measureLive2dAnchorFromCanvas(
+      canvasEl,
+      host.clientWidth,
+      host.clientHeight,
+      fallback,
+    );
+  } else {
+    live2dAnchor.value = fallback;
+  }
+}
+
+function setLive2dCanvasHidden(hidden: boolean, fadeMs = 140): void {
+  if (!canvasEl) return;
+  canvasEl.style.transition = `opacity ${fadeMs}ms ease`;
+  canvasEl.style.opacity = hidden ? "0" : "1";
+}
+
+function onAvatarDanceStarted(): void {
+  const dance = activeDance.value;
+  if (!dance) return;
+  const token = danceRunToken;
+  const fadeMs = dance.choreography.fadeMs;
+  danceVisible.value = true;
+  setLive2dCanvasHidden(true, fadeMs);
+  if (dance.choreography.introExpression) {
+    window.clearTimeout(danceClearIntroTimer);
+    danceClearIntroTimer = window.setTimeout(() => {
+      if (token === danceRunToken && activeDance.value?.id === dance.id) {
+        playback.applyExpression("", false);
+      }
+    }, fadeMs + 40);
+  }
+}
+
+async function startDancePlay(payload: DancePlayEvent): Promise<void> {
+  if (renderMode.value !== "live2d") return;
+  danceRunToken += 1;
+  const token = danceRunToken;
+  window.clearTimeout(danceIntroTimer);
+  window.clearTimeout(danceClearIntroTimer);
+  activeDance.value = null;
+  activeDanceUrl.value = "";
+  danceVisible.value = false;
+  setLive2dCanvasHidden(false, 0);
+  pendingIntroDance = null;
+
+  const state = cachedState ?? (cachedState = await api.getLive2dState());
+  if (token !== danceRunToken) return;
+  const info = state.models.find((item) => item.id === loadedModelId);
+  if (!info) return;
+  let dances = normalizeDanceList(info.dances ?? []);
+  let match = dances.find((item) => item.id === payload.danceId || item.name === payload.danceId);
+  if (!match) {
+    cachedState = await api.getLive2dState();
+    if (token !== danceRunToken) return;
+    const freshInfo = cachedState.models.find((item) => item.id === loadedModelId);
+    if (freshInfo) {
+      dances = normalizeDanceList(freshInfo.dances ?? []);
+      match = dances.find((item) => item.id === payload.danceId || item.name === payload.danceId);
+    }
+  }
+  if (!match) return;
+  updateLive2dAnchor();
+  pendingIntroDance = match;
+  activeDanceTaskId.value = payload.taskId ?? "";
+
+  if (match.choreography.introExpression) {
+    playback.applyExpression(match.choreography.introExpression, false);
+  }
+  if (match.choreography.introEffect) {
+    playBurst(match.choreography.introEffect, 3200);
+  }
+
+  const hasIntro = Boolean(
+    match.choreography.introExpression ||
+      match.choreography.introEffect ||
+      match.choreography.introSubtitle,
+  );
+  const leadInMs = hasIntro ? Math.max(0, match.choreography.introMs) : 0;
+  const launch = () => {
+    if (token !== danceRunToken) return;
+    pendingIntroDance = null;
+    activeDance.value = match;
+    activeDanceUrl.value = modelFileUrl(cachedState ?? state, info, match.videoRel);
+  };
+  if (leadInMs > 0) {
+    danceIntroTimer = window.setTimeout(launch, leadInMs);
+  } else {
+    launch();
+  }
+}
+
+function finishAvatarDance(emitEnd: boolean): void {
+  danceRunToken += 1;
+  window.clearTimeout(danceIntroTimer);
+  window.clearTimeout(danceClearIntroTimer);
+  const dance = activeDance.value ?? pendingIntroDance;
+  const taskId = activeDanceTaskId.value;
+  const fadeMs = dance?.choreography.fadeMs ?? 140;
+  pendingIntroDance = null;
+  activeDance.value = null;
+  activeDanceUrl.value = "";
+  activeDanceTaskId.value = "";
+  danceVisible.value = false;
+  setLive2dCanvasHidden(false, fadeMs);
+  if (emitEnd && dance) {
+    if (dance.choreography.outroExpression) {
+      playback.applyExpression(dance.choreography.outroExpression, true);
+    } else if (dance.choreography.introExpression) {
+      playback.applyExpression("", false);
+    }
+    void emit("avatar-dance-ended", { source: "avatar", danceId: dance.id, taskId });
+    if (taskId) {
+      void emit("avatar-performance-finished", { taskId, part: "dance" });
+    }
+  } else if (dance?.choreography.introExpression) {
+    playback.applyExpression("", false);
+  }
+}
 
 function syncBuiltinIdle(model: AvatarLive2DModel | null, settings: ActingSettings): void {
   if (!model) return;
@@ -235,6 +446,7 @@ async function activateRenderMode(mode: AvatarRenderMode): Promise<void> {
   live3dModel.value = null;
   renderMode.value = "live2d";
   await nextTick(); // 卸载 Three.js 并释放 WebGL 后再创建 Cubism 画布
+  startPendingEffects(decorations.value);
   await loadInitial();
 }
 
@@ -338,6 +550,7 @@ function fitModel(): void {
     l2d.y = 0;
     centerModelCached(l2d, width, height);
   }
+  updateLive2dAnchor();
 }
 
 /** 图层定位样式：背景角色强制铺满窗口（位置尺寸锁定）；text 类型自适应内容，只定位不设定宽高 */
@@ -369,6 +582,8 @@ function decorStyle(decor: AvatarDecoration): Record<string, string | number | u
 }
 
 function destroyModel(): void {
+  loadedModelId = "";
+  idleMotionGroup = "";
   playback.clear();
   actingController.dispose();
   centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
@@ -382,6 +597,7 @@ function destroyModel(): void {
   }
   canvasEl?.remove();
   canvasEl = null;
+  rebindFlameControllers();
 }
 
 function sharedAudioContext(): AudioContext {
@@ -464,32 +680,24 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
         injecting = false;
       }
     };
-    // 在 motion/expression 之后、physics.evaluate 之前注入拟人微表情与口型，让头发/饰物物理响应动作
-    if (next.physics) {
-      const basePhysicsEvaluate = next.physics.evaluate.bind(next.physics);
-      next.physics.evaluate = (model, deltaTimeSeconds) => {
-        runActingAndMouth();
-        basePhysicsEvaluate(model, deltaTimeSeconds);
-      };
-    } else if (next.model) {
-      const cubismModel = next.model;
-      const baseModelUpdate = cubismModel.update.bind(cubismModel);
-      cubismModel.update = () => {
-        runActingAndMouth();
-        baseModelUpdate();
-      };
-    }
+    // 在 motion/expression/physics/pose 求值之后、model.update 提交前注入拟人微表情与口型，
+    // 同时保护正在播放的动作曲线不被 VTube physics 覆写回零
+    installLive2dFrameHooks(next, () => playback.activeMotionParams(next), runActingAndMouth);
     // 240Hz 屏上不加锁就是 240fps 满核算力；30fps 对 Live2D 动作足够
     limitFrameRate(next, 30);
     l2d = next;
+    loadedModelId = info.id;
     modelName.value = info.name;
     loadStatus.value = "ready";
     fitModel();
-    resetHotkeyParams();
+    resetHotkeyParams(next);
+    (next.model as unknown as { saveParameters?: () => void })?.saveParameters?.();
+    rebindFlameControllers();
     // 待机动作（VTube 标配 IDLE，存在才播）
     const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
+    idleMotionGroup = idle ? stemOf(idle) : "";
     if (idle) {
-      await next.startMotion(stemOf(idle), 0, 1);
+      await next.startMotion(idleMotionGroup, 0, 1);
     }
   } catch (error) {
     canvas?.remove();
@@ -591,40 +799,20 @@ async function startNativeResize(event: PointerEvent): Promise<void> {
   await currentWindow.startResizeDragging("SouthEast");
 }
 
-/**
- * VTube 热键挂件（黑脸/脸红/眼镜等 key* 参数）在 moc3 里的存档值常常是「开」，
- * VTube Studio 运行时会每帧按用户开关覆写，我们这里统一关掉，避免脸上挂黑色方块
- */
-function resetHotkeyParams(): void {
-  if (!l2d) return;
-  const core = l2d.model as unknown as {
-    getModel?: () => { parameters?: { ids?: ArrayLike<string>; minimumValues?: ArrayLike<number>; count?: number } };
-  };
-  const params = core.getModel?.().parameters;
-  if (!params?.ids) return;
-  const count = params.count ?? params.ids.length;
-  for (let i = 0; i < count; i += 1) {
-    const id = params.ids[i];
-    if (/^key\d*$/i.test(id)) {
-      l2d.setParameter(id, params.minimumValues?.[i] ?? 0);
-    }
-  }
-}
-
 function resetPose(): void {
   menuOpen.value = false;
+  finishAvatarDance(false);
   mouthValue = 0;
+  ttsMouthValue = 0;
+  singMouthValue = 0;
   if (renderMode.value === "live3d") {
     stopLive3d();
     live3dStage.value?.resetCamera();
     return;
   }
   if (!l2d) return;
-  // 表情重置走播放控制器：清空表情队列并取消挂起的自动恢复
-  playback.applyExpression("");
   actingController.reset();
-  l2d.motionManager.stopAllMotions();
-  l2d.setParameter("ParamMouthOpenY", 0);
+  void playback.resetAll(idleMotionGroup);
 }
 
 function onWindowResize(): void {
@@ -643,6 +831,7 @@ onMounted(async () => {
   const initial = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
   ratioMode.value = initial.windowRatio;
   actingSettings.value = initial.acting;
+  setCustomEmotions(initial.customEmotions);
   actingController.updateSettings(initial.acting);
   syncBuiltinIdle(l2d, initial.acting);
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
@@ -676,6 +865,33 @@ onMounted(async () => {
       await playback.applyMotion(group, taskId ? () => {
         void emit("avatar-performance-finished", { taskId, part: "motion" });
       } : undefined);
+    }),
+    listen<{ modelId: string; name: string; rel: string }>(
+      "avatar-motion-updated",
+      async (event) => {
+        if (!l2d || loadedModelId !== event.payload.modelId) return;
+        await l2d.upsertMotion(event.payload.name, event.payload.rel);
+        playback.invalidateMotion(event.payload.name);
+      },
+    ),
+    listen<{ modelId: string; name: string; rel: string }>(
+      "avatar-expression-updated",
+      async (event) => {
+        if (!l2d || loadedModelId !== event.payload.modelId) return;
+        await l2d.upsertExpression(event.payload.name, event.payload.rel);
+      },
+    ),
+    listen("avatar-dances-updated", async () => {
+      cachedState = await api.getLive2dState().catch(() => cachedState);
+    }),
+    listen<DancePlayEvent>("avatar-dance-play", (event) => {
+      if (event.payload?.danceId) void startDancePlay(event.payload);
+    }),
+    listen("avatar-dance-stop", () => {
+      finishAvatarDance(true);
+    }),
+    listen<CustomEmotionPreset[]>("avatar-acting-emotions", (event) => {
+      setCustomEmotions(event.payload ?? []);
     }),
     listen<boolean>("avatar-speaking", (event) => {
       speaking.value = event.payload;
@@ -782,6 +998,8 @@ onBeforeUnmount(() => {
   disposed = true;
   window.clearTimeout(aspectSyncTimer);
   window.clearTimeout(sizeReportTimer);
+  window.clearTimeout(danceIntroTimer);
+  window.clearTimeout(danceClearIntroTimer);
   window.removeEventListener("resize", onWindowResize);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   unlistenFns.forEach((unlisten) => unlisten());
@@ -816,6 +1034,16 @@ onBeforeUnmount(() => {
         :live-mode="true"
         @status="onLive3dStatus"
       />
+      <DanceOverlay
+        v-if="renderMode === 'live2d' && activeDance && activeDanceUrl"
+        :dance="activeDance"
+        :video-url="activeDanceUrl"
+        :anchor="live2dAnchor"
+        :z-index="10"
+        @started="onAvatarDanceStarted"
+        @ended="finishAvatarDance(true)"
+        @error="finishAvatarDance(true)"
+      />
       <template v-for="decor in decorations" :key="decor.id">
         <img
           v-if="decor.kind === 'image'"
@@ -838,7 +1066,7 @@ onBeforeUnmount(() => {
           :style="decorStyle(decor)"
         />
         <canvas
-          v-else-if="decor.kind === 'effect'"
+          v-else-if="decor.kind === 'effect' && decor.effect !== 'flame'"
           v-show="decor.enabled"
           class="avatar-decor"
           :data-decor-id="decor.id"
@@ -863,7 +1091,7 @@ onBeforeUnmount(() => {
           未知插件：{{ decor.pluginId || "（未设置）" }}
         </div>
         <div
-          v-else
+          v-else-if="decor.kind === 'text'"
           v-show="decor.enabled"
           class="avatar-decor avatar-decor-text"
           :style="decorStyle(decor)"
@@ -880,6 +1108,40 @@ onBeforeUnmount(() => {
             >{{ decor.text }}</span
           >
         </div>
+      </template>
+      <template v-if="renderMode === 'live2d'">
+        <template v-for="decor in decorations" :key="`flame-${decor.id}`">
+          <canvas
+            v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
+            :data-flame-id="decor.id"
+            data-flame-layer="behind"
+            :style="{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: 'none',
+              zIndex: 9,
+              opacity: danceVisible ? 0 : 1,
+              transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
+            }"
+          />
+          <canvas
+            v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
+            :data-flame-id="decor.id"
+            data-flame-layer="front"
+            :style="{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: 'none',
+              zIndex: 11,
+              opacity: danceVisible ? 0 : 1,
+              transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
+            }"
+          />
+        </template>
       </template>
       <canvas ref="burstCanvas" class="avatar-burst" />
     </div>

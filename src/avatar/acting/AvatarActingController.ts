@@ -26,8 +26,8 @@ const GAZE_DIRECTIONS: Record<GazeIntent, { gazeX: number; gazeY: number }> = {
   away: { gazeX: -0.6, gazeY: 0.15 },
 };
 
-/** 帧率无关指数平滑时间常数（秒）：按生理惯性分层 */
-function channelTauSec(channel: ActingChannel): number {
+/** 帧率无关指数平滑时间常数（秒）：按生理惯性分层，主动动作期间缩短阻尼保留清晰峰值 */
+function channelTauSec(channel: ActingChannel, hasActiveGesture = false): number {
   if (channel === "eyeOpenL" || channel === "eyeOpenR" || channel === "gazeX" || channel === "gazeY") {
     return 0.04; // 眨眼与眼跳扫视需快响应
   }
@@ -40,9 +40,9 @@ function channelTauSec(channel: ActingChannel): number {
     channel === "browForm_L" ||
     channel === "browForm_R"
   ) {
-    return 0.1; // 眉眼与元音嘴型
+    return 0.08; // 眉眼与元音嘴型
   }
-  return 0.22; // 头颈与躯干具有惯性阻尼感
+  return hasActiveGesture ? 0.08 : 0.22; // 主动动作快速到位，待机与基线保持惯性阻尼感
 }
 
 function expSmoothingAlpha(dtSec: number, tauSec: number): number {
@@ -67,6 +67,7 @@ export class AvatarActingController implements ActingController {
   private currentPlan: ActingPlan | null = null;
   private currentEmotion = "neutral";
   private currentIntensity = 0;
+  private demoActive = false;
   private planStartMs = 0;
   private planDurationMs = STATIC_PLAN_DURATION_MS;
   private firedBeats = new Set<number>();
@@ -109,11 +110,16 @@ export class AvatarActingController implements ActingController {
     this.currentPlan = plan;
     this.currentEmotion = emotion;
     this.currentIntensity = intensity;
+    this.demoActive = taskId.startsWith("demo-");
     this.planStartMs = performance.now();
     this.planDurationMs = STATIC_PLAN_DURATION_MS;
     this.firedBeats.clear();
     this.gestures.startPlan(taskId, this.planStartMs);
-    this.gestures.trigger(plan.gesture, intensity, this.planStartMs);
+    const effectiveSettingsIntensity = this.demoActive
+      ? Math.max(0.75, this.settings.intensity)
+      : this.settings.intensity;
+    const gestureStrength = Math.min(1, intensity * effectiveSettingsIntensity);
+    this.gestures.trigger(plan.gesture, gestureStrength, this.planStartMs);
     if (emotion === "happy" || emotion === "excited" || emotion === "moved") {
       this.mood.boost(0.08 * intensity, 0.08 * intensity, this.planStartMs);
     } else if (emotion === "shy" || emotion === "gentle") {
@@ -168,11 +174,15 @@ export class AvatarActingController implements ActingController {
       this.activeCue = null;
     }
 
-    // 1. 情绪基线 + 场内氛围底噪
+    // 1. 情绪基线 + 场内氛围底噪（主动触发的演示 demo 保持保底强度与可用性）
+    const actingEnabled = this.settings.enabled || this.demoActive;
+    const effectiveSettingsIntensity = this.demoActive
+      ? Math.max(0.75, this.settings.intensity)
+      : this.settings.intensity;
     const baseline = emotionBaseline(this.currentEmotion);
     const moodBase = this.settings.enabled ? this.mood.baselineOffsets(input.nowMs) : {};
     const moodSample = this.mood.sample(input.nowMs);
-    const intensity = this.settings.enabled ? this.settings.intensity * this.currentIntensity : 0;
+    const intensity = actingEnabled ? effectiveSettingsIntensity * this.currentIntensity : 0;
 
     // 2. 语义动作 / 节拍 / 语音韵律伴随微动 / 演唱摇曳
     const gestureValues = this.gestures.sample(input.nowMs);
@@ -224,20 +234,20 @@ export class AvatarActingController implements ActingController {
     for (const channel of allChannels()) {
       if (!this.isChannelEnabled(channel)) continue;
       const planActive =
-        this.settings.enabled &&
+        actingEnabled &&
         (this.currentPlan !== null ||
           this.currentIntensity > 0.001 ||
           cueActive ||
           moodBase[channel] !== undefined ||
           Math.abs(this.smoothed[channel] ?? 0) > 0.005);
       const hasGesture =
-        (this.settings.enabled || cueActive) && gestureValues[channel] !== undefined;
+        (actingEnabled || cueActive) && gestureValues[channel] !== undefined;
       const hasIdle = this.settings.idleLifeEnabled && idleValues[channel] !== undefined;
       const hasProsody = prosodyValues[channel] !== undefined;
       const hasMouthForm =
         channel === "mouthForm" && input.speech !== "idle" && input.mouthForm !== undefined;
       const hasGaze =
-        this.settings.enabled &&
+        actingEnabled &&
         (channel === "gazeX" || channel === "gazeY") &&
         (this.currentPlan !== null || cueActive);
       if (!planActive && !hasGesture && !hasIdle && !hasGaze && !hasProsody && !hasMouthForm) {
@@ -245,7 +255,7 @@ export class AvatarActingController implements ActingController {
       }
 
       const base = baseline[channel] ?? 0;
-      const gesture = this.settings.enabled || cueActive ? (gestureValues[channel] ?? 0) : 0;
+      const gesture = actingEnabled || cueActive ? (gestureValues[channel] ?? 0) : 0;
       const idleScale =
         channel === "headYaw" || channel === "headPitch" || channel === "headRoll"
           ? moodSample.headActivity
@@ -274,14 +284,18 @@ export class AvatarActingController implements ActingController {
       if (!binding || !(channel in target)) continue;
       const desired = target[channel] ?? 0;
       const current = this.smoothed[channel] ?? 0;
-      const alpha = expSmoothingAlpha(dtSec, channelTauSec(channel));
+      const alpha = expSmoothingAlpha(
+        dtSec,
+        channelTauSec(channel, gestureValues[channel] !== undefined),
+      );
       const next = current + (desired - current) * alpha;
       this.smoothed[channel] = next;
 
-      const targetValue =
+      const rawValue =
         binding.mode === "additive"
           ? readParameter(this.model, binding.parameterId) + toModelOffset(binding, next)
           : denormalize(binding, next);
+      const targetValue = Math.min(binding.max, Math.max(binding.min, rawValue));
       this.model.setParameterRaw(binding.parameterId, targetValue);
     }
 
@@ -292,6 +306,7 @@ export class AvatarActingController implements ActingController {
         this.currentEmotion = "neutral";
         this.currentPlan = null;
         this.currentTaskId = null;
+        this.demoActive = false;
       }
     }
   }
@@ -304,6 +319,7 @@ export class AvatarActingController implements ActingController {
     this.currentTaskId = null;
     this.currentEmotion = "neutral";
     this.currentIntensity = 0;
+    this.demoActive = false;
     this.firedBeats.clear();
   }
 

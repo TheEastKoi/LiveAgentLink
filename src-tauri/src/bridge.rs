@@ -387,36 +387,39 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 /// Live2D 模型文件静态服务：仅 GET、仅本机回环、仅模型根目录内文件。
-/// WebView 跨源 fetch / WebGL 贴图需要 CORS 头。
+/// WebView 跨源 fetch / WebGL 贴图 / `<video>` Range 寻址需要 CORS 与 Byte-Range 头。
 async fn serve_live2d(
     State(service): State<BridgeService>,
+    headers: HeaderMap,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
     let root = match service.live2d_root.read() {
         Ok(guard) => guard.clone(),
         Err(_) => return static_not_found(),
     };
-    serve_static_file(&root, &rel, true).await
+    serve_static_file(&root, &rel, true, &headers).await
 }
 
 /// Live3D 静态路由与 Live2D 根目录完全分离，VRM/VRMA/GLB 按二进制返回。
 async fn serve_live3d(
     State(service): State<BridgeService>,
+    headers: HeaderMap,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
     let root = match service.live3d_root.read() {
         Ok(guard) => guard.clone(),
         Err(_) => return static_not_found(),
     };
-    serve_static_file(&root, &rel, true).await
+    serve_static_file(&root, &rel, true, &headers).await
 }
 
 /// 演唱音频缓存静态服务：前端 <audio> 应用内播放，带 CORS 供 Web Audio 分析
 async fn serve_sing(
     State(service): State<BridgeService>,
+    headers: HeaderMap,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
-    serve_static_file(&service.sing_root, &rel, false).await
+    serve_static_file(&service.sing_root, &rel, false, &headers).await
 }
 
 fn static_not_found() -> Response {
@@ -426,7 +429,48 @@ fn static_not_found() -> Response {
         .expect("static response")
 }
 
-async fn serve_static_file(root: &std::path::Path, rel: &str, model_mimes: bool) -> Response {
+/// 解析单个 HTTP `Range: bytes=...` 请求头；支持 `start-`、`start-end`、`-suffix`。
+pub(crate) fn parse_byte_range(header_val: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (raw_start, raw_end) = spec.split_once('-')?;
+    let raw_start = raw_start.trim();
+    let raw_end = raw_end.trim();
+    if raw_start.is_empty() {
+        let suffix: usize = raw_end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: usize = raw_start.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if raw_end.is_empty() {
+        total - 1
+    } else {
+        let parsed: usize = raw_end.parse().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total - 1)
+    };
+    Some((start, end))
+}
+
+async fn serve_static_file(
+    root: &std::path::Path,
+    rel: &str,
+    model_mimes: bool,
+    headers: &HeaderMap,
+) -> Response {
     if rel.contains('\\')
         || rel.contains(':')
         || rel.starts_with('/')
@@ -463,12 +507,48 @@ async fn serve_static_file(root: &std::path::Path, rel: &str, model_mimes: bool)
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "ogg" => "audio/ogg",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "moc3" if model_mimes => "application/octet-stream",
         _ => "application/octet-stream",
     };
+    let total = bytes.len();
+    if let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((start, end)) = parse_byte_range(range_header, total) {
+            let slice = bytes[start..=end].to_vec();
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+                .header(header::CONTENT_LENGTH, slice.len().to_string())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("*"),
+                )
+                .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+                .body(axum::body::Body::from(slice))
+                .expect("partial static response");
+        }
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+            .header(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            )
+            .body(axum::body::Body::empty())
+            .expect("unsatisfiable range response");
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .header(header::CONTENT_LENGTH, total.to_string())
         .header(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),
@@ -638,5 +718,20 @@ mod tests {
             "7705394009933794088",
             "7705394009933794088"
         ));
+    }
+
+    #[test]
+    fn parse_byte_range_handles_open_bounded_suffix_and_invalid() {
+        use super::parse_byte_range;
+        assert_eq!(parse_byte_range("bytes=0-", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=10-19", 100), Some((10, 19)));
+        assert_eq!(parse_byte_range("bytes=50-500", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-12", 100), Some((88, 99)));
+        assert_eq!(parse_byte_range("bytes=-200", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-", 0), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
     }
 }

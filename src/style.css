@@ -1299,6 +1299,56 @@ button {
   border-style: dashed;
 }
 
+.action-chip.acting-demo {
+  border-color: rgba(95, 116, 216, 0.36);
+  background: #f5f7ff;
+  color: #4157c9;
+}
+
+.action-chip.acting-demo:hover {
+  border-color: #5f74d8;
+  background: #e9eeff;
+}
+
+.action-chip.add-chip {
+  min-width: 30px;
+  padding: 5px 10px;
+  border-color: rgba(95, 116, 216, 0.45);
+  border-style: dashed;
+  color: #5f74d8;
+  font-weight: 700;
+}
+
+.action-chip.add-chip:hover {
+  background: #f1f4ff;
+  border-color: #5f74d8;
+  color: #4157c9;
+}
+
+.chip-inline-divider {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f1f4fa;
+  color: #6b7690;
+  font-size: 11px;
+  font-weight: 600;
+  align-self: center;
+}
+
+.acting-head-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px 18px;
+}
+
+.acting-config-block {
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(130, 142, 180, 0.24);
+}
+
 .linkage-row {
   display: flex;
   align-items: center;
@@ -1523,7 +1573,8 @@ button {
 }
 
 /* 统一「左侧说明 + 右侧控件」的表单行，控件左对齐铺开 */
-.interaction-stack .linkage-row {
+.interaction-stack .linkage-row,
+.acting-panel .linkage-row {
   display: grid;
   grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
   align-items: center;
@@ -1531,12 +1582,15 @@ button {
   padding: 12px 0;
 }
 
-.interaction-stack .linkage-row > :nth-child(2) {
+.interaction-stack .linkage-row > :nth-child(2),
+.acting-panel .linkage-row > :nth-child(2) {
   justify-self: start;
 }
 
 .interaction-stack .channel-toggles,
-.interaction-stack .demo-chips {
+.interaction-stack .demo-chips,
+.acting-panel .channel-toggles,
+.acting-panel .demo-chips {
   max-width: none;
   justify-content: flex-start;
 }
@@ -1766,7 +1820,8 @@ button {
 }
 
 @media (max-width: 980px) {
-  .interaction-stack .linkage-row {
+  .interaction-stack .linkage-row,
+  .acting-panel .linkage-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
@@ -2504,6 +2559,10 @@ button {
   white-space: nowrap;
 }
 
+.ai-allow-selects .linkage-select {
+  width: 170px;
+}
+
 /* 拟人参数手动绑定：默认收起，展开后两列 */
 .binding-head {
   display: inline-flex;
@@ -2812,4 +2871,421 @@ button {
   padding: 0;
   font-size: 13px;
   line-height: 1;
+}
+
+/* AI 拟人驱动 · 视频舞蹈按钮与触发器提示 */
+.action-chip.dance-chip {
+  border-color: #cde3ff;
+  background: #f2f7ff;
+  color: #365fb7;
+}
+
+.action-chip.dance-chip:hover {
+  border-color: #93b8f8;
+  background: #e6f0ff;
+}
+
+.action-chip.dance-chip i {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #dcebff;
+  color: #2f57b0;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.action-chip.stop-dance-chip {
+  border-color: #f4c6c6;
+  background: #fff3f3;
+  color: #c84b4b;
+}
+
+.action-chip.add-dance-chip {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.behavior-dance-tip {
+  display: flex;
+  align-items: center;
+  color: #7b849b;
+  font-size: 12px;
+}
+
+/* 动作编排 → 舞蹈工作台（底图导出 / 库管理 / 洋葱皮校准 / 参数精调） */
+.dance-studio {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr) 290px;
+  gap: 14px;
+  min-height: 540px;
+}
+
+.dance-left-col,
+.dance-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  max-height: 680px;
+  overflow: auto;
+}
+
+.dance-center-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.dance-card {
+  border: 1px solid #eef1f7;
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dance-library-card {
+  flex: 1;
+  min-height: 200px;
+}
+
+.dance-card-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #2b3345;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.dance-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #5b6478;
+}
+
+.dance-form-row > span {
+  flex: none;
+}
+
+.dance-color-pills {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.dance-color-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid #e1e6f0;
+  border-radius: 999px;
+  background: #fff;
+  color: #4f5870;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.dance-color-pill.active {
+  border-color: #7b6ef6;
+  background: #f5f3ff;
+  color: #5346c7;
+}
+
+.dance-color-pill i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+}
+
+.dance-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: auto;
+  min-height: 0;
+}
+
+.dance-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid #eef1f7;
+  border-radius: 8px;
+  background: #fafbfe;
+  cursor: pointer;
+}
+
+.dance-list-item.active {
+  border-color: #8f84f8;
+  background: #f4f2ff;
+}
+
+.dance-thumb {
+  width: 36px;
+  height: 48px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #eaedf5;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6b7690;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.dance-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.dance-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dance-meta strong {
+  color: #2b3345;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dance-meta span {
+  color: #8590a6;
+  font-size: 11px;
+}
+
+.dance-del-btn {
+  border: 0;
+  background: transparent;
+  color: #b4bccd;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.dance-del-btn:hover {
+  color: #e05656;
+}
+
+.dance-stage-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid #eef1f7;
+  border-radius: 10px;
+  background: #fafbfe;
+}
+
+.dance-aspect-group,
+.dance-onion-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #5b6478;
+  font-size: 12px;
+}
+
+.dance-mini-tab {
+  border: 1px solid #e1e6f0;
+  border-radius: 6px;
+  background: #fff;
+  color: #5b6478;
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.dance-mini-tab.active {
+  border-color: #7b6ef6;
+  background: #f5f3ff;
+  color: #5346c7;
+  font-weight: 600;
+}
+
+.dance-stage-viewport {
+  flex: 1;
+  min-height: 420px;
+  max-height: 560px;
+  border: 1px solid #eef1f7;
+  border-radius: 12px;
+  background-image:
+    linear-gradient(45deg, #f1f3f9 25%, transparent 25%),
+    linear-gradient(-45deg, #f1f3f9 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #f1f3f9 75%),
+    linear-gradient(-45deg, transparent 75%, #f1f3f9 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-color: #fafbfe;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  overflow: hidden;
+}
+
+.dance-stage-frame {
+  position: relative;
+  border: 1px dashed rgba(123, 110, 246, 0.45);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.dance-stage-frame.is-dragging {
+  cursor: grabbing;
+}
+
+.dance-prompt-textarea textarea {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #364057;
+}
+
+.dance-prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dance-onion-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.dance-guide-line {
+  position: absolute;
+  pointer-events: none;
+  z-index: 15;
+}
+
+.dance-guide-line.head,
+.dance-guide-line.foot {
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1px dashed rgba(123, 110, 246, 0.72);
+}
+
+.dance-guide-line.foot {
+  border-top-color: rgba(235, 87, 87, 0.85);
+}
+
+.dance-guide-line.center {
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed rgba(123, 110, 246, 0.55);
+}
+
+.dance-stage-placeholder {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  white-space: nowrap;
+  text-align: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid #e6eaf3;
+  color: #6b7690;
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.dance-transport {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid #eef1f7;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.dance-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: #6b7690;
+}
+
+.dance-pair-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.dance-pair-row .el-input-number {
+  width: 100%;
+}
+
+.dance-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #5b6478;
+}
+
+.dance-save-bar {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 4px 0;
+}
+
+.dance-empty p,
+.dance-hint {
+  margin: 0;
+  color: #8590a6;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+@media (max-width: 1080px) {
+  .dance-studio {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

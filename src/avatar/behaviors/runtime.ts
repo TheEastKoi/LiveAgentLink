@@ -17,7 +17,9 @@ function trackOfTrigger(trigger: BehaviorTrigger): BehaviorTrack {
     (step) => step.kind === "song" || (step.kind === "perform" && Boolean(step.text?.trim())),
   );
   if (hasSpeech) return "speech";
-  const hasAvatar = trigger.steps.some((step) => step.kind === "perform");
+  const hasAvatar = trigger.steps.some(
+    (step) => step.kind === "perform" || step.kind === "dance",
+  );
   if (hasAvatar) return "avatar";
   return "visual";
 }

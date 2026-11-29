@@ -9,6 +9,7 @@ Thumbs.db
 .reference/
 .tmp/
 live2D/*/psd/
+live2D/**/Dances/
 *.log
 .dev/
 .l2d-edge-profile/

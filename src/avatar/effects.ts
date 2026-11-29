@@ -67,6 +67,12 @@ export const AVATAR_EFFECTS: AvatarEffectPreset[] = [
     color: "#a86ad8",
     icon: '<path d="M7 4l1.8 2.8M14.5 3l-.8 3M19.5 6.5 17 8.5" /><rect x="7.8" y="11.5" width="3" height="3" rx=".5" transform="rotate(22 9.3 13)" /><circle cx="15.8" cy="13.8" r="1.4" /><path d="m10.8 19 2.8 1M17 17.5l1.6 2.4" />',
   },
+  {
+    id: "flame",
+    label: "人物火焰",
+    color: "#a855f7",
+    icon: '<path d="M12 2.8c.4 3.1-1.9 4.7-1.9 7.2 0 1.4 1 2.4 2.2 2.4 1.6 0 2.6-1.5 2.3-3.5 2.5 1.8 3.9 4.5 3.4 7.3-.6 3.1-3.1 5-6 5s-5.7-2-6-5.2c-.3-3.2 1.8-6.4 6-13.2z" />',
+  },
 ];
 
 interface Particle {
@@ -440,6 +446,40 @@ const EFFECT_DEFS: Record<string, EffectDef> = {
       ctx.fillStyle = p.color ?? "#ffd93d";
       ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
       ctx.restore();
+    },
+  },
+  flame: {
+    count: (w, h) => densityCount(w, h, 14000, 140),
+    init: (w, h) => ({
+      x: rand(w * 0.15, w * 0.85),
+      y: rand(h * 0.2, h + 12),
+      vx: rand(-14, 14),
+      vy: rand(45, 110),
+      size: rand(1.8, 4.4),
+      rot: 0,
+      vr: 0,
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.55, 1),
+      color: ["#c084fc", "#a855f7", "#f472b6", "#fde047"][Math.floor(rand(0, 4))],
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 4.5;
+      p.x += (p.vx + Math.sin(p.phase) * 26) * dt;
+      p.y -= p.vy * dt;
+      if (p.y < -12) {
+        p.y = h + 10;
+        p.x = rand(w * 0.15, w * 0.85);
+      }
+      if (p.x < -12) p.x = w + 12;
+      else if (p.x > w + 12) p.x = -12;
+    },
+    draw: (ctx, p) => {
+      const flicker = 0.55 + 0.45 * Math.sin(p.phase);
+      ctx.globalAlpha = p.alpha * flicker;
+      ctx.fillStyle = p.color ?? "#c084fc";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
     },
   },
 };

@@ -3,8 +3,17 @@ import { emit, listen } from "@tauri-apps/api/event";
 
 import { api } from "../api";
 import type { Live2dModelInfo, Live2dUiState } from "../types";
-import { DEFAULT_ACTING_SETTINGS, type ActingPlan, type ActingSettings } from "./acting/types";
+import { allChannels } from "./acting/emotions";
+import {
+  DEFAULT_ACTING_SETTINGS,
+  type ActingChannel,
+  type ActingPlan,
+  type ActingSettings,
+  type ChannelValues,
+  type CustomEmotionPreset,
+} from "./acting/types";
 import { normalizeBehaviorSettings, type BehaviorSettings } from "./behaviors/types";
+import { normalizeFlameConfig, type FlameEffectConfig } from "./flame/types";
 
 export interface Live2dLinkage {
   /** TTS 播报时同步口型 */
@@ -35,6 +44,8 @@ export interface Live2dLinkage {
   windowRatio: WindowRatioId;
   /** AI 拟人驱动设置（阶段一新增，向后兼容） */
   acting: ActingSettings;
+  /** 用户新建或覆盖的语义情绪预设 */
+  customEmotions: CustomEmotionPreset[];
   /** 行为插件：事件 → 可编排表演（阶段三新增，向后兼容） */
   behaviors: BehaviorSettings;
 }
@@ -151,6 +162,8 @@ export interface AvatarDecoration {
   effect: string;
   /** effect 类型：粒子大小倍率（0.4-2.5，缺省 1=原始大小），只影响飘落物/星星等粒子尺寸 */
   effectScale?: number;
+  /** effect === "flame" 类型：人物火焰专属配置（作用范围、部位列表、挂点与配色） */
+  flameConfig?: FlameEffectConfig;
   /** text 类型的文字内容，其余类型为空串 */
   text: string;
   /** text 类型：文字颜色（#rrggbb） */
@@ -216,6 +229,9 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
         src: item.src as string,
         effect: typeof item.effect === "string" ? item.effect : "",
         effectScale: clampNum(item.effectScale, 0.4, 2.5, 1),
+        ...(kind === "effect" && item.effect === "flame"
+          ? { flameConfig: normalizeFlameConfig(item.flameConfig) }
+          : {}),
         text: typeof item.text === "string" ? item.text : "",
         color,
         fontSize: clampNum(item.fontSize, 1, 40, 8),
@@ -244,8 +260,8 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
       };
     })
     .map((decor) =>
-      // 背景角色强制铺满窗口（位置与尺寸锁定）
-      decor.role === "background"
+      // 背景角色与人物火焰强制铺满窗口（位置与尺寸锁定）
+      decor.role === "background" || (decor.kind === "effect" && decor.effect === "flame")
         ? { ...decor, x: 0, y: 0, width: 100, height: 100 }
         : decor,
     );
@@ -319,6 +335,35 @@ export interface NormalizeLinkageOptions {
   preserveScene?: boolean;
 }
 
+const VALID_ACTING_CHANNELS: ReadonlySet<ActingChannel> = new Set(allChannels());
+
+/** 规范化自定义语义情绪预设：过滤空 ID/名称，通道数值钳制在 [-1, 1]。 */
+export function normalizeCustomEmotions(raw: unknown): CustomEmotionPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const result: CustomEmotionPreset[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Partial<CustomEmotionPreset>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const label = typeof item.label === "string" ? item.label.trim() : "";
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    const channels: ChannelValues = {};
+    if (item.channels && typeof item.channels === "object") {
+      for (const [k, v] of Object.entries(item.channels)) {
+        const channel = k as ActingChannel;
+        if (!VALID_ACTING_CHANNELS.has(channel)) continue;
+        if (typeof v === "number" && Number.isFinite(v)) {
+          channels[channel] = Math.min(1, Math.max(-1, Math.round(v * 1000) / 1000));
+        }
+      }
+    }
+    result.push({ id, label: label.slice(0, 24), channels });
+  }
+  return result;
+}
+
 export function normalizeLinkage(
   raw: unknown,
   options: NormalizeLinkageOptions = {},
@@ -345,6 +390,7 @@ export function normalizeLinkage(
     windowSize: normalizeWindowSize(value.windowSize),
     windowRatio: normalizeWindowRatio(value.windowRatio),
     acting: normalizeActingSettings(value.acting),
+    customEmotions: normalizeCustomEmotions(value.customEmotions),
     behaviors: normalizeBehaviorSettings(value.behaviors),
   };
 }
@@ -429,6 +475,11 @@ export async function resetExpression(): Promise<void> {
   await emit("avatar-expression", { name: "", autoRevert: false } satisfies AvatarExpressionEvent);
 }
 
+/** 一键初始化人物姿态/表情/动作并清掉残留图层，同步作用于装扮台预览与皮套窗口 */
+export async function resetAvatarPose(): Promise<void> {
+  await emit("avatar-reset");
+}
+
 export interface AvatarMotionEvent {
   group: string;
   /** 统一回复队列 taskId：表演结束回执按它归属（手动预览为空） */
@@ -438,6 +489,17 @@ export interface AvatarMotionEvent {
 export async function triggerMotion(group: string, taskId?: string): Promise<void> {
   if (!group) return;
   await emit("avatar-motion", { group, taskId } satisfies AvatarMotionEvent);
+}
+
+/** 触发皮肤视频舞蹈（双端同步替身起舞） */
+export async function triggerDance(danceId: string, taskId?: string): Promise<void> {
+  if (!danceId) return;
+  await emit("avatar-dance-play", { danceId, taskId });
+}
+
+/** 停止当前正在播放的视频舞蹈并淡回 Live2D */
+export async function stopDance(): Promise<void> {
+  await emit("avatar-dance-stop");
 }
 
 let lastSpeaking = false;
@@ -488,6 +550,7 @@ export interface SemanticPerformance {
   emotion: string;
   expression?: string | null;
   motion?: string | null;
+  dance?: string | null;
   intensity: number;
   /** 阶段二：AI 语义表演计划（gaze/gesture/beats） */
   acting?: ActingPlan | null;
@@ -513,7 +576,7 @@ function sourceToEventKey(source: string): string {
 /** 皮套窗口回执：某 taskId 的某个表演部件播放结束 */
 interface PerformanceFinishedEvent {
   taskId: string;
-  part: "motion" | "expression";
+  part: "motion" | "expression" | "dance";
 }
 
 /** 进行中表演：等待皮套窗口回执结束后向队列 ack ended */
@@ -551,7 +614,11 @@ export async function initPerformanceAckLoop(): Promise<void> {
   });
 }
 
-function beginPerformancePart(taskId: string, part: "motion" | "expression"): void {
+function beginPerformancePart(
+  taskId: string,
+  part: "motion" | "expression" | "dance",
+  timeoutMs = PERFORMANCE_SAFETY_MS,
+): void {
   let pending = pendingPerformances.get(taskId);
   if (!pending) {
     pending = {
@@ -563,28 +630,34 @@ function beginPerformancePart(taskId: string, part: "motion" | "expression"): vo
         if (!stale) return;
         pendingPerformances.delete(taskId);
         void api.ackReplyOutput(taskId, "avatar", "ok", "表演结束回执超时，按完成处理");
-      }, PERFORMANCE_SAFETY_MS),
+      }, timeoutMs),
     };
     pendingPerformances.set(taskId, pending);
   }
   pending.remaining.add(part);
 }
 
-/**
- * 消费队列分发器发来的表演事件（阶段二：语义表演）。
- * - performance 有表情/动作：播放并回执 started，全部部件结束后回执 ended；
- * - 无表演：机械调度模式回落事件映射表情，AI 模式保持待机不随机补；
- * 回执全部由本函数发出（含 skipped）。
- */
 export async function handleAssistantPerformance(payload: AssistantPerformancePayload): Promise<void> {
   const performance = payload.performance ?? null;
   const linkage = currentLinkage();
   // 「预设表情AI调度」关闭时，AI 不再驱动任何预设表情（动作与拟人微表情照常）
   const expression = linkage.presetAiDispatch ? performance?.expression?.trim() || "" : "";
   const motion = performance?.motion?.trim() || "";
+  const rawDance = performance?.dance?.trim() || "";
+  const currentDances =
+    live2dStore.state?.models.find((m) => m.id === live2dStore.state?.currentModelId)?.dances ?? [];
+  const matchedDance = rawDance
+    ? currentDances.find((d) => d.id === rawDance || d.name === rawDance) ?? null
+    : null;
   const acting = performance?.acting ?? null;
   const emotion = performance?.emotion?.trim() || "neutral";
   const intensity = typeof performance?.intensity === "number" ? performance.intensity : 0.6;
+  if (matchedDance) {
+    beginPerformancePart(payload.taskId, "dance", 60_000);
+    await triggerDance(matchedDance.id, payload.taskId);
+    void api.ackReplyOutput(payload.taskId, "avatar", "started");
+    return;
+  }
   if (acting || emotion !== "neutral") {
     await emit("avatar-acting-plan", {
       taskId: payload.taskId,

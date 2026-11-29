@@ -55,7 +55,14 @@ export function createParameterPreset(
     ];
   }
 
-  const ratio = parameter.category === "legs" ? 0.12 : parameter.category === "arms" ? 0.16 : 0.2;
+  const ratio =
+    parameter.category === "legs"
+      ? 0.12
+      : parameter.category === "arms"
+        ? 0.16
+        : parameter.category === "head" || parameter.category === "body"
+          ? 0.38
+          : 0.2;
   const positive = Math.min(positiveRoom, span * ratio);
   const negative = Math.min(negativeRoom, span * ratio);
   const positivePeak = rounded(base + positive);

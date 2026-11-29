@@ -1,7 +1,13 @@
 // AI 拟人层纯逻辑回归：情绪基线、参数映射、待机与节拍
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { emotionBaseline, allChannels } from "../src/avatar/acting/emotions.ts";
+import {
+  emotionBaseline,
+  builtinEmotionBaseline,
+  listEmotionOptions,
+  setCustomEmotions,
+  allChannels,
+} from "../src/avatar/acting/emotions.ts";
 import {
   buildActingProfile,
   denormalize,
@@ -12,6 +18,13 @@ import { IdleLayer, SaccadeGazeState } from "../src/avatar/acting/idle.ts";
 import { GestureLayer } from "../src/avatar/acting/gestures.ts";
 import { SessionMood } from "../src/avatar/acting/mood.ts";
 import { AvatarActingController, defaultSettings } from "../src/avatar/acting/AvatarActingController.ts";
+import {
+  encodeGestureAction,
+  encodeMotionAction,
+  resolveInitialAiAllow,
+  splitAllowedActions,
+  syncAiAllowWithOptions,
+} from "../src/avatar/acting/allowlist.ts";
 
 const EMOTIONS = [
   "neutral",
@@ -267,4 +280,181 @@ test("AvatarActingController applyCue 与 boostMood 正常驱动模型写入有�
   for (const [id, val] of written) {
     assert.equal(Number.isFinite(val), true, `${id} 非有限值: ${val}`);
   }
+});
+
+test("情绪与动作演示即使在总开关关闭下也能产生清晰位移且受上下界钳制", () => {
+  const realNow = performance.now;
+  let now = 10_000;
+  performance.now = () => now;
+  try {
+    const ids = [
+      "ParamAngleX",
+      "ParamAngleY",
+      "ParamAngleZ",
+      "ParamBodyAngleX",
+      "ParamBodyAngleZ",
+      "ParamMouthForm",
+      "ParamBrowLY",
+      "ParamBrowRY",
+      "ParamEyeLOpen",
+      "ParamEyeROpen",
+      "ParamEyeBallX",
+      "ParamEyeBallY",
+    ];
+    const values = new Map(ids.map((id) => [id, id.includes("EyeOpen") ? 1 : 0]));
+    const model = {
+      model: {
+        getModel: () => ({
+          parameters: {
+            ids,
+            count: ids.length,
+            minimumValues: ids.map((id) =>
+              id.startsWith("ParamAngle") || id.startsWith("ParamBody") ? -30 : id.includes("EyeOpen") ? 0 : -1,
+            ),
+            maximumValues: ids.map((id) =>
+              id.startsWith("ParamAngle") || id.startsWith("ParamBody") ? 30 : id.includes("EyeOpen") ? 1.5 : 1,
+            ),
+            defaultValues: ids.map((id) => (id.includes("EyeOpen") ? 1 : 0)),
+          },
+        }),
+      },
+      getParameterValue: (id) => values.get(id) ?? 0,
+      setParameterRaw: (id, v) => {
+        values.set(id, v);
+      },
+    };
+    const settings = defaultSettings();
+    settings.enabled = false;
+    settings.idleLifeEnabled = false;
+    settings.intensity = 0.5;
+    const controller = new AvatarActingController(settings);
+    controller.rebuildProfile("m1", model);
+
+    // 动作演示：nod 必须在 300ms 左右驱动明显低头角度，且不越界
+    controller.applyPlan(`demo-${now}`, { gaze: "audience", gesture: "nod", beats: [] }, "neutral", 1);
+    let minAngleY = 0;
+    for (let step = 0; step < 12; step += 1) {
+      now += 33;
+      controller.update({ nowMs: now, speech: "idle" });
+      minAngleY = Math.min(minAngleY, values.get("ParamAngleY") ?? 0);
+      assert.ok((values.get("ParamAngleY") ?? 0) >= -30 && (values.get("ParamAngleY") ?? 0) <= 30);
+    }
+    assert.ok(minAngleY < -10, `nod 演示低头幅度过小: minAngleY=${minAngleY}`);
+
+    // 情绪演示：happy 必须让嘴角和眉毛显著上扬
+    now += 2000;
+    controller.applyPlan(`demo-${now}`, { gaze: "audience", gesture: "none", beats: [] }, "happy", 1);
+    for (let step = 0; step < 10; step += 1) {
+      now += 33;
+      controller.update({ nowMs: now, speech: "idle" });
+    }
+    assert.ok((values.get("ParamMouthForm") ?? 0) > 0.5, `happy 演示嘴形幅度不足: ${values.get("ParamMouthForm")}`);
+    assert.ok((values.get("ParamBrowLY") ?? 0) > 0.2, `happy 演示眉毛上扬不足: ${values.get("ParamBrowLY")}`);
+  } finally {
+    performance.now = realNow;
+  }
+});
+
+test("setCustomEmotions 支持新建与覆盖内置情绪并可恢复默认", () => {
+  try {
+    setCustomEmotions([
+      { id: "happy", label: "超开心", channels: { mouthForm: 0.99, headRoll: 0.35 } },
+      { id: "custom-wink", label: "俏皮眨眼", channels: { eyeOpenL: -0.9, mouthForm: 0.6 } },
+    ]);
+    assert.equal(emotionBaseline("happy").mouthForm, 0.99);
+    assert.equal(emotionBaseline("custom-wink").eyeOpenL, -0.9);
+    assert.ok(builtinEmotionBaseline("happy").mouthForm !== 0.99, "builtinEmotionBaseline 应始终保持内置默认值");
+
+    const options = listEmotionOptions([
+      { id: "happy", label: "超开心", channels: { mouthForm: 0.99 } },
+      { id: "custom-wink", label: "俏皮眨眼", channels: { eyeOpenL: -0.9 } },
+    ]);
+    const happyOpt = options.find((item) => item.value === "happy");
+    const customOpt = options.find((item) => item.value === "custom-wink");
+    assert.equal(happyOpt?.label, "超开心");
+    assert.equal(happyOpt?.overridden, true);
+    assert.equal(happyOpt?.custom, false);
+    assert.equal(customOpt?.label, "俏皮眨眼");
+    assert.equal(customOpt?.custom, true);
+
+    setCustomEmotions([]);
+    assert.equal(emotionBaseline("happy").mouthForm, builtinEmotionBaseline("happy").mouthForm);
+  } finally {
+    setCustomEmotions([]);
+  }
+});
+
+test("resolveInitialAiAllow / syncAiAllowWithOptions / splitAllowedActions 四块联动一致", () => {
+  const options = {
+    expressions: ["微笑", "兔牙"],
+    emotions: ["neutral", "happy", "custom-sajiao"],
+    motions: ["Idle", "Wave"],
+    gestures: ["nod", "shake"],
+    dances: ["幽灵舞"],
+  };
+
+  // 未配置：全部默认选中
+  const unconfigured = resolveInitialAiAllow(null, options);
+  assert.deepEqual(unconfigured.expressions, ["微笑", "兔牙"]);
+  assert.deepEqual(unconfigured.emotions, ["neutral", "happy", "custom-sajiao"]);
+  assert.deepEqual(unconfigured.actions, [
+    encodeMotionAction("Idle"),
+    encodeMotionAction("Wave"),
+    encodeGestureAction("nod"),
+    encodeGestureAction("shake"),
+  ]);
+  assert.deepEqual(unconfigured.dances, ["幽灵舞"]);
+
+  // 旧版 v1（无 emotions/gestures/dances 字段）：保留原有表情与皮肤动作，补齐全部情绪、内置动作与舞蹈
+  const legacyV1 = resolveInitialAiAllow({ expressions: ["微笑"], motions: ["Wave"] }, options);
+  assert.deepEqual(legacyV1.expressions, ["微笑"]);
+  assert.deepEqual(legacyV1.emotions, ["neutral", "happy", "custom-sajiao"]);
+  assert.deepEqual(splitAllowedActions(legacyV1.actions), {
+    motions: ["Wave"],
+    gestures: ["nod", "shake"],
+  });
+  assert.deepEqual(legacyV1.dances, ["幽灵舞"]);
+
+  // 新版 v2 显式配置（含空列表）：严格按保存值过滤并剔除失效项
+  const explicitEmpty = resolveInitialAiAllow(
+    { expressions: [], motions: [], emotions: [], gestures: [], dances: [] },
+    options,
+  );
+  assert.deepEqual(explicitEmpty, { expressions: [], emotions: [], actions: [], dances: [] });
+
+  const explicitSubset = resolveInitialAiAllow(
+    {
+      expressions: ["微笑", "已删除表情"],
+      motions: ["Wave"],
+      emotions: ["happy", "已删除情绪"],
+      gestures: ["nod"],
+      dances: ["幽灵舞"],
+    },
+    options,
+  );
+  assert.deepEqual(explicitSubset.expressions, ["微笑"]);
+  assert.deepEqual(explicitSubset.emotions, ["happy"]);
+  assert.deepEqual(splitAllowedActions(explicitSubset.actions), {
+    motions: ["Wave"],
+    gestures: ["nod"],
+  });
+  assert.deepEqual(explicitSubset.dances, ["幽灵舞"]);
+
+  // 动作编排新增与删除条目时的增量同步：保留未勾选的旧项，只追加新增项并清理已删项
+  const nextOptions = {
+    expressions: ["微笑", "兔牙", "星星眼"],
+    emotions: ["neutral", "happy", "custom-new"],
+    motions: ["Idle", "Wave", "Jump"],
+    gestures: ["nod", "shake"],
+    dances: ["幽灵舞", "KDA八秒"],
+  };
+  const { draft: synced, changed } = syncAiAllowWithOptions(explicitSubset, options, nextOptions);
+  assert.equal(changed, true);
+  assert.deepEqual(synced.expressions, ["微笑", "星星眼"]);
+  assert.deepEqual(synced.emotions, ["happy", "custom-new"]);
+  assert.deepEqual(splitAllowedActions(synced.actions), {
+    motions: ["Wave", "Jump"],
+    gestures: ["nod"],
+  });
+  assert.deepEqual(synced.dances, ["幽灵舞", "KDA八秒"]);
 });

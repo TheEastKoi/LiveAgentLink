@@ -24,6 +24,8 @@ pub struct Live2dModelInfo {
     pub motions: Vec<String>,
     /// 表情文件（相对模型目录，/ 分隔）
     pub expressions: Vec<String>,
+    /// 皮肤自带的视频舞蹈资产清单（读取自 Dances/dances.json）
+    pub dances: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,7 +74,7 @@ fn relative_id(root: &Path, dir: &Path) -> String {
 }
 
 /// 收集 dir 下匹配后缀的文件；max_depth 为向下递归的子目录层数（0 = 只看直接子文件）。
-fn collect_files(dir: &Path, suffix: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_files(dir: &Path, suffix: &str, max_depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -92,7 +94,7 @@ fn collect_files(dir: &Path, suffix: &str, max_depth: usize, out: &mut Vec<PathB
     }
 }
 
-fn to_slash(path: &Path) -> String {
+pub(crate) fn to_slash(path: &Path) -> String {
     path.components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
@@ -120,6 +122,40 @@ fn vtube_name_and_icon(dir: &Path) -> (Option<String>, Option<String>) {
         .and_then(|value| value.as_str())
         .map(str::to_owned);
     (name, icon)
+}
+
+pub(crate) fn read_dances_manifest(dir: &Path) -> Vec<serde_json::Value> {
+    let manifest = dir.join("Dances").join("dances.json");
+    let Ok(text) = std::fs::read_to_string(manifest) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|item| {
+            let Some(rel) = item.get("videoRel").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if rel.is_empty()
+                || rel.contains('\\')
+                || rel.contains(':')
+                || rel.starts_with('/')
+                || rel
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return false;
+            }
+            std::fs::canonicalize(dir.join(rel))
+                .is_ok_and(|path| path.starts_with(&canon_dir) && path.is_file())
+        })
+        .collect()
 }
 
 fn inspect_model_dir(root: &Path, dir: &Path) -> Option<Live2dModelInfo> {
@@ -153,6 +189,7 @@ fn inspect_model_dir(root: &Path, dir: &Path) -> Option<Live2dModelInfo> {
         .map(to_slash)
         .collect();
     expressions.sort();
+    let dances = read_dances_manifest(dir);
     let name = vtube_name.unwrap_or_else(|| {
         dir.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -165,6 +202,7 @@ fn inspect_model_dir(root: &Path, dir: &Path) -> Option<Live2dModelInfo> {
         icon,
         motions,
         expressions,
+        dances,
     })
 }
 
@@ -209,4 +247,35 @@ pub fn default_linkage() -> serde_json::Value {
         "aiReplyExpression": "",
         "eventExpressions": event_expressions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_dances_manifest;
+
+    #[test]
+    fn read_dances_manifest_filters_missing_or_escaping_paths() {
+        let base =
+            std::env::temp_dir().join(format!("live2d_dance_manifest_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dances_dir = base.join("Dances");
+        std::fs::create_dir_all(&dances_dir).expect("create temp dances dir");
+        std::fs::write(dances_dir.join("ghost.mp4"), b"dummy").expect("write video");
+        let manifest = serde_json::json!([
+            { "id": "ok", "name": "幽灵舞", "videoRel": "Dances/ghost.mp4" },
+            { "id": "missing", "name": "不存在", "videoRel": "Dances/missing.mp4" },
+            { "id": "escape", "name": "越界", "videoRel": "../secret.mp4" }
+        ]);
+        std::fs::write(
+            dances_dir.join("dances.json"),
+            serde_json::to_string_pretty(&manifest).expect("json"),
+        )
+        .expect("write manifest");
+
+        let valid = read_dances_manifest(&base);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].get("id").and_then(|v| v.as_str()), Some("ok"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

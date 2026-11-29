@@ -1,3 +1,5 @@
+import type { DanceAsset } from "./avatar/dance/types";
+
 export type EventType = "enter" | "follow" | "gift" | "danmu" | "timer";
 
 export interface LiveEvent {
@@ -83,6 +85,7 @@ export interface Live2dModelInfo {
   icon: string | null;
   motions: string[];
   expressions: string[];
+  dances?: DanceAsset[];
 }
 
 export interface Live2dUiState {

@@ -1,4 +1,4 @@
-import type { AvatarLive2DModel } from "./live2d";
+import { resetLive2dModelPose, resetModelParametersToBaseline, type AvatarLive2DModel } from "./live2d";
 
 /**
  * 表情/动作播放控制器（皮套窗口与装扮台预览共用）。
@@ -20,10 +20,10 @@ const EXPRESSION_FADE_IN_MS = 700;
 const MOTION_FALLBACK_MS = 2000;
 
 /**
- * 停止调度要比动作时长略早（毫秒）：Loop 动作在时间到达时长后会循环回第一帧，
- * 停在循环点正好又是中间值（重影），提前一点留在结束帧
+ * 停止兜底缓冲（毫秒）：CubismMotion 默认 _isLoop = false 会在时长结束时触发 onEndMotion；
+ * 这里在 durationMs 之后延迟一点作为兜底，不再提前 80ms 截断尾帧，并在结束时落定末帧参数。
  */
-const MOTION_STOP_AHEAD_MS = 80;
+const MOTION_END_SAFETY_MS = 150;
 
 /** 默认表情候选名（按优先级取模型里存在的第一个） */
 const DEFAULT_EXPRESSIONS = ["默认体型", "通常", "正常", "标准", "Normal", "Default", "neutral"];
@@ -36,12 +36,18 @@ function stopAllExpressions(model: AvatarLive2DModel): void {
 interface MotionMeta {
   /** Meta.Duration × 1000（动作播一遍的时长） */
   durationMs: number;
+  /** motion3 曲线控制的参数 id（用于保护当前动作不被 physics3 覆盖） */
+  curveIds: string[];
+  /** Parameter 曲线末尾键值，动作结束后落定到精确末帧 */
+  endValues: Array<{ id: string; value: number }>;
 }
+
+const EMPTY_ACTIVE_PARAMS: ReadonlySet<string> = new Set();
 
 /** 每个模型解析一次的动作元信息缓存（buffers 在模型生命周期内不变） */
 const motionMetaCache = new WeakMap<AvatarLive2DModel, Map<string, MotionMeta | null>>();
 
-/** 从 motion3.json 原始字节里读时长；解析失败返回 null（走兜底时长） */
+/** 从 motion3.json 原始字节里读时长与控制的参数清单；解析失败返回 null（走兜底时长） */
 function motionMeta(model: AvatarLive2DModel, group: string): MotionMeta | null {
   let cache = motionMetaCache.get(model);
   if (!cache) {
@@ -54,9 +60,28 @@ function motionMeta(model: AvatarLive2DModel, group: string): MotionMeta | null 
   let meta: MotionMeta | null = null;
   if (buffer) {
     try {
-      const json = JSON.parse(new TextDecoder().decode(buffer)) as { Meta?: { Duration?: number } };
+      const json = JSON.parse(new TextDecoder().decode(buffer)) as {
+        Meta?: { Duration?: number };
+        Curves?: { Target?: string; Id?: string; Segments?: unknown[] }[];
+      };
       const duration = typeof json.Meta?.Duration === "number" ? json.Meta.Duration : 0;
-      meta = { durationMs: Math.max(200, Math.round(duration * 1000)) };
+      const curveIds = Array.isArray(json.Curves)
+        ? json.Curves.map((c) => c?.Id).filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      const endValues: Array<{ id: string; value: number }> = [];
+      if (Array.isArray(json.Curves)) {
+        for (const curve of json.Curves) {
+          if (curve?.Target && curve.Target !== "Parameter") continue;
+          const id = curve?.Id;
+          const segments = curve?.Segments;
+          if (typeof id !== "string" || !id || !Array.isArray(segments) || segments.length < 2) continue;
+          const last = segments[segments.length - 1];
+          if (typeof last === "number" && Number.isFinite(last)) {
+            endValues.push({ id, value: last });
+          }
+        }
+      }
+      meta = { durationMs: Math.max(200, Math.round(duration * 1000)), curveIds, endValues };
     } catch {
       meta = null;
     }
@@ -74,18 +99,55 @@ export class AvatarPlayback {
   private expressionEndNotify: (() => void) | null = null;
   /** 当前动作的结束通知：被打断/重载时立即触发，避免上游表演回执只能靠超时兜底 */
   private motionEndNotify: (() => void) | null = null;
+  /** 当前正在播放的动作控制的参数 id 集合 */
+  private activeMotionCurves = new Set<string>();
+  /** 本次模型会话里被动作写入过、需要在切换不相干动作时清理回基线的参数 id 集合 */
+  private dirtyMotionParams = new Set<string>();
 
   constructor(private readonly getModel: () => AvatarLive2DModel | null) {}
+
+  /** 当前正在播放的动作所控制的参数 id（动作未在播放时为空集） */
+  activeMotionParams(model?: AvatarLive2DModel | null): ReadonlySet<string> {
+    const current = model ?? this.getModel();
+    if (!this.activeMotionCurves.size || !current || current.motionManager.isFinished()) {
+      return EMPTY_ACTIVE_PARAMS;
+    }
+    return this.activeMotionCurves;
+  }
 
   /** 模型重载/销毁时调用：清掉挂起的恢复计时，避免作用到新模型 */
   clear(): void {
     this.motionToken += 1;
+    this.activeMotionCurves.clear();
+    this.dirtyMotionParams.clear();
     this.expressionEndNotify?.();
     this.expressionEndNotify = null;
     this.motionEndNotify?.();
     this.motionEndNotify = null;
     window.clearTimeout(this.expressionTimer);
     window.clearTimeout(this.motionTimer);
+  }
+
+  /** 一键初始化人物：清空表情与动作、还原所有参数与部件透明度，并按需重新进入待机动作 */
+  async resetAll(idleGroup?: string): Promise<void> {
+    this.clear();
+    const model = this.getModel();
+    if (!model) return;
+    resetLive2dModelPose(model);
+    if (idleGroup) {
+      try {
+        await model.startMotion(idleGroup, 0, 1);
+      } catch {
+        // 待机动作启动失败时保持已复位的中立姿态
+      }
+    }
+  }
+
+  /** 动作文件新增/覆盖后失效对应元信息缓存，确保下次播放读取最新时长与曲线清单 */
+  invalidateMotion(group: string, model?: AvatarLive2DModel | null): void {
+    const current = model ?? this.getModel();
+    if (!current || !group) return;
+    motionMetaCache.get(current)?.delete(group);
   }
 
   /**
@@ -174,27 +236,44 @@ export class AvatarPlayback {
     const notifyRef = fireEnded;
     this.motionEndNotify = notifyRef;
     const meta = motionMeta(model, group);
-    // Loop 动作一到时长就循环回第一帧（中间值重影），提前一点停在结束帧
-    const holdMs = Math.max(200, (meta?.durationMs || MOTION_FALLBACK_MS) - MOTION_STOP_AHEAD_MS);
-    /** 单发停在结束帧：只停动作，不动参数（参数停在结束帧正是动作的最终效果） */
+    // 兜底停止稍晚于动作实际时长，避免提前截断；自然结束由 onEndMotion 触发
+    const holdMs = Math.max(200, (meta?.durationMs || MOTION_FALLBACK_MS) + MOTION_END_SAFETY_MS);
+    /** 单发停在结束帧：停动作并精确落定末帧参数，防止淡出或丢帧导致图层半透明残留 */
     const holdEndFrame = () => {
       if (this.motionToken !== token) return;
-      this.getModel()?.motionManager.stopAllMotions();
+      this.activeMotionCurves.clear();
+      const current = this.getModel();
+      current?.motionManager.stopAllMotions();
+      if (current && meta?.endValues.length) {
+        for (const item of meta.endValues) {
+          current.setParameterRaw(item.id, item.value);
+        }
+        (current.model as unknown as { saveParameters?: () => void })?.saveParameters?.();
+      }
       fireEnded();
     };
 
     // 清空队列：旧动作淡出期间会与新动作叠加参数，正是「错影重叠」的来源
     model.motionManager.stopAllMotions();
+    const nextCurves = new Set(meta?.curveIds ?? []);
+    const staleParams = [...this.dirtyMotionParams].filter((id) => !nextCurves.has(id));
+    if (staleParams.length > 0) {
+      resetModelParametersToBaseline(model, staleParams);
+      for (const id of staleParams) this.dirtyMotionParams.delete(id);
+    }
+    this.activeMotionCurves = new Set(nextCurves);
     const handle = await model.startMotion(group, 0, 3, undefined, () => {
       // 非 Loop 动作自然播完走这里；Loop 动作永不触发，由时长调度覆盖。
       // 回调在渲染循环迭代动作队列的过程中触发，不能原地改队列，延迟到循环外执行
       window.setTimeout(holdEndFrame, 0);
     });
     if (handle === undefined) {
+      if (this.motionToken === token) this.activeMotionCurves.clear();
       window.clearTimeout(this.motionTimer);
       fireEnded();
       return false;
     }
+    this.dirtyMotionParams = new Set(nextCurves);
     this.motionTimer = window.setTimeout(holdEndFrame, holdMs);
     return true;
   }

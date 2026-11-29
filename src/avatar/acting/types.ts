@@ -136,6 +136,13 @@ export interface ActingFrameInput {
 /** 通道目标值（归一化 -1~1 或 0~1，由参数层换算） */
 export type ChannelValues = Partial<Record<ActingChannel, number>>;
 
+/** 用户在动作编排里新建或覆盖保存的语义情绪预设 */
+export interface CustomEmotionPreset {
+  id: string;
+  label: string;
+  channels: ChannelValues;
+}
+
 /** 控制器公共接口 */
 export interface ActingController {
   setModel(model: AvatarLive2DModel, profile: ActingModelProfile): void;

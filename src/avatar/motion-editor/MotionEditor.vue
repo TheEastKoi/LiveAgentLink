@@ -1,21 +1,33 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { emit } from "@tauri-apps/api/event";
 import { ElMessage } from "element-plus";
 
 import { api } from "../../api";
-import { loadLive2dState, modelFileUrl } from "../link";
+import { loadLive2dState, modelFileUrl, stemOf } from "../link";
 import type { Live2dModelInfo, Live2dUiState } from "../../types";
 import type { AvatarLive2DModel } from "../live2d";
+import type { ActingChannel, ActingModelProfile, ChannelValues, CustomEmotionPreset } from "../acting/types";
+import { builtinEmotionBaseline, emotionBaseline, listEmotionOptions } from "../acting/emotions";
+import { buildActingProfile, denormalize } from "../acting/parameters";
+import {
+  parseExp3,
+  serializeExp3,
+  type Exp3BlendMode,
+  type Exp3Parameter,
+} from "./core/exp3";
 import {
   collectAllParams,
   collectEditableParams,
   describeMotionParam,
+  filterBoundEditableParams,
   motionParamCategory,
   motionParamLabel,
   type EditableParam,
 } from "./core/params";
 import ParameterPalette from "./ParameterPalette.vue";
 import AiMotionDialog from "./AiMotionDialog.vue";
+import DanceStudio from "./DanceStudio.vue";
 import {
   parseAiMotionPlan,
   referenceMotionForMode,
@@ -59,13 +71,61 @@ interface EditCurve {
   keys: EditKey[];
 }
 
+export type EditorAssetMode = "expression" | "emotion" | "motion" | "dance";
+
+const props = withDefaults(
+  defineProps<{
+    mode?: EditorAssetMode;
+    preferredModelId?: string;
+    customEmotions?: CustomEmotionPreset[];
+  }>(),
+  {
+    mode: "motion",
+    preferredModelId: "",
+    customEmotions: () => [],
+  },
+);
+
+const editorEmit = defineEmits<{
+  "update:mode": [mode: EditorAssetMode];
+  "save-custom-emotions": [presets: CustomEmotionPreset[]];
+}>();
+
+const editorMode = ref<EditorAssetMode>(props.mode);
+
+const EMOTION_CHANNEL_FIELDS: ReadonlyArray<{ channel: ActingChannel; label: string; group: string }> = [
+  { channel: "mouthForm", label: "嘴型变化（微笑/撅嘴）", group: "面部与情绪" },
+  { channel: "eyeOpenL", label: "左眼开合", group: "面部与情绪" },
+  { channel: "eyeOpenR", label: "右眼开合", group: "面部与情绪" },
+  { channel: "browY_L", label: "左眉上下", group: "面部与情绪" },
+  { channel: "browY_R", label: "右眉上下", group: "面部与情绪" },
+  { channel: "browAngle_L", label: "左眉角度", group: "面部与情绪" },
+  { channel: "browAngle_R", label: "右眉角度", group: "面部与情绪" },
+  { channel: "gazeX", label: "视线左右", group: "视线" },
+  { channel: "gazeY", label: "视线上下", group: "视线" },
+  { channel: "headYaw", label: "头部左右转向", group: "头部与身体" },
+  { channel: "headPitch", label: "头部抬头 / 低头", group: "头部与身体" },
+  { channel: "headRoll", label: "头部左右歪头", group: "头部与身体" },
+  { channel: "bodyYaw", label: "身体左右转向", group: "头部与身体" },
+  { channel: "bodyRoll", label: "身体左右倾斜", group: "头部与身体" },
+  { channel: "breath", label: "呼吸强度", group: "头部与身体" },
+];
+
 const state = ref<Live2dUiState | null>(null);
 const modelId = ref("");
 const params = ref<EditableParam[]>([]);
 const allParams = ref<EditableParam[]>([]);
+const expressionParams = ref<EditableParam[]>([]);
 const captureSettings = ref<CaptureSettings>({ filter: { minCutoff: 1.2, beta: 0.8 }, mappings: [] });
 const mappingVisible = ref(false);
 const motions = ref<string[]>([]);
+const expressions = ref<Array<{ name: string; rel: string }>>([]);
+const exprName = ref("自定义表情");
+const exprCurves = ref<Exp3Parameter[]>([]);
+const selectedExprId = ref("");
+const emotionEditId = ref("");
+const emotionLabel = ref("新情绪");
+const emotionChannels = ref<ChannelValues>({ mouthForm: 0.6, browY_L: 0.25, browY_R: 0.25, headRoll: 0.18 });
 const curves = ref<EditCurve[]>([]);
 const selectedId = ref("");
 const selection = ref<number[]>([]);
@@ -92,8 +152,11 @@ const aiMessages = ref<AiMotionChatMessage[]>([]);
 const aiDraftReady = ref(false);
 const modelHost = ref<HTMLDivElement>();
 const error = ref("");
+const previewReadyTick = ref(0);
 
 let player: AvatarLive2DModel | null = null;
+let actingProfileCache: ActingModelProfile | null = null;
+let resetHotkeyFn: ((model: AvatarLive2DModel) => void) | null = null;
 let previewAspect = 0.5;
 let previewResizeObserver: ResizeObserver | null = null;
 let previewVisibilityObserver: IntersectionObserver | null = null;
@@ -101,6 +164,38 @@ const previewVisible = ref(true);
 let loadToken = 0;
 let playbackTimer = 0;
 let lastTick = 0;
+
+const emotionPresetOptions = computed(() => listEmotionOptions(props.customEmotions));
+
+function switchEditorMode(mode: EditorAssetMode): void {
+  if (editorMode.value === mode) return;
+  editorMode.value = mode;
+  editorEmit("update:mode", mode);
+}
+
+watch(
+  () => props.mode,
+  (next) => {
+    if (next && next !== editorMode.value) editorMode.value = next;
+  },
+);
+
+watch(
+  () => props.preferredModelId,
+  (next) => {
+    if (next && next !== modelId.value && state.value?.models.some((item) => item.id === next)) {
+      void loadEditor(next);
+    }
+  },
+);
+
+watch(editorMode, () => {
+  playing.value = false;
+  stopPlaybackTimer();
+  player?.resetParameters();
+  if (player) resetHotkeyFn?.(player);
+  renderPreviewNow();
+});
 
 function stopPlaybackTimer(): void {
   if (playbackTimer) window.clearInterval(playbackTimer);
@@ -132,12 +227,9 @@ watch(
   { deep: true },
 );
 
-// 编辑器不跑空闲动画循环；播放、拖动播放头或改关键帧时，主动提交真实预览帧。
-// 手动播放已经由 30Hz 定时器限速，这里必须绕过模型的 30fps 限帧：两套同频计时
-// 会持续互相吞帧，造成 AI 草稿和现有动作的时间轴推进、人物却完全不渲染。
-// 不用 IntersectionObserver 拦截播放：WebView2 会把实际可见的预览误判为不可见。
+// 编辑器不跑空闲动画循环；播放、拖动播放头、改关键帧或调整表情/情绪参数时，主动提交真实预览帧。
 watch(
-  [playhead, curves],
+  [playhead, curves, exprCurves, emotionChannels],
   () => {
     renderPreviewNow();
   },
@@ -222,9 +314,14 @@ function playPresetFromStart(): void {
 }
 
 function addCurve(param: EditableParam): void {
+  if (editorMode.value === "expression") {
+    addExpressionParam(param);
+    return;
+  }
   if (curves.value.some((curve) => curve.id === param.id)) {
     selectedId.value = param.id;
     selection.value = [];
+    if (!playing.value) playPresetFromStart();
     return;
   }
   const runtime = aiParameterCatalog().find((item) => item.id === param.id);
@@ -243,6 +340,198 @@ function addCurve(param: EditableParam): void {
   selection.value = [];
   presetKind.value = "swing";
   playPresetFromStart();
+}
+
+function runtimeParamBounds(id: string): { min: number; max: number; defaultValue: number } {
+  const runtime = (player as unknown as {
+    parameters?: {
+      ids?: ArrayLike<string>;
+      minimumValues?: ArrayLike<number>;
+      maximumValues?: ArrayLike<number>;
+      defaultValues?: ArrayLike<number>;
+    };
+  } | null)?.parameters;
+  const idx = runtime?.ids ? Array.prototype.indexOf.call(runtime.ids, id) : -1;
+  if (idx < 0) return { min: -1, max: 1, defaultValue: 0 };
+  return {
+    min: Number.isFinite(runtime?.minimumValues?.[idx]) ? runtime!.minimumValues![idx] : -1,
+    max: Number.isFinite(runtime?.maximumValues?.[idx]) ? runtime!.maximumValues![idx] : 1,
+    defaultValue: Number.isFinite(runtime?.defaultValues?.[idx]) ? runtime!.defaultValues![idx] : 0,
+  };
+}
+
+function paramDisplayName(id: string): string {
+  const found = allParams.value.find((param) => param.id === id);
+  return found ? motionParamLabel(found) : id;
+}
+
+function addExpressionParam(param: EditableParam): void {
+  if (exprCurves.value.some((item) => item.id === param.id)) {
+    selectedExprId.value = param.id;
+    return;
+  }
+  const bounds = runtimeParamBounds(param.id);
+  const initialValue =
+    /^key\d*$/i.test(param.id) || (bounds.min === 0 && bounds.max > 0)
+      ? bounds.max
+      : bounds.min < 0 && bounds.max > 0
+        ? Number((bounds.max * 0.6).toFixed(3))
+        : bounds.max;
+  exprCurves.value.push({ id: param.id, value: initialValue, blend: "Add" });
+  selectedExprId.value = param.id;
+}
+
+function removeExpressionParam(id: string): void {
+  exprCurves.value = exprCurves.value.filter((item) => item.id !== id);
+  if (selectedExprId.value === id) selectedExprId.value = exprCurves.value[0]?.id ?? "";
+}
+
+function newExpressionDraft(): void {
+  exprCurves.value = [];
+  selectedExprId.value = "";
+  exprName.value = "未命名表情";
+  player?.resetParameters();
+  if (player) resetHotkeyFn?.(player);
+  renderPreviewNow();
+  ElMessage.success("已新建空白表情，点击左侧部位或挂件参数即可加入");
+}
+
+function clearExpressionDraft(): void {
+  exprCurves.value = [];
+  selectedExprId.value = "";
+  player?.resetParameters();
+  if (player) resetHotkeyFn?.(player);
+  renderPreviewNow();
+}
+
+async function importExpression(rel: string): Promise<void> {
+  const info = modelInfo.value;
+  if (!info || !state.value || !rel) return;
+  const rawUrl = modelFileUrl(state.value, info, rel);
+  const url = `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}v=${Date.now()}`;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const doc = parseExp3(await response.json());
+    exprCurves.value = doc.parameters.map((item) => ({ ...item }));
+    exprName.value = stemOf(rel);
+    selectedExprId.value = exprCurves.value[0]?.id ?? "";
+    renderPreviewNow();
+    ElMessage.success(`已载入表情 ${exprName.value}（${exprCurves.value.length} 项参数）`);
+  } catch (importError) {
+    ElMessage.error(`载入表情失败：${String(importError)}`);
+  }
+}
+
+async function exportExpression(): Promise<void> {
+  if (!modelId.value) return;
+  if (!exprCurves.value.length) {
+    ElMessage.warning("请至少添加一条表情参数");
+    return;
+  }
+  const name = exprName.value.trim();
+  if (!name) {
+    ElMessage.warning("请填写表情名");
+    return;
+  }
+  try {
+    const json = JSON.stringify(
+      serializeExp3({
+        type: "Live2D Expression",
+        parameters: exprCurves.value.map((item) => ({ ...item })),
+      }),
+    );
+    const rel = await api.saveExp3(modelId.value, name, json);
+    state.value = (await loadLive2dState(true)) ?? state.value;
+    const data = await api.readMotionEditorModel(modelId.value);
+    motions.value = data.motions;
+    if (data.expressions) expressions.value = data.expressions;
+    await emit("avatar-expression-updated", { modelId: modelId.value, name, rel });
+    ElMessage.success(`已导出表情 ${rel}，表情列表已同步`);
+  } catch (exportError) {
+    ElMessage.error(`导出表情失败：${String(exportError)}`);
+  }
+}
+
+function importEmotionPreset(id: string): void {
+  const opt = emotionPresetOptions.value.find((item) => item.value === id);
+  if (!opt) return;
+  emotionEditId.value = id;
+  emotionLabel.value = opt.label;
+  emotionChannels.value = { ...emotionBaseline(id) };
+  renderPreviewNow();
+}
+
+function newEmotionDraft(): void {
+  emotionEditId.value = "";
+  emotionLabel.value = "新情绪";
+  emotionChannels.value = { mouthForm: 0.5, browY_L: 0.25, browY_R: 0.25, headRoll: 0.16 };
+  renderPreviewNow();
+}
+
+function resetEmotionValues(): void {
+  if (emotionEditId.value && !emotionPresetOptions.value.find((item) => item.value === emotionEditId.value)?.custom) {
+    emotionChannels.value = { ...builtinEmotionBaseline(emotionEditId.value) };
+  } else {
+    emotionChannels.value = {};
+  }
+  renderPreviewNow();
+}
+
+function updateEmotionChannel(channel: ActingChannel, value: number): void {
+  const next = { ...emotionChannels.value };
+  if (Math.abs(value) < 0.005) {
+    delete next[channel];
+  } else {
+    next[channel] = Number(value.toFixed(2));
+  }
+  emotionChannels.value = next;
+}
+
+function saveEmotionPreset(): void {
+  const label = emotionLabel.value.trim();
+  if (!label) {
+    ElMessage.warning("请填写情绪名称");
+    return;
+  }
+  const hasAny = Object.values(emotionChannels.value).some(
+    (v) => typeof v === "number" && Math.abs(v) > 0.001,
+  );
+  if (!hasAny) {
+    ElMessage.warning("请至少调节一个非零通道数值");
+    return;
+  }
+  const id = emotionEditId.value || `custom-${Date.now().toString(36)}`;
+  const channels: ChannelValues = {};
+  for (const field of EMOTION_CHANNEL_FIELDS) {
+    const val = emotionChannels.value[field.channel];
+    if (typeof val === "number" && Number.isFinite(val)) {
+      channels[field.channel] = Math.min(1, Math.max(-1, Number(val.toFixed(3))));
+    }
+  }
+  const existing = [...(props.customEmotions ?? [])];
+  const idx = existing.findIndex((item) => item.id === id);
+  const preset: CustomEmotionPreset = { id, label, channels };
+  if (idx >= 0) existing[idx] = preset;
+  else existing.push(preset);
+  emotionEditId.value = id;
+  editorEmit("save-custom-emotions", existing);
+  ElMessage.success(`已保存情绪「${label}」，皮肤管理页已同步`);
+}
+
+function deleteOrRevertEmotion(): void {
+  if (!emotionEditId.value) return;
+  const targetId = emotionEditId.value;
+  const next = (props.customEmotions ?? []).filter((item) => item.id !== targetId);
+  editorEmit("save-custom-emotions", next);
+  const isBuiltin = emotionPresetOptions.value.some((item) => item.value === targetId && !item.custom);
+  if (isBuiltin) {
+    emotionChannels.value = { ...builtinEmotionBaseline(targetId) };
+    ElMessage.success("已恢复该内置情绪默认值");
+  } else {
+    newEmotionDraft();
+    ElMessage.success("已删除自定义情绪");
+  }
 }
 
 function applySelectedPreset(): void {
@@ -462,8 +751,59 @@ function updateKeyTime(value: number): void {
   selection.value = [curve.keys.indexOf(key)];
 }
 
+function resetRawParametersBaseline(target: AvatarLive2DModel): void {
+  const runtime = (target as unknown as {
+    parameters?: {
+      ids?: ArrayLike<string>;
+      defaultValues?: ArrayLike<number>;
+      minimumValues?: ArrayLike<number>;
+      count?: number;
+    };
+  }).parameters;
+  if (!runtime?.ids) return;
+  const count = runtime.count ?? runtime.ids.length;
+  for (let i = 0; i < count; i += 1) {
+    const id = runtime.ids[i];
+    const baseline = /^key\d*$/i.test(id)
+      ? (runtime.minimumValues?.[i] ?? 0)
+      : (runtime.defaultValues?.[i] ?? 0);
+    target.setParameterRaw(id, baseline);
+  }
+}
+
 function applyPreview(): void {
   if (!player) return;
+  if (editorMode.value === "dance") {
+    resetRawParametersBaseline(player);
+    resetHotkeyFn?.(player);
+    return;
+  }
+  if (editorMode.value === "expression") {
+    resetRawParametersBaseline(player);
+    for (const item of exprCurves.value) {
+      const bounds = runtimeParamBounds(item.id);
+      let nextVal = item.value;
+      if (item.blend === "Add") nextVal = bounds.defaultValue + item.value;
+      else if (item.blend === "Multiply") nextVal = bounds.defaultValue * item.value;
+      player.setParameterRaw(item.id, Math.min(bounds.max, Math.max(bounds.min, nextVal)));
+    }
+    return;
+  }
+  if (editorMode.value === "emotion") {
+    resetRawParametersBaseline(player);
+    if (!actingProfileCache && modelId.value) {
+      actingProfileCache = buildActingProfile(modelId.value, player);
+    }
+    if (actingProfileCache) {
+      for (const [ch, val] of Object.entries(emotionChannels.value)) {
+        if (typeof val !== "number" || !Number.isFinite(val)) continue;
+        const binding = actingProfileCache.bindings[ch as ActingChannel];
+        if (!binding) continue;
+        player.setParameterRaw(binding.parameterId, denormalize(binding, val));
+      }
+    }
+    return;
+  }
   for (const curve of curves.value) {
     player.setParameterRaw(curve.id, valueAt(curve, playhead.value));
   }
@@ -615,8 +955,13 @@ async function loadEditor(modelKey: string): Promise<void> {
   modelId.value = modelKey;
   curves.value = [];
   selectedId.value = "";
+  exprCurves.value = [];
+  selectedExprId.value = "";
   params.value = [];
+  allParams.value = [];
+  expressionParams.value = [];
   motions.value = [];
+  expressions.value = [];
   aiVisible.value = false;
   aiBusy.value = false;
   aiMessages.value = [];
@@ -628,11 +973,16 @@ async function loadEditor(modelKey: string): Promise<void> {
     const data = await api.readMotionEditorModel(modelKey);
     params.value = collectEditableParams(data.cdi);
     allParams.value = collectAllParams(data.cdi);
+    expressionParams.value = [...allParams.value];
     motions.value = data.motions;
+    expressions.value =
+      data.expressions ??
+      info.expressions.map((rel) => ({ name: stemOf(rel), rel }));
     captureSettings.value = loadCaptureSettings(modelKey, allParams.value.map((param) => param.id));
   } catch (loadError) {
     error.value = String(loadError);
   }
+  actingProfileCache = null;
   await loadPreview(info);
 }
 
@@ -715,6 +1065,14 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
     // 保留模型自身的 draw order，并启用遮罩缓冲，避免五官、头发和尾巴越层。
     live2d.enableHighPrecisionMask(next);
     live2d.preserveHiDpiBacking(next);
+    resetHotkeyFn = live2d.resetHotkeyParams;
+    live2d.resetHotkeyParams(next);
+    actingProfileCache = buildActingProfile(info.id, next);
+    const runtimeParams = (next as unknown as {
+      parameters?: { ids?: ArrayLike<string>; keyCounts?: ArrayLike<number> };
+    }).parameters;
+    params.value = filterBoundEditableParams(params.value, runtimeParams);
+    expressionParams.value = filterBoundEditableParams(allParams.value, runtimeParams);
     // 上游 updateCamera 会在旧矩阵上重复缩放/平移；手动逐帧预览必须先从单位矩阵算起，
     // 否则每次 applyPreview 都会让角色持续漂移，最终飞出画布，看起来像“人物不动了”。
     const baseCameraUpdate = next.updateCamera.bind(next);
@@ -736,10 +1094,13 @@ async function loadPreview(info: Live2dModelInfo): Promise<void> {
     // 首帧先完整绘制并居中，再限制后续手动预览帧率，避免高刷屏反复全量重绘。
     fitPreview();
     live2d.limitFrameRate(next, 30);
+    previewReadyTick.value += 1;
     previewResizeObserver = new ResizeObserver(() => {
+      if (mount.clientWidth <= 0 || mount.clientHeight <= 0) return;
       fitPreview();
       // 尺寸变化必须立即得到新帧，不能被限帧窗口吞掉。
       live2d.renderNow(next);
+      previewReadyTick.value += 1;
     });
     previewResizeObserver.observe(mount);
     previewVisibilityObserver = new IntersectionObserver(([entry]) => {
@@ -759,6 +1120,7 @@ function destroyPreview(): void {
   previewVisibilityObserver?.disconnect();
   previewVisibilityObserver = null;
   previewVisible.value = false;
+  actingProfileCache = null;
   player?.destroy();
   player = null;
   const mount = modelHost.value;
@@ -768,7 +1130,8 @@ function destroyPreview(): void {
 async function importMotion(name: string): Promise<void> {
   const info = modelInfo.value;
   if (!info || !state.value) return;
-  const url = modelFileUrl(state.value, info, `Animation/${name}.motion3.json`);
+  const rawUrl = modelFileUrl(state.value, info, `Animation/${name}.motion3.json`);
+  const url = `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}v=${Date.now()}`;
   try {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -793,8 +1156,9 @@ async function importMotion(name: string): Promise<void> {
     actionName.value = name;
     selectedId.value = curves.value[0]?.id ?? "";
     selection.value = [];
-    // 动作载入会触发参数提交；同步重建零位，避免预览沿用上一次的偏移画面。
+    // 动作载入会触发参数提交；同步重建零位并自动播放，避免载入后停在第 0 帧看起来像“不动”。
     fitPreview();
+    playPresetFromStart();
     ElMessage.success(`已载入动作 ${name}（${curves.value.length} 条曲线）`);
   } catch (importError) {
     ElMessage.error(`载入动作失败：${String(importError)}`);
@@ -842,6 +1206,10 @@ async function exportMotion(): Promise<void> {
     state.value = (await loadLive2dState(true)) ?? state.value;
     const data = await api.readMotionEditorModel(modelId.value);
     motions.value = data.motions;
+    const rel =
+      modelInfo.value?.motions.find((item) => stemOf(item) === name) ??
+      `Animation/${name}.motion3.json`;
+    await emit("avatar-motion-updated", { modelId: modelId.value, name, rel });
     ElMessage.success(`已导出 ${path}，动作列表已刷新`);
   } catch (exportError) {
     ElMessage.error(`导出失败：${String(exportError)}`);
@@ -962,11 +1330,41 @@ async function importMappingTemplate(event: Event): Promise<void> {
   }
 }
 
+function captureLive2dCanvas(): { canvas: HTMLCanvasElement; width: number; height: number } | null {
+  const mount = modelHost.value;
+  const canvas = mount?.querySelector<HTMLCanvasElement>("canvas.motion-canvas");
+  if (!canvas || !player) return null;
+  if (canvas.width < 480 || canvas.height < 480) {
+    const w = 900;
+    const h = 1200;
+    canvas.width = w;
+    canvas.height = h;
+    player.resize();
+    player.scale = Math.min(1, ((w / h) * 0.98) / previewAspect);
+    player.x = w / 2;
+    player.y = 0;
+    renderPreviewNow();
+    player.centerModel();
+  }
+  renderPreviewNow();
+  return { canvas, width: canvas.width, height: canvas.height };
+}
+
+async function onDancesChanged(): Promise<void> {
+  state.value = (await loadLive2dState(true)) ?? state.value;
+  await emit("avatar-dances-updated", { modelId: modelId.value });
+}
+
 onMounted(async () => {
   try {
     state.value = await api.getLive2dState();
     if (state.value.models.length) {
-      await loadEditor(state.value.currentModelId || state.value.models[0].id);
+      const targetId =
+        props.preferredModelId &&
+        state.value.models.some((item) => item.id === props.preferredModelId)
+          ? props.preferredModelId
+          : state.value.currentModelId || state.value.models[0].id;
+      await loadEditor(targetId);
     }
   } catch (loadError) {
     error.value = String(loadError);
@@ -982,53 +1380,221 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel motion-editor">
     <div class="panel-header">
-      <div class="panel-title">动作编排</div>
+      <div class="editor-head-left">
+        <div class="panel-title">动作编排</div>
+        <div class="editor-mode-tabs">
+          <button
+            type="button"
+            class="editor-mode-btn"
+            :class="{ active: editorMode === 'expression' }"
+            @click="switchEditorMode('expression')"
+          >
+            表情
+          </button>
+          <button
+            type="button"
+            class="editor-mode-btn"
+            :class="{ active: editorMode === 'emotion' }"
+            @click="switchEditorMode('emotion')"
+          >
+            情绪
+          </button>
+          <button
+            type="button"
+            class="editor-mode-btn"
+            :class="{ active: editorMode === 'motion' }"
+            @click="switchEditorMode('motion')"
+          >
+            动作
+          </button>
+          <button
+            type="button"
+            class="editor-mode-btn"
+            :class="{ active: editorMode === 'dance' }"
+            @click="switchEditorMode('dance')"
+          >
+            舞蹈
+          </button>
+        </div>
+      </div>
       <div class="motion-toolbar">
         <el-select v-model="modelId" size="small" style="width: 160px" @change="loadEditor">
           <el-option v-for="item in state?.models ?? []" :key="item.id" :label="item.name" :value="item.id" />
         </el-select>
-        <el-select
-          v-if="motions.length"
-          placeholder="载入现有动作"
-          size="small"
-          style="width: 150px"
-          @change="importMotion"
-        >
-          <el-option v-for="name in motions" :key="name" :label="name" :value="name" />
-        </el-select>
-        <el-input v-model="actionName" size="small" style="width: 140px" placeholder="动作名" />
-        <el-input-number v-model="duration" :min="0.2" :max="60" :step="0.5" size="small" controls-position="right" style="width: 110px" />
-        <span class="motion-unit">秒</span>
-        <el-select v-model="interpolation" size="small" style="width: 96px">
-          <el-option label="平滑" value="bezier" />
-          <el-option label="线性" value="linear" />
-          <el-option label="阶跃" value="stepped" />
-        </el-select>
-        <el-switch v-model="loop" size="small" active-text="循环" />
-        <el-button size="small" title="新建空白草稿并恢复人物初始状态" @click="newMotion">＋ 新增动作</el-button>
-        <el-button size="small" type="danger" plain title="清除全部轨道和关键帧，恢复人物初始状态" @click="clearMotion">清除</el-button>
-        <el-button type="primary" plain size="small" @click="openAiMotion">✦ AI 创建动作</el-button>
-        <el-button size="small" :loading="captureBusy" @click="videoInput?.click()">
-          {{ captureBusy ? `识别中 ${Math.round(captureProgress * 100)}%` : "视频动捕" }}
-        </el-button>
-        <input ref="videoInput" type="file" accept="video/*" class="motion-file-input" @change="onVideoPicked" />
-        <el-button size="small" @click="mappingVisible = true">动捕映射</el-button>
-        <el-button type="primary" size="small" @click="exportMotion">导出动作</el-button>
+
+        <!-- 舞蹈工具栏 -->
+        <template v-if="editorMode === 'dance'">
+          <span class="motion-unit">支持导出绿幕底图与提示词，导入绿幕 MP4 / 透明 WebM 并自动脚底对齐</span>
+        </template>
+
+        <!-- 表情工具栏 -->
+        <template v-else-if="editorMode === 'expression'">
+          <el-select
+            v-if="expressions.length"
+            placeholder="载入现有表情"
+            size="small"
+            style="width: 150px"
+            @change="importExpression"
+          >
+            <el-option v-for="item in expressions" :key="item.rel" :label="item.name" :value="item.rel" />
+          </el-select>
+          <el-input v-model="exprName" size="small" style="width: 150px" placeholder="表情名" />
+          <el-button size="small" @click="newExpressionDraft">＋ 新增表情</el-button>
+          <el-button size="small" type="danger" plain @click="clearExpressionDraft">清除</el-button>
+          <el-button type="primary" size="small" @click="exportExpression">导出表情</el-button>
+        </template>
+
+        <!-- 情绪工具栏 -->
+        <template v-else-if="editorMode === 'emotion'">
+          <el-select
+            placeholder="载入现有情绪"
+            size="small"
+            style="width: 150px"
+            :model-value="emotionEditId || undefined"
+            @change="importEmotionPreset"
+          >
+            <el-option
+              v-for="item in emotionPresetOptions"
+              :key="item.value"
+              :label="item.overridden ? `${item.label}（已微调）` : item.custom ? `${item.label}（自定义）` : item.label"
+              :value="item.value"
+            />
+          </el-select>
+          <el-input v-model="emotionLabel" size="small" style="width: 140px" placeholder="情绪名称" />
+          <el-button size="small" @click="newEmotionDraft">＋ 新增情绪</el-button>
+          <el-button size="small" @click="resetEmotionValues">重置数值</el-button>
+          <el-button
+            v-if="emotionEditId && (customEmotions?.some((item) => item.id === emotionEditId) ?? false)"
+            size="small"
+            type="danger"
+            plain
+            @click="deleteOrRevertEmotion"
+          >
+            {{ emotionPresetOptions.find((item) => item.value === emotionEditId)?.custom ? "删除情绪" : "恢复默认" }}
+          </el-button>
+          <el-button type="primary" size="small" @click="saveEmotionPreset">保存情绪</el-button>
+        </template>
+
+        <!-- 动作工具栏 -->
+        <template v-else>
+          <el-select
+            v-if="motions.length"
+            placeholder="载入现有动作"
+            size="small"
+            style="width: 150px"
+            @change="importMotion"
+          >
+            <el-option v-for="name in motions" :key="name" :label="name" :value="name" />
+          </el-select>
+          <el-input v-model="actionName" size="small" style="width: 140px" placeholder="动作名" />
+          <el-input-number v-model="duration" :min="0.2" :max="60" :step="0.5" size="small" controls-position="right" style="width: 110px" />
+          <span class="motion-unit">秒</span>
+          <el-select v-model="interpolation" size="small" style="width: 96px">
+            <el-option label="平滑" value="bezier" />
+            <el-option label="线性" value="linear" />
+            <el-option label="阶跃" value="stepped" />
+          </el-select>
+          <el-switch v-model="loop" size="small" active-text="循环" />
+          <el-button size="small" title="新建空白草稿并恢复人物初始状态" @click="newMotion">＋ 新增动作</el-button>
+          <el-button size="small" type="danger" plain title="清除全部轨道和关键帧，恢复人物初始状态" @click="clearMotion">清除</el-button>
+          <el-button type="primary" plain size="small" @click="openAiMotion">✦ AI 创建动作</el-button>
+          <el-button size="small" :loading="captureBusy" @click="videoInput?.click()">
+            {{ captureBusy ? `识别中 ${Math.round(captureProgress * 100)}%` : "视频动捕" }}
+          </el-button>
+          <input ref="videoInput" type="file" accept="video/*" class="motion-file-input" @change="onVideoPicked" />
+          <el-button size="small" @click="mappingVisible = true">动捕映射</el-button>
+          <el-button type="primary" size="small" @click="exportMotion">导出动作</el-button>
+        </template>
       </div>
     </div>
-    <div class="motion-body">
+    <DanceStudio
+      v-if="editorMode === 'dance'"
+      :state="state"
+      :model="modelInfo ?? null"
+      :expressions="expressions"
+      :preview-ready-tick="previewReadyTick"
+      :capture-live2d-canvas="captureLive2dCanvas"
+      @dances-changed="onDancesChanged"
+    />
+    <div
+      v-show="editorMode !== 'dance'"
+      class="motion-body"
+      :class="{ 'is-emotion-mode': editorMode === 'emotion' }"
+    >
       <ParameterPalette
-        :params="params"
-        :active-ids="curves.map((curve) => curve.id)"
+        v-if="editorMode !== 'emotion'"
+        :params="editorMode === 'expression' ? expressionParams : params"
+        :active-ids="editorMode === 'expression' ? exprCurves.map((item) => item.id) : curves.map((curve) => curve.id)"
         @select="addCurve"
       />
+      <aside v-else class="motion-params emotion-channel-panel">
+        <div class="motion-guide">
+          <div class="motion-guide-title"><span>情绪调参</span><span class="motion-guide-badge">实时同步</span></div>
+          <p>拖动下方微表情与姿态通道即可在右侧实时看效果。保存后会同步到「AI 拟人驱动 → 情绪」，并作为 AI 说话/互动基线。</p>
+        </div>
+        <div class="emotion-channel-list">
+          <div v-for="field in EMOTION_CHANNEL_FIELDS" :key="field.channel" class="emotion-channel-row">
+            <div class="emotion-channel-head">
+              <span>{{ field.label }}</span>
+              <span class="emotion-channel-val">{{ (emotionChannels[field.channel] ?? 0).toFixed(2) }}</span>
+            </div>
+            <el-slider
+              :model-value="emotionChannels[field.channel] ?? 0"
+              :min="-1"
+              :max="1"
+              :step="0.05"
+              size="small"
+              @update:model-value="updateEmotionChannel(field.channel, Number($event))"
+            />
+          </div>
+        </div>
+      </aside>
       <div class="motion-stage">
         <div ref="modelHost" class="motion-canvas-host"></div>
-        <canvas v-show="capturePreview" ref="captureCanvas" class="motion-capture-preview"></canvas>
+        <canvas v-show="capturePreview && editorMode === 'motion'" ref="captureCanvas" class="motion-capture-preview"></canvas>
         <p v-if="error" class="motion-error">{{ error }}</p>
       </div>
     </div>
-    <div class="motion-timeline">
+    <div v-if="editorMode === 'expression'" class="motion-timeline">
+      <div class="motion-tracks">
+        <div v-for="item in exprCurves" :key="item.id" class="expr-param-row">
+          <button
+            class="motion-track-name"
+            :class="{ active: selectedExprId === item.id }"
+            @click="selectedExprId = item.id"
+          >
+            {{ paramDisplayName(item.id) }}
+            <i class="motion-track-del" @click.stop="removeExpressionParam(item.id)">×</i>
+          </button>
+          <el-select v-model="item.blend" size="small" style="width: 100px">
+            <el-option label="叠加 Add" value="Add" />
+            <el-option label="覆盖 Overwrite" value="Overwrite" />
+            <el-option label="正片叠底 Multiply" value="Multiply" />
+          </el-select>
+          <el-slider
+            v-model="item.value"
+            :min="runtimeParamBounds(item.id).min"
+            :max="runtimeParamBounds(item.id).max"
+            :step="Math.abs(runtimeParamBounds(item.id).max - runtimeParamBounds(item.id).min) > 5 ? 0.5 : 0.05"
+            size="small"
+            class="expr-param-slider"
+          />
+          <el-input-number
+            v-model="item.value"
+            :min="runtimeParamBounds(item.id).min"
+            :max="runtimeParamBounds(item.id).max"
+            :step="0.1"
+            size="small"
+            controls-position="right"
+            style="width: 104px"
+          />
+        </div>
+        <p v-if="!exprCurves.length" class="motion-empty motion-empty-wide">
+          点击左侧面部/挂件参数即可加入当前表情；也可以在上方载入已有 .exp3.json 修改后导出
+        </p>
+      </div>
+    </div>
+    <div v-else-if="editorMode === 'motion'" class="motion-timeline">
       <div class="motion-transport">
         <el-button size="small" @click="togglePlay">{{ playing ? "暂停" : "播放" }}</el-button>
         <span class="motion-time">{{ (playhead * duration).toFixed(2) }}s / {{ duration.toFixed(2) }}s</span>
@@ -1151,6 +1717,104 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.editor-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.editor-mode-tabs {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  background: #f1f3fa;
+  border: 1px solid #e4e8f4;
+}
+.editor-mode-btn {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #6b7690;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+.editor-mode-btn.active {
+  background: #fff;
+  color: #5f74d8;
+  box-shadow: 0 1px 4px rgba(60, 74, 130, 0.12);
+}
+.motion-body.is-emotion-mode {
+  grid-template-columns: 300px minmax(0, 1fr);
+}
+.emotion-channel-panel {
+  min-height: 0;
+}
+.emotion-channel-list {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  border: 1px solid #eef1f7;
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.emotion-channel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.emotion-channel-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #38425a;
+}
+.emotion-channel-val {
+  color: #6b7690;
+  font-variant-numeric: tabular-nums;
+}
+.expr-param-row {
+  display: grid;
+  grid-template-columns: 170px 104px minmax(0, 1fr) 108px;
+  gap: 10px;
+  align-items: center;
+}
+.expr-param-slider {
+  padding: 0 6px;
+}
+.motion-guide {
+  padding: 10px 11px;
+  border: 1px solid #e2defc;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #f8f6ff, #f3f7ff);
+}
+.motion-guide-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #5145a8;
+  font-size: 12px;
+  font-weight: 700;
+}
+.motion-guide-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e9e4ff;
+  color: #7468b7;
+  font-size: 10px;
+  font-weight: 500;
+}
+.motion-guide p {
+  margin: 6px 0 0;
+  color: #65708a;
+  font-size: 11px;
+  line-height: 1.55;
 }
 .motion-file-input {
   display: none;

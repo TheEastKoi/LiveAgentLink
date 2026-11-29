@@ -37,6 +37,8 @@ export interface LyricLine {
   text: string;
 }
 
+const activeOutputBlockReasons = new Set<string>();
+
 export const api = {
   listRules: () => invoke<TriggerRule[]>("list_rules"),
   saveRule: (rule: TriggerRule) => invoke<TriggerRule>("save_rule", { rule }),
@@ -98,12 +100,40 @@ export const api = {
       performanceChoice: params.performanceChoice ?? null,
       performance: params.performance ?? null,
     }),
-  /** 前端加载皮套模型后上报动作/表情清单（AI 表演白名单校验依据） */
-  reportAvatarCatalog: (modelId: string, motions: string[], expressions: string[]) =>
-    invoke<void>("report_avatar_catalog", { modelId, motions, expressions }),
-  /** 保存某皮肤的「允许 AI 使用」表演清单（空数组 = 全部允许） */
-  saveAiPerformanceAllow: (modelId: string, motions: string[], expressions: string[]) =>
-    invoke<void>("save_ai_performance_allow", { modelId, motions, expressions }),
+  /** 前端加载皮套模型后上报动作/表情/情绪/语义动作/视频舞蹈清单（AI 表演白名单校验依据） */
+  reportAvatarCatalog: (
+    modelId: string,
+    motions: string[],
+    expressions: string[],
+    emotions?: { id: string; label: string }[],
+    gestures?: string[],
+    dances?: string[],
+  ) =>
+    invoke<void>("report_avatar_catalog", {
+      modelId,
+      motions,
+      expressions,
+      emotions,
+      gestures,
+      dances,
+    }),
+  /** 保存某皮肤的「允许 AI 使用」表演清单 */
+  saveAiPerformanceAllow: (
+    modelId: string,
+    motions: string[],
+    expressions: string[],
+    emotions?: string[],
+    gestures?: string[],
+    dances?: string[],
+  ) =>
+    invoke<void>("save_ai_performance_allow", {
+      modelId,
+      motions,
+      expressions,
+      emotions,
+      gestures,
+      dances,
+    }),
   /** 读取某皮肤的允许清单（未配置 = 全部允许） */
   getAiPerformanceAllow: (modelId: string) =>
     invoke<AiPerformanceAllow>("get_ai_performance_allow", { modelId }),
@@ -118,9 +148,19 @@ export const api = {
   /** 输出回执：started/ok/failed/skipped，按 taskId 归属 */
   ackReplyOutput: (taskId: string, output: OutputKind, ackState: OutputStatus, detail?: string) =>
     invoke<void>("ack_reply_output", { taskId, output, ackState, detail: detail ?? null }),
-  /** 前端同步输出阻塞状态（如演唱中） */
-  setInteractionOutputBlocked: (blocked: boolean, reason?: string) =>
-    invoke<void>("set_interaction_output_blocked", { blocked, reason: reason ?? null }),
+  /** 前端同步输出阻塞状态（如演唱中/舞蹈中，按 reason 计数防止互相误解锁） */
+  setInteractionOutputBlocked: (blocked: boolean, reason?: string) => {
+    const key = reason?.trim() || "default";
+    if (blocked) {
+      activeOutputBlockReasons.add(key);
+    } else {
+      activeOutputBlockReasons.delete(key);
+    }
+    return invoke<void>("set_interaction_output_blocked", {
+      blocked: activeOutputBlockReasons.size > 0,
+      reason: reason ?? null,
+    });
+  },
   /** 系统/旧规则引擎的观众输出入队（App.vue 旧规则 TTS） */
   enqueueSystemMessage: (text: string, withPublic?: boolean) =>
     invoke<AssistantDispatch>("enqueue_system_message", { text, withPublic: withPublic ?? null }),
@@ -168,9 +208,13 @@ export const api = {
     invoke<Record<string, string>>("get_acting_bindings", { modelId }),
   saveActingBindings: (modelId: string, bindings: Record<string, string>) =>
     invoke<void>("save_acting_bindings", { modelId, bindings }),
-  /** 动作编排：读取皮肤的 cdi3 参数表与已有动作名 */
+  /** 动作编排：读取皮肤的 cdi3 参数表、已有动作名和已有表情列表 */
   readMotionEditorModel: (modelId: string) =>
-    invoke<{ cdi: unknown; motions: string[] }>("read_motion_editor_model", { modelId }),
+    invoke<{
+      cdi: unknown;
+      motions: string[];
+      expressions?: Array<{ name: string; rel: string }>;
+    }>("read_motion_editor_model", { modelId }),
   /** AI 动作设计：仅返回动作 JSON 文本，由前端白名单校验后才替换编辑草稿 */
   generateMotionAi: (params: {
     prompt: string;
@@ -181,6 +225,23 @@ export const api = {
   /** 动作编排：把 motion3 JSON 写入皮肤 Animation 目录，返回相对路径 */
   saveMotion3: (modelId: string, name: string, json: string) =>
     invoke<string>("save_motion3", { modelId, name, json }),
+  /** 动作编排：把 exp3 JSON 写入皮肤表情目录（Exp3/Expression），返回相对路径 */
+  saveExp3: (modelId: string, name: string, json: string) =>
+    invoke<string>("save_exp3", { modelId, name, json }),
+  /** 舞蹈编排：选择本地舞蹈视频文件 */
+  pickDanceVideo: () => invoke<string | null>("pick_dance_video"),
+  /** 舞蹈编排：将所选视频复制到皮肤 Dances 目录，返回相对路径 */
+  importDanceVideo: (modelId: string, sourcePath: string, danceId: string) =>
+    invoke<string>("import_dance_video", { modelId, sourcePath, danceId }),
+  /** 舞蹈编排：保存皮肤的 Dances/dances.json 清单 */
+  saveModelDances: (modelId: string, dances: unknown[]) =>
+    invoke<void>("save_model_dances", { modelId, dances }),
+  /** 舞蹈编排：删除皮肤 Dances 目录内的视频文件 */
+  deleteDanceVideo: (modelId: string, videoRel: string) =>
+    invoke<void>("delete_dance_video", { modelId, videoRel }),
+  /** 舞蹈编排：导出标准绿幕舞蹈底图 PNG */
+  saveDanceReferencePng: (fileName: string, pngBase64: string) =>
+    invoke<string | null>("save_dance_reference_png", { fileName, pngBase64 }),
   saveLive2dState: (currentModelId: string, linkage: unknown) =>
     invoke<void>("save_live2d_state", { currentModelId, linkage }),
   setLive2dRoot: (path: string) =>

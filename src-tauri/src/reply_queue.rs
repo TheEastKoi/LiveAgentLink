@@ -192,6 +192,8 @@ pub struct Performance {
     pub emotion: String,
     pub expression: Option<String>,
     pub motion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dance: Option<String>,
     /// 0.0 ~ 1.0，越界由协调器在阶段二校验时收敛。
     pub intensity: f64,
     /// 阶段二：AI 语义表演计划（gaze/gesture/beats）。
@@ -199,10 +201,11 @@ pub struct Performance {
 }
 
 impl Performance {
-    /// 没有任何可执行的表情/动作/语义表演。
+    /// 没有任何可执行的表情/动作/舞蹈/语义表演。
     pub fn is_empty(&self) -> bool {
         self.expression.as_deref().is_none_or(str::is_empty)
             && self.motion.as_deref().is_none_or(str::is_empty)
+            && self.dance.as_deref().is_none_or(str::is_empty)
             && self.acting.is_none()
     }
 }

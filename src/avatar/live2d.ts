@@ -1,9 +1,19 @@
 import { Live2DCubismModel } from "live2d-renderer";
+import { CubismFramework } from "live2d-renderer/build/framework/src/live2dcubismframework";
 import { CubismModelSettingJson } from "live2d-renderer/build/framework/src/cubismmodelsettingjson";
-import type { Live2DBuffers, Live2DModelOptions } from "live2d-renderer/build/renderer/types";
+import { CubismMoc } from "live2d-renderer/build/framework/src/model/cubismmoc";
+import { ACubismMotion } from "live2d-renderer/build/framework/src/motion/acubismmotion";
+import type { CubismCDI3Json, Live2DBuffers, Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import type { Live2dModelInfo, Live2dUiState } from "../types";
 import { modelFileUrl, stemOf } from "./link";
+
+/**
+ * Cubism 5 Core WASM 线性内存预分配字节数（128 MB → Core 内部预留 256 MB 线性堆）。
+ * 同个 WebView 同时挂载舞台预览和动作编排两个 16MB 级模型、以及换肤/重载模型时，
+ * 避免 WASM 运行时触发 memory.grow() 导致已存在模型的 TypedArray 视图集体 detach、人物彻底卡死。
+ */
+export const CUBISM_INITIAL_MEMORY_BYTES = 128 * 1024 * 1024;
 
 /**
  * 模型加载清单：
@@ -32,10 +42,13 @@ export async function prepareModelSource(
   const settings = (await response.json()) as Record<string, unknown> & {
     FileReferences?: Record<string, unknown>;
   };
-  // VTube Studio 模型的动作/表情不写在 model3.json 里，这里按目录扫描结果注入
+  // VTube Studio 模型的动作/表情不写在 model3.json 里，这里按目录扫描结果注入；
+  // 显式置 FadeInTime/FadeOutTime 为 0，避免 Cubism 1.0s 默认淡入淡出让短动作混合出半透明重影。
   const refs = (settings.FileReferences = settings.FileReferences ?? {});
-  const motions: Record<string, { File: string }[]> = {};
-  for (const rel of info.motions) motions[stemOf(rel)] = [{ File: rel }];
+  const motions: Record<string, { File: string; FadeInTime: number; FadeOutTime: number }[]> = {};
+  for (const rel of info.motions) {
+    motions[stemOf(rel)] = [{ File: rel, FadeInTime: 0, FadeOutTime: 0 }];
+  }
   refs.Motions = motions;
   refs.Expressions = info.expressions.map((rel) => ({ Name: stemOf(rel), File: rel }));
   return { settings, fileUrl };
@@ -58,9 +71,137 @@ export class AvatarLive2DModel extends Live2DCubismModel {
     const upstreamDestroy = this.destroy.bind(this);
     this.destroy = (destroyCubism = false) => {
       this.setAnimationActive(false);
-      upstreamDestroy(destroyCubism);
+      try {
+        upstreamDestroy(destroyCubism);
+      } catch {
+        // 模型未完成加载时上游 model.release() 可能抛错
+      }
+      // 上游 destroy 只 release model 不释放 _moc 也不删 renderer，反复换肤会泄漏 16MB+ WASM 堆
+      const internal = this as unknown as {
+        _moc?: CubismMoc | null;
+        deleteRenderer?: () => void;
+      };
+      if (internal._moc) {
+        try {
+          CubismMoc.delete(internal._moc);
+        } catch {
+          // 忽略已释放的 moc 句柄
+        }
+        internal._moc = null;
+      }
+      try {
+        internal.deleteRenderer?.();
+      } catch {
+        // 忽略上下文已丢失时的 renderer 清理异常
+      }
     };
   }
+
+  public loadFramework = async (): Promise<void> => {
+    CubismFramework.startUp({ logFunction: (msg: string) => console.log(msg), loggingLevel: 5 });
+    CubismFramework.initialize(CUBISM_INITIAL_MEMORY_BYTES);
+  };
+
+  /**
+   * 运行期热更新或新增单个动作文件，避免导出/保存动作时整套销毁重建 16MB 模型。
+   */
+  public upsertMotion = async (group: string, rel: string): Promise<boolean> => {
+    if (!this.buffers || !group || !rel) return false;
+    const rawUrl = this.source.fileUrl(rel);
+    const cacheBustedUrl = `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}v=${Date.now()}`;
+    const response = await fetch(cacheBustedUrl);
+    if (!response.ok) return false;
+    const buffer = await response.arrayBuffer();
+
+    const groups = this.buffers.motionGroups;
+    const existing = groups.find((entry) => entry.group === group);
+    if (existing) {
+      existing.motionData = { motionBuffers: [buffer], wavBuffer: existing.motionData.wavBuffer ?? null };
+    } else {
+      groups.push({ group, motionData: { motionBuffers: [buffer], wavBuffer: null } });
+    }
+    const motionId = `${group}_0`;
+    if (!this.motionIds.includes(motionId)) {
+      this.motionIds.push(motionId);
+    }
+
+    const prefix = `${group}_`;
+    const cachedMotions = (
+      this.motions as unknown as { _keyValues?: Array<{ first: string; second: ACubismMotion | null }> }
+    )._keyValues;
+    if (Array.isArray(cachedMotions)) {
+      const motionsMap = this.motions as unknown as {
+        setValue: (key: string, val: ACubismMotion | null) => void;
+      };
+      for (const entry of cachedMotions) {
+        if (entry.first.startsWith(prefix) && entry.second !== null) {
+          ACubismMotion.delete(entry.second);
+          motionsMap.setValue(entry.first, null);
+        }
+      }
+    }
+
+    const settings = this.source.settings as Record<string, unknown> & {
+      FileReferences?: { Motions?: Record<string, { File: string; FadeInTime: number; FadeOutTime: number }[]> };
+    };
+    const refs = (settings.FileReferences = settings.FileReferences ?? {});
+    const motionsMap = (refs.Motions = refs.Motions ?? {});
+    motionsMap[group] = [{ File: rel, FadeInTime: 0, FadeOutTime: 0 }];
+    const settingsBytes = new TextEncoder().encode(JSON.stringify(settings));
+    const settingsBuffer = settingsBytes.buffer.slice(
+      settingsBytes.byteOffset,
+      settingsBytes.byteOffset + settingsBytes.byteLength,
+    ) as ArrayBuffer;
+    this.settings = new CubismModelSettingJson(settingsBuffer, settingsBuffer.byteLength);
+    return true;
+  };
+
+  /**
+   * 运行期热更新或新增单个表情文件（.exp3.json），无需销毁重建整套模型。
+   */
+  public upsertExpression = async (name: string, rel: string): Promise<boolean> => {
+    if (!this.buffers || !name || !rel) return false;
+    const rawUrl = this.source.fileUrl(rel);
+    const cacheBustedUrl = `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}v=${Date.now()}`;
+    const response = await fetch(cacheBustedUrl);
+    if (!response.ok) return false;
+    const buffer = await response.arrayBuffer();
+    const motion = this.loadExpression(buffer, buffer.byteLength, name);
+    if (!motion) return false;
+
+    const existingMotion = this.expressions.getValue(name) as ACubismMotion | null;
+    if (existingMotion !== null && existingMotion !== undefined) {
+      ACubismMotion.delete(existingMotion);
+    }
+    this.expressions.setValue(name, motion);
+
+    const existingIdx = this.expressionIds.indexOf(name);
+    if (existingIdx >= 0) {
+      this.buffers.expressionBuffers[existingIdx] = buffer;
+    } else {
+      this.expressionIds.push(name);
+      this.buffers.expressionBuffers.push(buffer);
+    }
+
+    const settings = this.source.settings as Record<string, unknown> & {
+      FileReferences?: { Expressions?: { Name: string; File: string }[] };
+    };
+    const refs = (settings.FileReferences = settings.FileReferences ?? {});
+    const exprs = (refs.Expressions = refs.Expressions ?? []);
+    const item = exprs.find((entry) => entry.Name === name);
+    if (item) {
+      item.File = rel;
+    } else {
+      exprs.push({ Name: name, File: rel });
+    }
+    const settingsBytes = new TextEncoder().encode(JSON.stringify(settings));
+    const settingsBuffer = settingsBytes.buffer.slice(
+      settingsBytes.byteOffset,
+      settingsBytes.byteOffset + settingsBytes.byteLength,
+    ) as ArrayBuffer;
+    this.settings = new CubismModelSettingJson(settingsBuffer, settingsBuffer.byteLength);
+    return true;
+  };
 
   /**
    * 上游循环只检查一次 autoAnimate，已注册的 RAF 在后台仍会一直运行；
@@ -177,6 +318,20 @@ export class AvatarLive2DModel extends Live2DCubismModel {
         throw new Error(`模型贴图 ${rel} 读取失败（HTTP ${response.status}）`);
       }
       textureImages.push(await decodeTextureImage(await response.blob(), rel, this.source.textureMaxDimension));
+    }
+
+    // 加载 cdi3.json 显示信息（loadBuffers 被整段覆写后，上游 zip 分支里的 displayInfo 读取未执行）
+    const refs = (settings as { FileReferences?: { DisplayInfo?: unknown } }).FileReferences;
+    const displayInfoRel = typeof refs?.DisplayInfo === "string" ? refs.DisplayInfo : "";
+    if (displayInfoRel) {
+      try {
+        const res = await fetch(fileUrl(displayInfoRel));
+        if (res.ok) {
+          this.displayInfo = (await res.json()) as CubismCDI3Json;
+        }
+      } catch {
+        // 缺失或非法 cdi3.json 时退回 Part ID，不影响模型加载
+      }
     }
 
     this.buffers = {
@@ -347,5 +502,213 @@ export function preserveHiDpiBacking(model: AvatarLive2DModel): void {
     } else {
       original();
     }
+  };
+}
+
+/**
+ * 解析 physics3.json 中单输入→单输出的代理物理通道（例如 VTube 模型常见的 AngleX -> ParamAngleX）。
+ * 当动作曲线直接写到输出端（ParamAngleX）时，physics.evaluate() 若从零值 AngleX 演算会把动作盖回 0。
+ */
+export function parseSingleInputPhysicsProxies(
+  physicsBuffer: ArrayBuffer | null | undefined,
+): Map<string, string> {
+  const proxies = new Map<string, string>();
+  if (!physicsBuffer || physicsBuffer.byteLength === 0) return proxies;
+  try {
+    const json = JSON.parse(new TextDecoder().decode(physicsBuffer)) as {
+      PhysicsSettings?: Array<{
+        Input?: Array<{ Source?: { Id?: string } }>;
+        Output?: Array<{ Destination?: { Id?: string } }>;
+      }>;
+    };
+    for (const setting of json.PhysicsSettings ?? []) {
+      if (setting.Input?.length !== 1 || setting.Output?.length !== 1) continue;
+      const srcId = setting.Input[0]?.Source?.Id;
+      const destId = setting.Output[0]?.Destination?.Id;
+      if (srcId && destId && srcId !== destId) {
+        proxies.set(destId, srcId);
+      }
+    }
+  } catch {
+    // 非法物理 JSON 时静默退回空表，不阻塞渲染
+  }
+  return proxies;
+}
+
+/**
+ * 安装 Live2D 帧级保护钩子：
+ * 1. 若有正在播放的动作曲线，在 physics.evaluate() 前把主控值同步到单输入物理代理并记录快照，
+ *    physics.evaluate() 之后恢复被保护的参数，避免 VTube 物理把舞蹈/自定义动作直接盖零；
+ * 2. 在 physics/pose 之后、cubismModel.update() 之前注入 AI 拟人微表情与口型，保证表情与口型同样不被物理覆盖。
+ */
+export function installLive2dFrameHooks(
+  model: AvatarLive2DModel,
+  getProtectedParams: () => ReadonlySet<string>,
+  onBeforeModelUpdate: () => void,
+): void {
+  const runtime = model as unknown as {
+    physics?: { evaluate: (m: unknown, dt: number) => void } | null;
+    buffers?: { physicsBuffer?: ArrayBuffer | null } | null;
+    parameters?: {
+      ids: ArrayLike<string>;
+      values: Float32Array | number[];
+      defaultValues: Float32Array | number[];
+    };
+    model?: { update: () => void } | null;
+  };
+  if (runtime.physics) {
+    const proxySources = parseSingleInputPhysicsProxies(runtime.buffers?.physicsBuffer);
+    const basePhysicsEvaluate = runtime.physics.evaluate.bind(runtime.physics);
+    runtime.physics.evaluate = (cubismModel, deltaTimeSeconds) => {
+      const protectedIds = getProtectedParams();
+      const params = runtime.parameters;
+      if (protectedIds.size > 0 && params) {
+        const snapshot: Array<{ index: number; value: number }> = [];
+        for (const id of protectedIds) {
+          const idx = Array.prototype.indexOf.call(params.ids, id);
+          if (idx < 0) continue;
+          const val = params.values[idx];
+          snapshot.push({ index: idx, value: val });
+          const srcId = proxySources.get(id);
+          if (srcId && !protectedIds.has(srcId)) {
+            const srcIdx = Array.prototype.indexOf.call(params.ids, srcId);
+            if (srcIdx >= 0 && Math.abs(params.values[srcIdx] - params.defaultValues[srcIdx]) < 1e-4) {
+              params.values[srcIdx] = val;
+            }
+          }
+        }
+        basePhysicsEvaluate(cubismModel, deltaTimeSeconds);
+        for (const item of snapshot) {
+          params.values[item.index] = item.value;
+        }
+      } else {
+        basePhysicsEvaluate(cubismModel, deltaTimeSeconds);
+      }
+    };
+  }
+  if (runtime.model) {
+    const cubismModel = runtime.model;
+    const baseModelUpdate = cubismModel.update.bind(cubismModel);
+    cubismModel.update = () => {
+      onBeforeModelUpdate();
+      baseModelUpdate();
+    };
+  }
+}
+
+type RuntimeModelAccess = {
+  parameters?: {
+    ids?: ArrayLike<string>;
+    minimumValues?: ArrayLike<number>;
+    defaultValues?: ArrayLike<number>;
+    values?: Float32Array | number[];
+    count?: number;
+  };
+  model?: {
+    getModel?: () => { parameters?: RuntimeModelAccess["parameters"] };
+    setParameterValueByIndex?: (index: number, value: number) => void;
+    saveParameters?: () => void;
+    update?: () => void;
+  };
+  motionManager?: { stopAllMotions?: () => void };
+  expressionManager?: {
+    stopAllMotions?: () => void;
+    _expressionParameterValues?: { clear?: () => void };
+    _fadeWeights?: { clear?: () => void };
+  };
+  resetParameters?: () => void;
+  resetPartOpacities?: () => void;
+};
+
+/**
+ * 重置 VTube 热键挂件参数（黑脸/脸红/眼镜等 key* 参数默认关闭取 minimumValue）。
+ */
+export function resetHotkeyParams(model: AvatarLive2DModel): void {
+  const runtime = model as unknown as RuntimeModelAccess;
+  const params = runtime.parameters ?? runtime.model?.getModel?.()?.parameters;
+  if (!params?.ids) return;
+  const count = params.count ?? params.ids.length;
+  for (let i = 0; i < count; i += 1) {
+    const id = params.ids[i];
+    if (/^key\d*$/i.test(id)) {
+      model.setParameterRaw(id, params.minimumValues?.[i] ?? 0);
+    }
+  }
+}
+
+/**
+ * 将指定参数恢复到干净基线（key* 回到 minimumValue，其余回到 defaultValue）并写入快照。
+ */
+export function resetModelParametersToBaseline(
+  model: AvatarLive2DModel,
+  ids: Iterable<string>,
+): void {
+  const runtime = model as unknown as RuntimeModelAccess;
+  const params = runtime.parameters ?? runtime.model?.getModel?.()?.parameters;
+  if (!params?.ids) return;
+  for (const id of ids) {
+    const index = Array.prototype.indexOf.call(params.ids, id);
+    if (index < 0) continue;
+    const baseline = /^key\d*$/i.test(id)
+      ? (params.minimumValues?.[index] ?? 0)
+      : (params.defaultValues?.[index] ?? 0);
+    if (runtime.model?.setParameterValueByIndex) {
+      runtime.model.setParameterValueByIndex(index, baseline);
+    } else if (params.values) {
+      params.values[index] = baseline;
+    }
+  }
+  runtime.model?.saveParameters?.();
+}
+
+/**
+ * 一键初始化 Live2D 人物姿态与图层：停止所有动作与表情、恢复默认参数与部件透明度并关掉热键挂件。
+ */
+export function resetLive2dModelPose(model: AvatarLive2DModel): void {
+  const runtime = model as unknown as RuntimeModelAccess;
+  runtime.motionManager?.stopAllMotions?.();
+  runtime.expressionManager?.stopAllMotions?.();
+  runtime.expressionManager?._expressionParameterValues?.clear?.();
+  runtime.expressionManager?._fadeWeights?.clear?.();
+  runtime.resetParameters?.();
+  resetHotkeyParams(model);
+  runtime.resetPartOpacities?.();
+  runtime.model?.saveParameters?.();
+  runtime.model?.update?.();
+}
+
+const afterDrawHooks = new WeakMap<AvatarLive2DModel, Set<() => void>>();
+
+/**
+ * 订阅 Live2D 单帧渲染完成后的回调：在 webGLRenderer.draw() 结束、绘图缓冲仍保留本帧像素时同步触发，
+ * 避免独立 RAF 读到被清空的 WebGL 画布或滞后一帧。
+ */
+export function onAfterLive2dDraw(
+  model: AvatarLive2DModel,
+  callback: () => void,
+): () => void {
+  let listeners = afterDrawHooks.get(model);
+  if (!listeners) {
+    listeners = new Set();
+    afterDrawHooks.set(model, listeners);
+    const renderer = model.webGLRenderer as unknown as { draw?: () => void } | null;
+    if (renderer?.draw) {
+      const baseDraw = renderer.draw.bind(renderer);
+      const currentListeners = listeners;
+      renderer.draw = () => {
+        baseDraw();
+        for (const fn of currentListeners) {
+          try {
+            fn();
+          } catch {
+            // 单个后处理钩子异常不应中断 Live2D 主渲染循环
+          }
+        }
+      };
+    }
+  }
+  listeners.add(callback);
+  return () => {
+    listeners?.delete(callback);
   };
 }

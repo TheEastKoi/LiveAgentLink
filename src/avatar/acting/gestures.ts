@@ -45,50 +45,67 @@ function createGesture(
   let effectiveDuration = durationMs;
   switch (intent) {
     case "nod":
-      values.headPitch = -0.45 * s;
+      values.headPitch = -0.65 * s;
+      values.bodyRoll = 0.08 * s;
+      effectiveDuration = 950;
       break;
     case "doubleNod":
-      values.headPitch = -0.38 * s;
+      values.headPitch = -0.58 * s;
       wave = "double";
-      effectiveDuration = 1100;
+      effectiveDuration = 1250;
       break;
     case "shake":
-      values.headYaw = 0.55 * s;
+      values.headYaw = 0.72 * s;
+      values.bodyYaw = 0.18 * s;
       wave = "oscillate";
       break;
     case "tiltLeft":
-      values.headRoll = -0.4 * s;
+      values.headRoll = -0.62 * s;
+      values.bodyRoll = -0.22 * s;
+      values.headYaw = -0.14 * s;
+      effectiveDuration = 1100;
       break;
     case "tiltRight":
-      values.headRoll = 0.4 * s;
+      values.headRoll = 0.62 * s;
+      values.bodyRoll = 0.22 * s;
+      values.headYaw = 0.14 * s;
+      effectiveDuration = 1100;
       break;
     case "leanIn":
-      values.headPitch = 0.22 * s;
-      values.bodyYaw = 0.14 * s;
-      values.browY_L = 0.22 * s;
-      values.browY_R = 0.22 * s;
-      values.eyeOpenL = 0.12 * s;
-      values.eyeOpenR = 0.12 * s;
-      effectiveDuration = 1050;
+      values.headPitch = 0.36 * s;
+      values.bodyYaw = 0.26 * s;
+      values.bodyRoll = 0.18 * s;
+      values.browY_L = 0.38 * s;
+      values.browY_R = 0.38 * s;
+      values.eyeOpenL = 0.24 * s;
+      values.eyeOpenR = 0.24 * s;
+      effectiveDuration = 1150;
       break;
     case "excitedBounce":
-      values.headPitch = 0.26 * s;
-      values.bodyRoll = 0.2 * s;
-      values.browY_L = 0.25 * s;
-      values.browY_R = 0.25 * s;
+      values.headPitch = 0.42 * s;
+      values.headRoll = 0.28 * s;
+      values.bodyRoll = 0.36 * s;
+      values.browY_L = 0.45 * s;
+      values.browY_R = 0.45 * s;
       wave = "bounce";
-      effectiveDuration = 950;
+      effectiveDuration = 1050;
       break;
     case "lowerHead":
-      values.headPitch = -0.35 * s;
-      values.gazeY = -0.25 * s;
+      values.headPitch = -0.58 * s;
+      values.bodyRoll = 0.12 * s;
+      values.gazeY = -0.45 * s;
+      values.eyeOpenL = -0.25 * s;
+      values.eyeOpenR = -0.25 * s;
+      effectiveDuration = 1150;
       break;
     case "lookThinking":
-      values.gazeX = -0.35 * s;
-      values.gazeY = 0.15 * s;
-      values.headYaw = -0.2 * s;
-      values.browY_L = 0.1 * s;
+      values.gazeX = -0.55 * s;
+      values.gazeY = 0.3 * s;
+      values.headYaw = -0.35 * s;
+      values.headRoll = 0.28 * s;
+      values.browY_L = 0.25 * s;
       values.browY_R = 0.1 * s;
+      effectiveDuration = 1250;
       break;
     case "none":
     default:

@@ -114,6 +114,10 @@ pub trait InteractionIO: Send + Sync {
     fn tts_voice(&self) -> Option<String> {
         None
     }
+    /// 当前模型自定义情绪标识/显示名（除内置 EMOTIONS 外额外允许解析的情绪值）。
+    fn custom_emotions(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// 表演仲裁：相同动作/表情短冷却，避免复读式表演。
@@ -125,10 +129,11 @@ struct PerformanceArbiter {
     last_motion: Option<(String, i64)>,
     last_expression: Option<(String, i64)>,
     last_gesture: Option<(String, i64)>,
+    last_dance: Option<(String, i64)>,
 }
 
 impl PerformanceArbiter {
-    /// 冷却过滤：冷却期内的相同动作/表情/语义动作被剔除。
+    /// 冷却过滤：冷却期内的相同动作/表情/舞蹈/语义动作被剔除。
     fn filter(&self, performance: &Performance, now: i64) -> Performance {
         let motion = performance.motion.clone().filter(|name| {
             self.last_motion
@@ -137,6 +142,11 @@ impl PerformanceArbiter {
         });
         let expression = performance.expression.clone().filter(|name| {
             self.last_expression
+                .as_ref()
+                .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
+        });
+        let dance = performance.dance.clone().filter(|name| {
+            self.last_dance
                 .as_ref()
                 .is_none_or(|(last, at)| last != name || now - at >= PERFORMANCE_COOLDOWN_MS)
         });
@@ -153,6 +163,7 @@ impl PerformanceArbiter {
         Performance {
             motion,
             expression,
+            dance,
             acting,
             ..performance.clone()
         }
@@ -165,6 +176,9 @@ impl PerformanceArbiter {
         if let Some(name) = &performance.expression {
             self.last_expression = Some((name.clone(), now));
         }
+        if let Some(name) = &performance.dance {
+            self.last_dance = Some((name.clone(), now));
+        }
         if let Some(plan) = &performance.acting {
             if !plan.gesture.is_empty() && plan.gesture != "none" {
                 self.last_gesture = Some((plan.gesture.clone(), now));
@@ -173,11 +187,16 @@ impl PerformanceArbiter {
     }
 }
 
-/// 解析模型的原始输出。
+/// 解析模型的原始输出（支持自定义情绪扩展）。
 /// - 纯文本模式：正文即原文；
 /// - JSON 契约模式：解析 text/emotion/expression/motion/intensity；解析失败但正文可
 ///   靠提取时只保留正文（表演为空）；结构与容错规则见技术方案 4.1/9。
-pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOutput {
+pub fn parse_generation_with_emotions(
+    raw: &str,
+    tokens: u64,
+    json_mode: bool,
+    extra_emotions: &[String],
+) -> GenerationOutput {
     if !json_mode {
         return GenerationOutput {
             text: raw.to_owned(),
@@ -185,7 +204,7 @@ pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOu
             performance: None,
         };
     }
-    match parse_json_contract(raw) {
+    match parse_json_contract(raw, extra_emotions) {
         Some((text, performance)) => GenerationOutput {
             text,
             tokens,
@@ -197,6 +216,11 @@ pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOu
             performance: None,
         },
     }
+}
+
+/// 解析模型的原始输出。
+pub fn parse_generation(raw: &str, tokens: u64, json_mode: bool) -> GenerationOutput {
+    parse_generation_with_emotions(raw, tokens, json_mode, &[])
 }
 
 fn salvage_generation_text(raw: &str) -> Option<String> {
@@ -232,7 +256,7 @@ fn salvage_generation_text(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
+fn parse_json_contract(raw: &str, extra_emotions: &[String]) -> Option<(String, Performance)> {
     let trimmed = raw.trim();
     let body = trimmed
         .strip_prefix("```")
@@ -256,7 +280,9 @@ fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let emotion = if EMOTIONS.contains(&emotion.as_str()) {
+    let emotion = if EMOTIONS.contains(&emotion.as_str())
+        || extra_emotions.iter().any(|item| item == &emotion)
+    {
         emotion
     } else {
         "neutral".to_owned()
@@ -281,6 +307,7 @@ fn parse_json_contract(raw: &str) -> Option<(String, Performance)> {
             emotion,
             expression: name_of("expression"),
             motion: name_of("motion"),
+            dance: name_of("dance"),
             intensity,
             acting,
         },
@@ -607,7 +634,13 @@ impl Interaction {
                 let generated = self.generator.generate(&task, system, request.user).await;
                 match generated {
                     Ok(raw) => {
-                        let mut output = parse_generation(&raw.text, raw.tokens, request.json);
+                        let extra_emotions = self.io.custom_emotions();
+                        let mut output = parse_generation_with_emotions(
+                            &raw.text,
+                            raw.tokens,
+                            request.json,
+                            &extra_emotions,
+                        );
                         if request.performance_only {
                             // 主播「AI 仅匹配表演」：正文保持入队原文，AI 无权修改
                             output.text = task.text.clone().unwrap_or_default();
@@ -1361,6 +1394,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_generation_with_emotions_accepts_custom_ids_and_rejects_unknown() {
+        let extra = vec!["custom-sajiao".to_owned()];
+        let out = parse_generation_with_emotions(
+            r#"{"text":"好嘛","emotion":"custom-sajiao","expression":"","motion":"","intensity":0.7}"#,
+            3,
+            true,
+            &extra,
+        );
+        assert_eq!(
+            out.performance.expect("custom emotion").emotion,
+            "custom-sajiao"
+        );
+        let fallback = parse_generation_with_emotions(
+            r#"{"text":"奇怪","emotion":"weird","expression":"","motion":"","intensity":0.5}"#,
+            3,
+            true,
+            &extra,
+        );
+        assert_eq!(
+            fallback.performance.expect("fallback emotion").emotion,
+            "neutral"
+        );
+    }
+
+    #[test]
     fn arbiter_filters_repeated_performance_within_cooldown() {
         let mut arbiter = PerformanceArbiter::default();
         let base = 1_000_000i64;
@@ -1368,6 +1426,7 @@ mod tests {
             emotion: "happy".to_owned(),
             expression: Some("微笑".to_owned()),
             motion: Some("招手".to_owned()),
+            dance: None,
             intensity: 0.6,
             acting: None,
         };
