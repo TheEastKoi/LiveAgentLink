@@ -98,7 +98,7 @@ export class ChromaVideoRenderer {
       alpha: true,
       premultipliedAlpha: true,
       antialias: false,
-      preserveDrawingBuffer: false,
+      preserveDrawingBuffer: true,
     });
     if (!gl) return;
 

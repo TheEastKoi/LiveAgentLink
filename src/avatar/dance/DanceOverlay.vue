@@ -4,6 +4,8 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import {
   computeDancePlacement,
   measureCharacterBoundsFromRgba,
+  type DanceFlameSource,
+  type DancePlacementRect,
   type MeasuredCharacterBounds,
 } from "./alignment";
 import { ChromaVideoRenderer } from "./chromaRenderer";
@@ -50,15 +52,21 @@ let finishing = false;
 let fadeOutTimer = 0;
 let activeRunToken = 0;
 
-const boxStyle = computed<Record<string, string>>(() => {
+const placementRect = computed<DancePlacementRect | null>(() => {
   const dance = props.dance;
-  if (!dance) return {};
+  if (!dance) return null;
   const size =
     naturalSize.value.width > 0 && naturalSize.value.height > 0
       ? naturalSize.value
       : { width: dance.width || 720, height: dance.height || 1280 };
-  const rect = computeDancePlacement(props.anchor, size, dance.calibration);
-  const style: Record<string, string> = {
+  return computeDancePlacement(props.anchor, size, dance.calibration);
+});
+
+const boxStyle = computed<Record<string, string>>(() => {
+  const dance = props.dance;
+  const rect = placementRect.value;
+  if (!dance || !rect) return {} as Record<string, string>;
+  return {
     left: `${rect.left}px`,
     top: `${rect.top}px`,
     width: `${rect.width}px`,
@@ -67,7 +75,6 @@ const boxStyle = computed<Record<string, string>>(() => {
     opacity: visible.value ? "1" : "0",
     transition: `opacity ${dance.choreography.fadeMs}ms ease`,
   };
-  return style;
 });
 
 function stopRenderLoop(): void {
@@ -184,6 +191,7 @@ function onLoadedMetadata(): void {
   if (!props.paused) {
     void video.play().then(
       () => {
+        if (dance.keyMode === "chroma") renderChromaOnce();
         visible.value = true;
         emit("started");
       },
@@ -258,7 +266,22 @@ function capturePosterDataUrl(): string {
   return c.toDataURL("image/jpeg", 0.78);
 }
 
-defineExpose({ captureCurrentBounds, capturePosterDataUrl, renderChromaOnce });
+/** 供人物火焰特效采集当前舞蹈帧及其在舞台上的对齐矩形。 */
+function getFlameSource(): DanceFlameSource | null {
+  if (!visible.value || !props.dance || !placementRect.value) return null;
+  if (props.dance.keyMode === "chroma") {
+    const canvas = canvasRef.value;
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return null;
+    return { element: canvas, rect: placementRect.value };
+  }
+  const video = videoRef.value;
+  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return null;
+  }
+  return { element: video, rect: placementRect.value };
+}
+
+defineExpose({ captureCurrentBounds, capturePosterDataUrl, renderChromaOnce, getFlameSource });
 
 watch(
   () => [props.dance?.id, props.videoUrl] as const,

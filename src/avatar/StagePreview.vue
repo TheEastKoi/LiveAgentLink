@@ -3,14 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { startAvatarBurst, startAvatarEffect } from "./effects";
-import { extractLive2dParts, pickFlamePinAtCanvasPoint } from "./flame/parts";
 import { startFlameAura, type FlameAuraHandle } from "./flame/renderer";
-import {
-  defaultFlameConfig,
-  type FlamePinPoint,
-  type Live2dPartInfo,
-  type ProjectedFlamePin,
-} from "./flame/types";
+import { defaultFlameConfig } from "./flame/types";
 import { pluginStageComponent } from "./plugins/registry";
 import { providePluginContext } from "./plugins/context";
 import { pushSubtitle } from "./plugins/feed";
@@ -45,10 +39,6 @@ const props = defineProps<{
   filter: { background: boolean; overlay: boolean; effect: boolean };
   /** 皮套直播窗口打开时预览端静音，避免双端同时出声 */
   danceMuted?: boolean;
-  /** 是否处于火焰部位画布点选模式 */
-  flamePickMode?: boolean;
-  /** 当前正在编辑的火焰图层 ID（用于展示可视化挂点标记） */
-  activeFlameDecorId?: string;
 }>();
 
 const emit = defineEmits<{
@@ -56,10 +46,6 @@ const emit = defineEmits<{
   "select-model": [];
   "init-model": [];
   changed: [];
-  "model-parts": [parts: Live2dPartInfo[]];
-  "pick-flame-pin": [pin: Omit<FlamePinPoint, "id" | "scale" | "depth">];
-  "remove-flame-pin": [pinId: string];
-  "exit-flame-pick": [];
 }>();
 
 const host = ref<HTMLElement>();
@@ -67,15 +53,6 @@ const host = ref<HTMLElement>();
 const effectRuns = new Map<string, { effect: string; stop: () => void }>();
 /** 人物火焰特效：图层 id → FlameAuraHandle */
 const flameRuns = new Map<string, FlameAuraHandle>();
-/** 各火焰图层最新投影挂点坐标，用于画布上展示交互标记 */
-const projectedPinsByDecor = new Map<string, ProjectedFlamePin[]>();
-const activeProjectedPins = ref<ProjectedFlamePin[]>([]);
-const pickHoverState = ref<{ visible: boolean; xPct: number; yPct: number; label: string }>({
-  visible: false,
-  xPct: 50,
-  yPct: 50,
-  label: "",
-});
 /** 行为插件的一次性粒子爆发：临时画布，播完即停 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
@@ -93,6 +70,7 @@ let singingAt = 0;
 let liveActingSettingsReceived = false;
 
 const live2dAnchor = ref<DanceAnchorBox>({ centerX: 160, footY: 300, height: 240 });
+const danceOverlayRef = ref<InstanceType<typeof DanceOverlay>>();
 const activeDance = ref<DanceAsset | null>(null);
 const activeDanceUrl = ref("");
 const activeDanceTaskId = ref("");
@@ -252,21 +230,12 @@ function stopEffect(id: string): void {
   effectRuns.delete(id);
   flameRuns.get(id)?.stop();
   flameRuns.delete(id);
-  projectedPinsByDecor.delete(id);
-  if (props.activeFlameDecorId === id) {
-    activeProjectedPins.value = [];
-  }
 }
 
 function rebindFlameControllers(): void {
   for (const run of flameRuns.values()) {
     run.rebindModel();
   }
-}
-
-function refreshActiveProjectedPins(): void {
-  const id = props.activeFlameDecorId ?? "";
-  activeProjectedPins.value = id ? (projectedPinsByDecor.get(id) ?? []) : [];
 }
 
 /** 播放一次性粒子爆发：新爆发替换旧爆发，避免多张临时画布叠加 */
@@ -474,7 +443,6 @@ function destroyModel(): void {
   singMouthAt = 0;
   speakingNow = false;
   centerCache = { key: "", y: 0 }; // 换模型后必须重扫零位
-  emit("model-parts", []);
   if (l2d) {
     try {
       l2d.destroy();
@@ -651,7 +619,6 @@ async function loadModel(): Promise<void> {
     fitModel();
     live2d.resetHotkeyParams(next);
     (next.model as unknown as { saveParameters?: () => void })?.saveParameters?.();
-    emit("model-parts", extractLive2dParts(next));
     rebindFlameControllers();
     // 待机动作（与皮套窗口一致，存在才播）
     const idle = info.motions.find((rel) => stemOf(rel).toUpperCase() === "IDLE");
@@ -831,51 +798,6 @@ function onHostPointerDown(): void {
   if (!dragMode) emit("select", "");
 }
 
-function pointerToNormCoords(event: PointerEvent): [number, number] | null {
-  const el = host.value;
-  if (!el) return null;
-  const rect = el.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  return [
-    Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
-    Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
-  ];
-}
-
-function onPickPointerMove(event: PointerEvent): void {
-  if (!props.flamePickMode) return;
-  const coords = pointerToNormCoords(event);
-  if (!coords) return;
-  const [normX, normY] = coords;
-  const hit = l2d ? pickFlamePinAtCanvasPoint(l2d, normX, normY) : null;
-  pickHoverState.value = {
-    visible: true,
-    xPct: normX * 100,
-    yPct: normY * 100,
-    label: hit ? `点击钉选：${hit.label}` : "移动至人物部位点击",
-  };
-}
-
-function onPickPointerLeave(): void {
-  pickHoverState.value.visible = false;
-}
-
-function onPickPointerDown(event: PointerEvent): void {
-  if (!props.flamePickMode || event.button !== 0 || !l2d) return;
-  const coords = pointerToNormCoords(event);
-  if (!coords) return;
-  const hit = pickFlamePinAtCanvasPoint(l2d, coords[0], coords[1]);
-  if (hit) {
-    emit("pick-flame-pin", hit);
-  }
-}
-
-function onPickKeyDown(event: KeyboardEvent): void {
-  if (props.flamePickMode && event.key === "Escape") {
-    emit("exit-flame-pick");
-  }
-}
-
 /** ---------- 动效生命周期 ---------- */
 
 const shownFlameDecors = computed(() =>
@@ -921,20 +843,16 @@ async function syncEffects(): Promise<void> {
           behindCanvas,
           frontCanvas,
           getModel: () => l2d,
+          getDanceSource: () =>
+            danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
           getConfig: () =>
             shownDecorations.value.find((item) => item.id === decorId)?.flameConfig ??
             decor.flameConfig ??
             defaultFlameConfig(),
           getOpacity: () => {
             const current = shownDecorations.value.find((item) => item.id === decorId);
-            if (!current || !current.enabled || danceVisible.value) return 0;
+            if (!current || !current.enabled) return 0;
             return (current.opacity ?? 100) / 100;
-          },
-          onPinsProjected: (pins) => {
-            projectedPinsByDecor.set(decorId, pins);
-            if (props.activeFlameDecorId === decorId) {
-              activeProjectedPins.value = pins;
-            }
           },
         });
         flameRuns.set(decor.id, handle);
@@ -955,24 +873,7 @@ async function syncEffects(): Promise<void> {
       effectRuns.set(decor.id, { effect: decor.effect, stop });
     }
   }
-  refreshActiveProjectedPins();
 }
-
-watch(
-  () => props.activeFlameDecorId,
-  () => {
-    refreshActiveProjectedPins();
-  },
-);
-
-watch(
-  () => props.flamePickMode,
-  (active) => {
-    if (!active) {
-      pickHoverState.value.visible = false;
-    }
-  },
-);
 
 watch(
   () => [props.decorations, props.filter] as const,
@@ -997,7 +898,6 @@ onMounted(() => {
     if (l2d && live2dApi) live2dApi.setAnimating(l2d, stageVisible);
   });
   if (host.value) visibilityObserver.observe(host.value);
-  window.addEventListener("keydown", onPickKeyDown);
   void loadModel();
   void bindPreviewEvents();
 });
@@ -1036,8 +936,6 @@ onBeforeUnmount(() => {
   effectRuns.clear();
   for (const run of flameRuns.values()) run.stop();
   flameRuns.clear();
-  projectedPinsByDecor.clear();
-  window.removeEventListener("keydown", onPickKeyDown);
   stopBurst?.();
   stopBurst = null;
 });
@@ -1118,7 +1016,7 @@ onBeforeUnmount(() => {
         />
       </div>
     </template>
-    <!-- 人物火焰后景层：紧贴 Live2D 角色后方（z-index 9），不拦截指针 -->
+    <!-- 人物火焰后景层：紧贴 Live2D/舞蹈角色后方（z-index 9），不拦截指针 -->
     <canvas
       v-for="flame in shownFlameDecors"
       :key="`flame-behind-${flame.id}`"
@@ -1126,11 +1024,7 @@ onBeforeUnmount(() => {
       class="stage-flame-canvas"
       :data-flame-id="flame.id"
       data-flame-layer="behind"
-      :style="{
-        zIndex: 9,
-        opacity: danceVisible ? 0 : 1,
-        transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
-      }"
+      :style="{ zIndex: 9 }"
     />
     <!-- 真实 Live2D 角色画布：z-index 10，与皮套窗口的画布同级；视频舞蹈激活时平滑淡出隐身 -->
     <div
@@ -1142,7 +1036,7 @@ onBeforeUnmount(() => {
         transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
       }"
     />
-    <!-- 人物火焰前景边缘光/挂点/火星层（z-index 11），不拦截指针 -->
+    <!-- 人物火焰前景边缘光/火星层（z-index 11），不拦截指针 -->
     <canvas
       v-for="flame in shownFlameDecors"
       :key="`flame-front-${flame.id}`"
@@ -1150,14 +1044,11 @@ onBeforeUnmount(() => {
       class="stage-flame-canvas"
       :data-flame-id="flame.id"
       data-flame-layer="front"
-      :style="{
-        zIndex: 11,
-        opacity: danceVisible ? 0 : 1,
-        transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
-      }"
+      :style="{ zIndex: 11 }"
     />
     <DanceOverlay
       v-if="activeDance && activeDanceUrl"
+      ref="danceOverlayRef"
       :dance="activeDance"
       :video-url="activeDanceUrl"
       :anchor="live2dAnchor"
@@ -1174,28 +1065,6 @@ onBeforeUnmount(() => {
       <div class="sp-guide sp-guide-v" :class="{ hot: guides.v }" />
       <div class="sp-guide sp-guide-h" :class="{ hot: guides.h }" />
     </template>
-    <!-- 选中火焰图层时，实时跟踪展示人物挂点标记 -->
-    <template v-if="activeFlameDecorId && !danceVisible">
-      <div
-        v-for="pin in activeProjectedPins"
-        :key="pin.id"
-        v-show="pin.visible"
-        class="stage-flame-pin"
-        :style="{ left: `${pin.x * 100}%`, top: `${pin.y * 100}%`, zIndex: 13 }"
-        @pointerdown.stop
-      >
-        <span class="stage-flame-pin-dot" />
-        <span class="stage-flame-pin-label">{{ pin.label }}</span>
-        <button
-          type="button"
-          class="stage-flame-pin-del"
-          title="移除此挂点"
-          @click.stop="emit('remove-flame-pin', pin.id)"
-        >
-          ×
-        </button>
-      </div>
-    </template>
     <!-- 模型交互手柄：拖动改位置，手柄垂直拖改大小；平时透明，悬停/选中显示虚线框 -->
     <div
       class="stage-preview-model"
@@ -1210,29 +1079,6 @@ onBeforeUnmount(() => {
       <span v-else-if="modelError" class="stage-preview-model-tip">{{ modelError }}</span>
       <span v-if="modelSelected" class="sp-handle" @pointerdown="beginModelDrag($event, 'model-scale')" />
     </div>
-    <!-- 火焰部位画布直选覆层 -->
-    <div
-      v-if="flamePickMode"
-      class="stage-flame-pick-overlay"
-      :style="{ zIndex: 15 }"
-      @pointermove="onPickPointerMove"
-      @pointerleave="onPickPointerLeave"
-      @pointerdown.stop="onPickPointerDown"
-    >
-      <div class="stage-flame-pick-bar" @pointerdown.stop>
-        <span>点击画面人物任意部位绑定火焰</span>
-        <button type="button" class="stage-flame-pick-done" @click.stop="emit('exit-flame-pick')">
-          完成
-        </button>
-      </div>
-      <div
-        v-if="pickHoverState.visible"
-        class="stage-flame-pick-cursor"
-        :style="{ left: `${pickHoverState.xPct}%`, top: `${pickHoverState.yPct}%` }"
-      >
-        {{ pickHoverState.label }}
-      </div>
-    </div>
   </div>
 </template>
 
@@ -1242,94 +1088,6 @@ onBeforeUnmount(() => {
   inset: 0;
   width: 100%;
   height: 100%;
-  pointer-events: none;
-}
-
-.stage-flame-pin {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px 2px 5px;
-  border-radius: 999px;
-  background: rgba(24, 16, 40, 0.82);
-  border: 1px solid rgba(192, 132, 252, 0.85);
-  color: #f5ecff;
-  font-size: 10px;
-  white-space: nowrap;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-}
-
-.stage-flame-pin-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #e879f9;
-  box-shadow: 0 0 6px #c084fc;
-}
-
-.stage-flame-pin-del {
-  border: none;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.72);
-  font-size: 12px;
-  line-height: 1;
-  padding: 0 2px;
-  cursor: pointer;
-}
-
-.stage-flame-pin-del:hover {
-  color: #fda4af;
-}
-
-.stage-flame-pick-overlay {
-  position: absolute;
-  inset: 0;
-  cursor: crosshair;
-  background: rgba(88, 28, 135, 0.08);
-  box-shadow: inset 0 0 0 2px rgba(192, 132, 252, 0.75);
-}
-
-.stage-flame-pick-bar {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(24, 16, 40, 0.88);
-  border: 1px solid rgba(192, 132, 252, 0.65);
-  color: #f5ecff;
-  font-size: 11px;
-  white-space: nowrap;
-  pointer-events: auto;
-}
-
-.stage-flame-pick-done {
-  border: none;
-  border-radius: 999px;
-  padding: 2px 9px;
-  background: #9333ea;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.stage-flame-pick-cursor {
-  position: absolute;
-  transform: translate(10px, -135%);
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: rgba(24, 16, 40, 0.88);
-  border: 1px solid rgba(216, 180, 254, 0.7);
-  color: #fae8ff;
-  font-size: 10px;
-  white-space: nowrap;
   pointer-events: none;
 }
 </style>

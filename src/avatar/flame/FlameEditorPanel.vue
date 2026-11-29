@@ -1,39 +1,22 @@
 <script setup lang="ts">
-import { computed } from "vue";
 import {
-  FLAME_BODY_GROUPS,
   FLAME_PRESETS,
-  type FlameBodyGroupId,
+  FLAME_ZONE_PRESETS,
   type FlameEffectConfig,
   type FlameLayerMode,
-  type FlamePinPoint,
   type FlamePresetId,
-  type FlameRenderMode,
-  type Live2dPartInfo,
+  type FlameZonePresetDef,
 } from "./types";
 
 const props = defineProps<{
   config: FlameEffectConfig;
   opacity: number;
-  modelParts: Live2dPartInfo[];
-  pickMode: boolean;
 }>();
 
 const emit = defineEmits<{
   "update:config": [value: FlameEffectConfig];
   "update:opacity": [value: number];
-  "update:pickMode": [value: boolean];
-  "remove-pin": [id: string];
-  "clear-pins": [];
 }>();
-
-const detectedGroups = computed(() => {
-  const set = new Set<FlameBodyGroupId>();
-  for (const part of props.modelParts) {
-    if (part.group) set.add(part.group);
-  }
-  return set;
-});
 
 function patchConfig(patch: Partial<FlameEffectConfig>): void {
   emit("update:config", {
@@ -42,28 +25,24 @@ function patchConfig(patch: Partial<FlameEffectConfig>): void {
   });
 }
 
-function setMode(mode: FlameRenderMode): void {
-  patchConfig({ mode });
-}
-
 function setLayerMode(layerMode: FlameLayerMode): void {
   patchConfig({ layerMode });
 }
 
-function toggleBodyGroup(group: FlameBodyGroupId): void {
-  const next = props.config.bodyGroups.includes(group)
-    ? props.config.bodyGroups.filter((item) => item !== group)
-    : [...props.config.bodyGroups, group];
-  // 用户在“全身轮廓”状态下直接点具体部位时，自动切换到“指定部位”以便立刻看到效果
-  const nextMode: FlameRenderMode =
-    next.length > 0 && props.config.mode === "silhouette" ? "parts" : props.config.mode;
-  patchConfig({ bodyGroups: next, mode: nextMode });
+function isZonePresetActive(preset: FlameZonePresetDef): boolean {
+  return (
+    Math.abs(props.config.zoneTop - preset.zoneTop) < 0.01 &&
+    Math.abs(props.config.zoneMid - preset.zoneMid) < 0.01 &&
+    Math.abs(props.config.zoneBottom - preset.zoneBottom) < 0.01
+  );
 }
 
-function onPartIdsChange(partIds: string[]): void {
-  const nextMode: FlameRenderMode =
-    partIds.length > 0 && props.config.mode === "silhouette" ? "parts" : props.config.mode;
-  patchConfig({ partIds, mode: nextMode });
+function applyZonePreset(preset: FlameZonePresetDef): void {
+  patchConfig({
+    zoneTop: preset.zoneTop,
+    zoneMid: preset.zoneMid,
+    zoneBottom: preset.zoneBottom,
+  });
 }
 
 function selectPreset(presetId: FlamePresetId): void {
@@ -91,42 +70,10 @@ function updateCustomColor(
     [key]: val,
   });
 }
-
-function updatePin(pinId: string, patch: Partial<FlamePinPoint>): void {
-  patchConfig({
-    pins: props.config.pins.map((item) =>
-      item.id === pinId ? { ...item, ...patch } : item,
-    ),
-  });
-}
-
-function cyclePinDepth(pin: FlamePinPoint): void {
-  const next = pin.depth === "auto" ? "front" : pin.depth === "front" ? "behind" : "auto";
-  updatePin(pin.id, { depth: next });
-}
-
-function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
-  if (depth === "front") return "前";
-  if (depth === "behind") return "后";
-  return "自动";
-}
 </script>
 
 <template>
   <div class="flame-editor">
-    <div class="decor-prop-row">
-      <span class="decor-label">作用范围</span>
-      <el-radio-group
-        :model-value="config.mode"
-        size="small"
-        @update:model-value="setMode($event as FlameRenderMode)"
-      >
-        <el-radio-button value="silhouette">全身轮廓</el-radio-button>
-        <el-radio-button value="parts">指定部位</el-radio-button>
-        <el-radio-button value="both">全身+部位</el-radio-button>
-      </el-radio-group>
-    </div>
-
     <div class="decor-prop-row">
       <span class="decor-label">层级位置</span>
       <el-radio-group
@@ -140,95 +87,82 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
       </el-radio-group>
     </div>
 
-    <div class="flame-pick-section">
-      <button
-        type="button"
-        class="flame-pick-btn"
-        :class="{ active: pickMode }"
-        @click="emit('update:pickMode', !pickMode)"
-      >
-        <span class="flame-pick-dot" />
-        {{ pickMode ? "点击中 · 在左侧人物任意部位点击绑定（按 Esc 结束）" : "点选人物部位（直接点击画面角色）" }}
-      </button>
-      <p v-if="pickMode" class="flame-pick-tip">
-        鼠标移到中间预览画布的眼睛、手、肩膀、头发或尾巴上点击，火焰会自动吸附该网格随动作跟随。
-      </p>
-    </div>
-
     <div class="flame-block">
       <div class="flame-block-head">
-        <span class="decor-label">燃烧部位</span>
-        <span v-if="config.mode === 'silhouette'" class="flame-hint">点选下方任意部位自动切到部位模式</span>
+        <span class="decor-label">局部强度</span>
+        <span class="flame-hint">全身轮廓 · 站立与舞蹈共用</span>
       </div>
-      <div class="flame-group-chips">
+      <div class="flame-zone-presets">
         <button
-          v-for="group in FLAME_BODY_GROUPS"
-          :key="group.id"
+          v-for="zp in FLAME_ZONE_PRESETS"
+          :key="zp.id"
           type="button"
-          class="flame-group-chip"
-          :class="{
-            active: config.bodyGroups.includes(group.id),
-            detected: detectedGroups.has(group.id),
-          }"
-          @click="toggleBodyGroup(group.id)"
+          class="flame-zone-chip"
+          :class="{ active: isZonePresetActive(zp) }"
+          @click="applyZonePreset(zp)"
         >
-          {{ group.label }}
+          {{ zp.label }}
         </button>
       </div>
-      <el-select
-        :model-value="config.partIds"
-        multiple
-        filterable
-        collapse-tags
-        collapse-tags-tooltip
-        size="small"
-        style="width: 100%; margin-top: 6px"
-        :placeholder="modelParts.length ? '精细选择模型具体部件（可选多部位）' : '加载 Live2D 模型后可挑选详细部位'"
-        :disabled="modelParts.length === 0"
-        @update:model-value="onPartIdsChange($event as string[])"
-      >
-        <el-option
-          v-for="part in modelParts"
-          :key="part.id"
-          :label="part.displayLabel"
-          :value="part.id"
+      <div class="decor-prop-row">
+        <span class="decor-label">头部火焰</span>
+        <el-slider
+          :model-value="config.zoneTop"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          @update:model-value="patchConfig({ zoneTop: Number($event) })"
         />
-      </el-select>
-    </div>
-
-    <div v-if="config.pins.length > 0" class="flame-block">
-      <div class="flame-block-head">
-        <span class="decor-label">已钉选挂点（{{ config.pins.length }}/16）</span>
-        <el-button size="small" text type="danger" @click="emit('clear-pins')">清空挂点</el-button>
+        <el-input-number
+          :model-value="config.zoneTop"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          :controls="false"
+          @update:model-value="patchConfig({ zoneTop: Number($event) })"
+        />
       </div>
-      <div class="flame-pin-list">
-        <div v-for="pin in config.pins" :key="pin.id" class="flame-pin-item">
-          <span class="flame-pin-name" :title="pin.drawableId">{{ pin.label }}</span>
-          <el-slider
-            :model-value="pin.scale"
-            size="small"
-            :min="0.4"
-            :max="2.2"
-            :step="0.1"
-            @update:model-value="updatePin(pin.id, { scale: Number($event) })"
-          />
-          <button
-            type="button"
-            class="flame-pin-depth"
-            title="切换该挂点层级：自动 / 人物前 / 人物后"
-            @click="cyclePinDepth(pin)"
-          >
-            {{ pinDepthLabel(pin.depth) }}
-          </button>
-          <button
-            type="button"
-            class="flame-pin-del"
-            title="删除挂点"
-            @click="emit('remove-pin', pin.id)"
-          >
-            ×
-          </button>
-        </div>
+      <div class="decor-prop-row">
+        <span class="decor-label">躯干火焰</span>
+        <el-slider
+          :model-value="config.zoneMid"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          @update:model-value="patchConfig({ zoneMid: Number($event) })"
+        />
+        <el-input-number
+          :model-value="config.zoneMid"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          :controls="false"
+          @update:model-value="patchConfig({ zoneMid: Number($event) })"
+        />
+      </div>
+      <div class="decor-prop-row">
+        <span class="decor-label">下身火焰</span>
+        <el-slider
+          :model-value="config.zoneBottom"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          @update:model-value="patchConfig({ zoneBottom: Number($event) })"
+        />
+        <el-input-number
+          :model-value="config.zoneBottom"
+          size="small"
+          :min="0"
+          :max="1.8"
+          :step="0.05"
+          :controls="false"
+          @update:model-value="patchConfig({ zoneBottom: Number($event) })"
+        />
       </div>
     </div>
 
@@ -312,7 +246,7 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
     </div>
 
     <div class="decor-prop-row">
-      <span class="decor-label">燃烧范围</span>
+      <span class="decor-label">扩散范围</span>
       <el-slider
         :model-value="config.spread"
         size="small"
@@ -329,6 +263,27 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
         :step="0.05"
         :controls="false"
         @update:model-value="patchConfig({ spread: Number($event) })"
+      />
+    </div>
+
+    <div class="decor-prop-row">
+      <span class="decor-label">火舌高度</span>
+      <el-slider
+        :model-value="config.flameHeight"
+        size="small"
+        :min="0.3"
+        :max="2.0"
+        :step="0.05"
+        @update:model-value="patchConfig({ flameHeight: Number($event) })"
+      />
+      <el-input-number
+        :model-value="config.flameHeight"
+        size="small"
+        :min="0.3"
+        :max="2.0"
+        :step="0.05"
+        :controls="false"
+        @update:model-value="patchConfig({ flameHeight: Number($event) })"
       />
     </div>
 
@@ -396,27 +351,6 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
     </div>
 
     <div class="decor-prop-row">
-      <span class="decor-label">火光反光</span>
-      <el-slider
-        :model-value="config.partGlow"
-        size="small"
-        :min="0"
-        :max="1.0"
-        :step="0.05"
-        @update:model-value="patchConfig({ partGlow: Number($event) })"
-      />
-      <el-input-number
-        :model-value="config.partGlow"
-        size="small"
-        :min="0"
-        :max="1.0"
-        :step="0.05"
-        :controls="false"
-        @update:model-value="patchConfig({ partGlow: Number($event) })"
-      />
-    </div>
-
-    <div class="decor-prop-row">
       <span class="decor-label">透明度</span>
       <el-slider
         :model-value="opacity"
@@ -444,59 +378,6 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
   gap: 11px;
 }
 
-.flame-pick-section {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.flame-pick-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  width: 100%;
-  padding: 7px 10px;
-  border: 1px dashed #a855f7;
-  border-radius: 8px;
-  background: rgba(168, 85, 247, 0.08);
-  color: #6b21a8;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 150ms ease;
-}
-
-.flame-pick-btn:hover {
-  background: rgba(168, 85, 247, 0.15);
-}
-
-.flame-pick-btn.active {
-  border-style: solid;
-  background: linear-gradient(135deg, #9333ea, #c026d3);
-  border-color: #9333ea;
-  color: #ffffff;
-  box-shadow: 0 2px 10px rgba(147, 51, 234, 0.28);
-}
-
-.flame-pick-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-
-.flame-pick-tip {
-  margin: 0;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: rgba(168, 85, 247, 0.08);
-  color: #6b21a8;
-  font-size: 10px;
-  line-height: 1.45;
-}
-
 .flame-block {
   display: flex;
   flex-direction: column;
@@ -516,13 +397,13 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
   color: #8b5cf6;
 }
 
-.flame-group-chips {
+.flame-zone-presets {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
 }
 
-.flame-group-chip {
+.flame-zone-chip {
   padding: 4px 8px;
   border: 1px solid #dfe4f0;
   border-radius: 6px;
@@ -533,73 +414,16 @@ function pinDepthLabel(depth: FlamePinPoint["depth"]): string {
   transition: all 140ms ease;
 }
 
-.flame-group-chip:hover {
+.flame-zone-chip:hover {
   border-color: #c084fc;
   color: #6b21a8;
 }
 
-.flame-group-chip.active {
+.flame-zone-chip.active {
   border-color: #9333ea;
   background: rgba(168, 85, 247, 0.14);
   color: #6b21a8;
   font-weight: 600;
-}
-
-.flame-pin-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  max-height: 140px;
-  overflow-y: auto;
-}
-
-.flame-pin-item {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 7px;
-  border: 1px solid #e7eaf3;
-  border-radius: 6px;
-  background: #fafbfe;
-}
-
-.flame-pin-name {
-  width: 68px;
-  flex-shrink: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10px;
-  color: #35415d;
-}
-
-.flame-pin-item :deep(.el-slider) {
-  flex: 1;
-  min-width: 48px;
-}
-
-.flame-pin-depth {
-  padding: 2px 5px;
-  border: 1px solid #d9deeb;
-  border-radius: 4px;
-  background: #ffffff;
-  color: #4d5871;
-  font-size: 9px;
-  cursor: pointer;
-}
-
-.flame-pin-del {
-  border: none;
-  background: transparent;
-  color: #9ca3af;
-  font-size: 13px;
-  line-height: 1;
-  padding: 0 3px;
-  cursor: pointer;
-}
-
-.flame-pin-del:hover {
-  color: #ef4444;
 }
 
 .flame-preset-grid {

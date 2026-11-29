@@ -76,12 +76,7 @@ import LogsPanel, { type LogEntry } from "./components/LogsPanel.vue";
 import ActingSettingsPanel, { type EditorAssetMode } from "./components/ActingSettingsPanel.vue";
 import { AVATAR_EFFECTS } from "./avatar/effects";
 import FlameEditorPanel from "./avatar/flame/FlameEditorPanel.vue";
-import {
-  defaultFlameConfig,
-  type FlameEffectConfig,
-  type FlamePinPoint,
-  type Live2dPartInfo,
-} from "./avatar/flame/types";
+import { defaultFlameConfig, type FlameEffectConfig } from "./avatar/flame/types";
 import type { AppSettings, Live2dModelInfo } from "./types";
 
 type TabId = "assistant" | "ai" | "voice" | "live2d" | "live3d" | "logs";
@@ -1026,16 +1021,15 @@ function toggleEffect(effectId: string): void {
           existing.enabled = true;
           saveLinkage();
           selectDecor(existing.id);
-          ElMessage.success("已重新开启「人物火焰」，可在右侧调整部位与配色");
+          ElMessage.success("已重新开启「人物火焰」，可在右侧调节局部强度与配色");
           return;
         }
         if (selectedDecorId.value !== existing.id) {
           selectDecor(existing.id);
-          ElMessage.success("已选中「人物火焰」，可在右侧编辑人物部位或点击画面绑定挂点");
+          ElMessage.success("已选中「人物火焰」，可在右侧调节头部/躯干/下身局部火焰与配色");
           return;
         }
         linkageDraft.decorations.splice(index, 1);
-        flamePickMode.value = false;
         if (selectedDecorId.value === existing.id) selectedDecorId.value = "";
         saveLinkage();
         ElMessage.success("已关闭动效「人物火焰」");
@@ -1069,7 +1063,7 @@ function toggleEffect(effectId: string): void {
       });
       saveLinkage();
       selectDecor(id);
-      ElMessage.success("已开启「人物火焰」，可在右侧选择全身/局部或直接在画面点击人物部位");
+      ElMessage.success("已开启「人物火焰」，可在右侧调节头部/躯干/下身局部火焰与配色（支持舞蹈动作）");
       return;
     }
     if (index >= 0) {
@@ -1165,28 +1159,11 @@ const selectedDecor = computed(
   () => linkageDraft.decorations.find((item) => item.id === selectedDecorId.value) ?? null,
 );
 
-const live2dParts = ref<Live2dPartInfo[]>([]);
-const flamePickMode = ref(false);
 const selectedFlameDecor = computed(() =>
   selectedDecor.value?.kind === "effect" && selectedDecor.value.effect === "flame"
     ? selectedDecor.value
     : null,
 );
-
-watch(selectedFlameDecor, (decor) => {
-  if (!decor) {
-    flamePickMode.value = false;
-  }
-});
-
-function ensureSelectedFlameConfig(): FlameEffectConfig | null {
-  const decor = selectedFlameDecor.value;
-  if (!decor) return null;
-  if (!decor.flameConfig) {
-    decor.flameConfig = defaultFlameConfig();
-  }
-  return decor.flameConfig;
-}
 
 function updateSelectedFlameConfig(next: FlameEffectConfig): void {
   const decor = selectedFlameDecor.value;
@@ -1200,54 +1177,6 @@ function updateSelectedFlameOpacity(opacity: number): void {
   if (!decor) return;
   decor.opacity = Math.min(100, Math.max(0, Math.round(opacity)));
   saveLinkage();
-}
-
-function onPickFlamePin(hit: Omit<FlamePinPoint, "id" | "scale" | "depth">): void {
-  const cfg = ensureSelectedFlameConfig();
-  if (!cfg) return;
-  if (cfg.pins.length >= 16) {
-    ElMessage.warning("最多同时绑定 16 个火焰挂点");
-    flamePickMode.value = false;
-    return;
-  }
-  const samePartCount = cfg.pins.filter((p) => p.label.startsWith(hit.label)).length;
-  const label = samePartCount > 0 ? `${hit.label} #${samePartCount + 1}` : hit.label;
-  const pin: FlamePinPoint = {
-    id: newId(),
-    label,
-    drawableId: hit.drawableId,
-    triangle: hit.triangle,
-    barycentric: hit.barycentric,
-    scale: 1,
-    depth: "auto",
-    fallbackX: hit.fallbackX,
-    fallbackY: hit.fallbackY,
-  };
-  const nextMode = cfg.mode === "silhouette" ? "both" : cfg.mode;
-  updateSelectedFlameConfig({
-    ...cfg,
-    mode: nextMode,
-    pins: [...cfg.pins, pin],
-  });
-  ElMessage.success(`已在「${pin.label}」绑定跟随火焰`);
-}
-
-function onRemoveFlamePin(pinId: string): void {
-  const cfg = ensureSelectedFlameConfig();
-  if (!cfg) return;
-  updateSelectedFlameConfig({
-    ...cfg,
-    pins: cfg.pins.filter((item) => item.id !== pinId),
-  });
-}
-
-function onClearFlamePins(): void {
-  const cfg = ensureSelectedFlameConfig();
-  if (!cfg) return;
-  updateSelectedFlameConfig({
-    ...cfg,
-    pins: [],
-  });
 }
 
 /** 已添加元素列表：按层级从高到低显示 */
@@ -2501,16 +2430,10 @@ onBeforeUnmount(() => {
                           :model-selected="modelSelected"
                           :filter="previewFilter"
                           :dance-muted="avatarWindowVisible"
-                          :flame-pick-mode="flamePickMode"
-                          :active-flame-decor-id="selectedFlameDecor?.id ?? ''"
                           @select="selectDecor"
                           @select-model="selectModel"
                           @init-model="onInitModelView"
                           @changed="saveLinkage"
-                          @model-parts="live2dParts = $event"
-                          @pick-flame-pin="onPickFlamePin"
-                          @remove-flame-pin="onRemoveFlamePin"
-                          @exit-flame-pick="flamePickMode = false"
                         />
                       </div>
                     </div>
@@ -2604,13 +2527,8 @@ onBeforeUnmount(() => {
                         v-if="selectedDecor.kind === 'effect' && selectedDecor.effect === 'flame'"
                         :config="selectedDecor.flameConfig ?? defaultFlameConfig()"
                         :opacity="selectedDecor.opacity"
-                        :model-parts="live2dParts"
-                        :pick-mode="flamePickMode"
                         @update:config="updateSelectedFlameConfig"
                         @update:opacity="updateSelectedFlameOpacity"
-                        @update:pick-mode="flamePickMode = $event"
-                        @remove-pin="onRemoveFlamePin"
-                        @clear-pins="onClearFlamePins"
                       />
                       <template v-else>
                       <template v-if="selectedDecor.role !== 'background'">

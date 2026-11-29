@@ -1,50 +1,43 @@
-// 人物火焰特效核心回归：配置归一化、装扮字段兼容、部位智能归类、三角重心命中与投影
+// 人物火焰特效核心回归：全身轮廓默认配置、局部权重与形态参数归一化、装扮字段兼容、垂直分区权重与剪影测量
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { normalizeDecorations } from "../src/avatar/link.ts";
 import { AVATAR_EFFECTS } from "../src/avatar/effects.ts";
 import {
-  barycentricInTriangle,
-  classifyPartGroup,
-  isGenericPartLabel,
-  projectPointWithMatrix,
-} from "../src/avatar/flame/parts.ts";
-import {
+  computeFlameZoneGain,
   defaultFlameConfig,
   FLAME_PRESETS,
+  FLAME_ZONE_PRESETS,
   hexToRgb01,
+  measureSilhouetteVerticalBounds,
   normalizeFlameConfig,
 } from "../src/avatar/flame/types.ts";
 
-test("AVATAR_EFFECTS 已注册人物火焰预设，且默认配置匹配紫魂焰环绕", () => {
+test("AVATAR_EFFECTS 已注册人物火焰预设，且默认配置为全身紫魂焰环绕", () => {
   const flamePreset = AVATAR_EFFECTS.find((item) => item.id === "flame");
   assert.ok(flamePreset, "AVATAR_EFFECTS 中缺少 flame");
   assert.equal(flamePreset.label, "人物火焰");
 
   const def = defaultFlameConfig();
-  assert.equal(def.mode, "silhouette");
   assert.equal(def.layerMode, "wrap");
   assert.equal(def.preset, "purple");
   assert.equal(def.primaryColor, FLAME_PRESETS[0].primaryColor);
-  assert.deepEqual(def.pins, []);
+  assert.equal(def.flameHeight, 1.0);
+  assert.equal(def.zoneTop, 1.0);
+  assert.equal(def.zoneMid, 1.0);
+  assert.equal(def.zoneBottom, 1.0);
+  assert.equal(FLAME_ZONE_PRESETS.length, 4);
 });
 
-test("normalizeFlameConfig 校验边界值、颜色、分组、部件 ID 与最多 16 个挂点", () => {
-  const manyPins = Array.from({ length: 20 }, (_, i) => ({
-    id: `pin-${i + 1}`,
-    label: `手 #${i + 1}`,
-    drawableId: `ArtMesh${i}`,
-    triangle: [0, 1, 2],
-    barycentric: [2, 1, 1],
-    scale: i === 0 ? 99 : 0.1,
-    depth: i % 2 === 0 ? "front" : "behind",
-    fallbackX: 0.5,
-    fallbackY: 0.5,
-  }));
-
+test("normalizeFlameConfig 校验边界值、局部权重与旧配置字段兼容", () => {
   const normalized = normalizeFlameConfig({
+    // 旧版遗留字段应被安全忽略
     mode: "parts",
+    bodyGroups: ["eyes", "arms"],
+    partIds: ["Part131"],
+    pins: [{ id: "old", drawableId: "ArtMesh0" }],
+    partGlow: 0.9,
     layerMode: "front",
     preset: "fire",
     primaryColor: "not-a-color",
@@ -52,16 +45,15 @@ test("normalizeFlameConfig 校验边界值、颜色、分组、部件 ID 与最�
     coreColor: "#fff4cc",
     intensity: 99,
     spread: -1,
+    flameHeight: 8,
     speed: 10,
     rimGlow: -2,
     embers: 5,
-    partGlow: 4,
-    bodyGroups: ["eyes", "invalid-group", "arms", "eyes"],
-    partIds: ["Part131", "Part131", "", "Part136"],
-    pins: manyPins,
+    zoneTop: -0.5,
+    zoneMid: 1.234,
+    zoneBottom: 4.5,
   });
 
-  assert.equal(normalized.mode, "parts");
   assert.equal(normalized.layerMode, "front");
   assert.equal(normalized.preset, "fire");
   assert.equal(normalized.primaryColor, "#ff6a1a");
@@ -69,18 +61,15 @@ test("normalizeFlameConfig 校验边界值、颜色、分组、部件 ID 与最�
   assert.equal(normalized.coreColor, "#fff4cc");
   assert.equal(normalized.intensity, 2.0);
   assert.equal(normalized.spread, 0.3);
+  assert.equal(normalized.flameHeight, 2.0);
   assert.equal(normalized.speed, 2.5);
   assert.equal(normalized.rimGlow, 0);
   assert.equal(normalized.embers, 1.5);
-  assert.equal(normalized.partGlow, 1.0);
-  assert.deepEqual(normalized.bodyGroups, ["eyes", "arms"]);
-  assert.deepEqual(normalized.partIds, ["Part131", "Part136"]);
-  assert.equal(normalized.pins.length, 16);
-  assert.equal(normalized.pins[0].scale, 2.2);
-  assert.equal(normalized.pins[1].scale, 0.4);
-  // 重心坐标和为 1
-  const bSum = normalized.pins[0].barycentric.reduce((a, b) => a + b, 0);
-  assert.ok(Math.abs(bSum - 1) < 1e-6);
+  assert.equal(normalized.zoneTop, 0);
+  assert.equal(normalized.zoneMid, 1.23);
+  assert.equal(normalized.zoneBottom, 1.8);
+  assert.equal("mode" in normalized, false);
+  assert.equal("pins" in normalized, false);
 
   const [r, g, b] = hexToRgb01("#ff8000");
   assert.ok(Math.abs(r - 1) < 1e-3);
@@ -105,7 +94,7 @@ test("normalizeDecorations 仅对人物火焰图层归一化 flameConfig 并锁�
       opacity: 90,
       rotation: 0,
       enabled: true,
-      flameConfig: { mode: "both", bodyGroups: ["eyes", "tail"] },
+      flameConfig: { zoneTop: 0.35, zoneMid: 1.0, zoneBottom: 1.4, flameHeight: 1.3 },
     },
     {
       id: "snow-1",
@@ -130,48 +119,63 @@ test("normalizeDecorations 仅对人物火焰图层归一化 flameConfig 并锁�
   assert.equal(list[0].y, 0);
   assert.equal(list[0].width, 100);
   assert.equal(list[0].height, 100);
-  assert.equal(list[0].flameConfig?.mode, "both");
-  assert.deepEqual(list[0].flameConfig?.bodyGroups, ["eyes", "tail"]);
+  assert.equal(list[0].flameConfig?.zoneTop, 0.35);
+  assert.equal(list[0].flameConfig?.zoneBottom, 1.4);
+  assert.equal(list[0].flameConfig?.flameHeight, 1.3);
 
   assert.equal(list[1].x, 10);
   assert.equal(list[1].width, 60);
   assert.equal(list[1].flameConfig, undefined);
 });
 
-test("classifyPartGroup 准确识别中英日 Live2D 部位名称并过滤工程占位容器", () => {
-  assert.equal(classifyPartGroup("左眼"), "eyes");
-  assert.equal(classifyPartGroup("厚度头发"), "hair");
-  assert.equal(classifyPartGroup("尾巴"), "tail");
-  assert.equal(classifyPartGroup("手臂→"), "arms");
-  assert.equal(classifyPartGroup("左腿"), "legs");
-  assert.equal(classifyPartGroup("头"), "head");
-  assert.equal(classifyPartGroup("胸衣"), "torso");
-  assert.equal(classifyPartGroup("RightHandMesh"), "arms");
-  assert.equal(classifyPartGroup("文件夹1"), null);
+test("computeFlameZoneGain 在头顶/躯干/脚底区间平滑插值并在越界时安全夹紧", () => {
+  const bottomV = 0.1;
+  const topV = 0.9;
+  const zoneTop = 0.2;
+  const zoneMid = 1.0;
+  const zoneBottom = 1.6;
 
-  assert.equal(isGenericPartLabel("文件夹1"), true);
-  assert.equal(isGenericPartLabel("359大肥鱼公皮-导入.psd"), true);
-  assert.equal(isGenericPartLabel("手臂→"), false);
+  // 头顶与头顶上方夹紧到 zoneTop
+  assert.ok(Math.abs(computeFlameZoneGain(0.9, bottomV, topV, zoneTop, zoneMid, zoneBottom) - 0.2) < 1e-6);
+  assert.ok(Math.abs(computeFlameZoneGain(0.99, bottomV, topV, zoneTop, zoneMid, zoneBottom) - 0.2) < 1e-6);
+
+  // 躯干中段（h=0.48 -> v = 0.9 - 0.48 * 0.8 = 0.516）接近 zoneMid
+  assert.ok(Math.abs(computeFlameZoneGain(0.516, bottomV, topV, zoneTop, zoneMid, zoneBottom) - 1.0) < 1e-6);
+
+  // 脚底与脚底下方夹紧到 zoneBottom
+  assert.ok(Math.abs(computeFlameZoneGain(0.1, bottomV, topV, zoneTop, zoneMid, zoneBottom) - 1.6) < 1e-6);
+  assert.ok(Math.abs(computeFlameZoneGain(0.01, bottomV, topV, zoneTop, zoneMid, zoneBottom) - 1.6) < 1e-6);
+
+  // 头肩过渡区单调递增
+  const gUpper = computeFlameZoneGain(0.74, bottomV, topV, zoneTop, zoneMid, zoneBottom);
+  const gShoulder = computeFlameZoneGain(0.62, bottomV, topV, zoneTop, zoneMid, zoneBottom);
+  assert.ok(gUpper > zoneTop && gShoulder > gUpper && gShoulder < zoneMid);
 });
 
-test("barycentricInTriangle 与 projectPointWithMatrix 正确计算命中重心与矩阵变换", () => {
-  const inside = barycentricInTriangle(0.25, 0.25, 0, 0, 1, 0, 0, 1);
-  assert.ok(inside);
-  assert.ok(Math.abs(inside[0] - 0.5) < 1e-6);
-  assert.ok(Math.abs(inside[1] - 0.25) < 1e-6);
-  assert.ok(Math.abs(inside[2] - 0.25) < 1e-6);
+test("measureSilhouetteVerticalBounds 正确提取 WebGL V 垂直边界并过滤单像素噪点", () => {
+  const w = 100;
+  const h = 100;
+  const rgba = new Uint8ClampedArray(w * h * 4);
 
-  const outside = barycentricInTriangle(0.8, 0.8, 0, 0, 1, 0, 0, 1);
-  assert.equal(outside, null);
+  // 第 2 行放 1 个孤立噪点（低于 rowThreshold=2），应被忽略
+  rgba[(2 * w + 5) * 4 + 3] = 255;
 
-  // 列主序 4x4 矩阵（scale=(2, 3), translate=(0.5, -0.25)）
-  const mat = new Float32Array([
-    2, 0, 0, 0,
-    0, 3, 0, 0,
-    0, 0, 1, 0,
-    0.5, -0.25, 0, 1,
-  ]);
-  const [px, py] = projectPointWithMatrix(mat, 0.25, 0.5);
-  assert.ok(Math.abs(px - 1.0) < 1e-6);
-  assert.ok(Math.abs(py - 1.25) < 1e-6);
+  // 第 10..89 行放主体像素（每行 10 个不透明像素）
+  for (let y = 10; y <= 89; y += 1) {
+    for (let x = 40; x < 50; x += 1) {
+      rgba[(y * w + x) * 4 + 3] = 255;
+    }
+  }
+
+  const measured = measureSilhouetteVerticalBounds(rgba, w, h);
+  assert.equal(measured.found, true);
+  // topV = 1 - 10/100 = 0.9, bottomV = 1 - 90/100 = 0.1
+  assert.ok(Math.abs(measured.topV - 0.9) < 1e-6);
+  assert.ok(Math.abs(measured.bottomV - 0.1) < 1e-6);
+
+  // 空画布回退默认值
+  const empty = measureSilhouetteVerticalBounds(new Uint8ClampedArray(w * h * 4), w, h);
+  assert.equal(empty.found, false);
+  assert.equal(empty.bottomV, 0.05);
+  assert.equal(empty.topV, 0.95);
 });

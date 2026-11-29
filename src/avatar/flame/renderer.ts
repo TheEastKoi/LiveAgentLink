@@ -1,20 +1,18 @@
+import type { DanceFlameSource } from "../dance/alignment";
 import { onAfterLive2dDraw, type AvatarLive2DModel } from "../live2d";
 import {
-  buildDrawableIndexMap,
-  cubismIdToString,
-  projectFlamePin,
-  resolveSelectedDrawables,
-  type CubismModelRuntime,
-} from "./parts";
-import { hexToRgb01, type FlameEffectConfig, type ProjectedFlamePin } from "./types";
+  hexToRgb01,
+  measureSilhouetteVerticalBounds,
+  type FlameEffectConfig,
+} from "./types";
 
 export interface FlameAuraOptions {
   behindCanvas: HTMLCanvasElement;
   frontCanvas: HTMLCanvasElement;
   getModel: () => AvatarLive2DModel | null;
+  getDanceSource?: () => DanceFlameSource | null;
   getConfig: () => FlameEffectConfig;
   getOpacity: () => number;
-  onPinsProjected?: (pins: ProjectedFlamePin[]) => void;
 }
 
 export interface FlameAuraHandle {
@@ -32,46 +30,30 @@ void main() {
 }
 `;
 
-const MASK_VERTEX_SHADER = `
-attribute vec2 aPos;
-uniform mat4 uMvp;
-void main() {
-  gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
-}
-`;
-
-const MASK_FRAGMENT_SHADER = `
-precision mediump float;
-uniform float uAlpha;
-void main() {
-  gl_FragColor = vec4(uAlpha, uAlpha, uAlpha, uAlpha);
-}
-`;
-
 const FLAME_FRAGMENT_SHADER = `
 precision highp float;
 
 varying vec2 vUv;
 
 uniform sampler2D uLive2dTex;
-uniform sampler2D uPartMaskTex;
 uniform float uTime;
 uniform float uAspect;
-uniform int uMode;        // 0=silhouette, 1=parts, 2=both
 uniform int uPass;        // 0=behind, 1=front
 uniform int uLayerMode;   // 0=wrap, 1=behind, 2=front
-uniform float uHasPartMask;
 uniform vec3 uPrimaryColor;
 uniform vec3 uOuterColor;
 uniform vec3 uCoreColor;
 uniform float uIntensity;
 uniform float uSpread;
+uniform float uFlameHeight;
 uniform float uSpeed;
 uniform float uRimGlow;
 uniform float uEmbers;
 uniform float uOpacity;
-uniform vec4 uPinPos[16];  // (u, v_gl, radius, depthFlag: 0=auto, 1=front, -1=behind)
-uniform vec4 uPinMeta[16]; // (active, seed, 0, 0)
+uniform vec2 uCharBounds; // (bottomV, topV) in WebGL UV space
+uniform float uZoneTop;
+uniform float uZoneMid;
+uniform float uZoneBottom;
 
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -102,21 +84,17 @@ float fbm(vec2 p) {
   return v;
 }
 
-float sampleBaseMask(vec2 uv) {
-  vec2 cuv = clamp(uv, 0.0, 1.0);
-  float bodyAlpha = texture2D(uLive2dTex, cuv).a;
-  if (uMode == 0) {
-    return bodyAlpha;
-  }
-  if (uHasPartMask < 0.5) {
-    return uMode == 2 ? bodyAlpha * 0.85 : 0.0;
-  }
-  float partAlpha = texture2D(uPartMaskTex, cuv).a;
-  float maskedPart = min(bodyAlpha, partAlpha);
-  if (uMode == 1) {
-    return maskedPart;
-  }
-  return max(bodyAlpha * 0.82, maskedPart * 1.15);
+float computeZoneGain(float v) {
+  float span = max(0.08, uCharBounds.y - uCharBounds.x);
+  float h = clamp((uCharBounds.y - v) / span, 0.0, 1.0);
+  float topToMid = smoothstep(0.14, 0.48, h);
+  float midToBot = smoothstep(0.48, 0.84, h);
+  float g1 = mix(uZoneTop, uZoneMid, topToMid);
+  return mix(g1, uZoneBottom, midToBot);
+}
+
+float sampleBodyAlpha(vec2 uv) {
+  return texture2D(uLive2dTex, clamp(uv, 0.0, 1.0)).a;
 }
 
 float computeAuraField(vec2 uv, float t, float n1, float n2) {
@@ -126,74 +104,61 @@ float computeAuraField(vec2 uv, float t, float n1, float n2) {
   float sway = (n1 - 0.5) * 2.0;
   float turb = (n2 - 0.5) * 2.0;
 
-  // 紧贴人物外缘的内环高光与多向膨胀
-  float ring = 0.0;
-  ring += sampleBaseMask(uv + vec2( px.x * 0.28,  0.0));
-  ring += sampleBaseMask(uv + vec2(-px.x * 0.28,  0.0));
-  ring += sampleBaseMask(uv + vec2( 0.0,  px.y * 0.28));
-  ring += sampleBaseMask(uv + vec2( 0.0, -px.y * 0.34));
-  ring += sampleBaseMask(uv + vec2( px.x * 0.22, -px.y * 0.24));
-  ring += sampleBaseMask(uv + vec2(-px.x * 0.22, -px.y * 0.24));
-  ring /= 6.0;
+  // 紧贴人物外缘的内环高光与多向膨胀，同时按源采样点局部权重加权
+  float rawRing = 0.0;
+  float weightedRing = 0.0;
+  vec2 r0 = uv + vec2( px.x * 0.28,  0.0);
+  vec2 r1 = uv + vec2(-px.x * 0.28,  0.0);
+  vec2 r2 = uv + vec2( 0.0,  px.y * 0.28);
+  vec2 r3 = uv + vec2( 0.0, -px.y * 0.34);
+  vec2 r4 = uv + vec2( px.x * 0.22, -px.y * 0.24);
+  vec2 r5 = uv + vec2(-px.x * 0.22, -px.y * 0.24);
+  float a0 = sampleBodyAlpha(r0); rawRing += a0; weightedRing += a0 * computeZoneGain(r0.y);
+  float a1 = sampleBodyAlpha(r1); rawRing += a1; weightedRing += a1 * computeZoneGain(r1.y);
+  float a2 = sampleBodyAlpha(r2); rawRing += a2; weightedRing += a2 * computeZoneGain(r2.y);
+  float a3 = sampleBodyAlpha(r3); rawRing += a3; weightedRing += a3 * computeZoneGain(r3.y);
+  float a4 = sampleBodyAlpha(r4); rawRing += a4; weightedRing += a4 * computeZoneGain(r4.y);
+  float a5 = sampleBodyAlpha(r5); rawRing += a5; weightedRing += a5 * computeZoneGain(r5.y);
+  rawRing /= 6.0;
+  weightedRing /= 6.0;
+  float avgZoneRing = rawRing > 0.001 ? weightedRing / rawRing : 0.0;
 
   // 向上升腾的多层流体火舌（采样点向下方及外侧回溯，叠加 FBM 涡流）
-  float plume = 0.0;
+  float rawPlume = 0.0;
+  float weightedPlume = 0.0;
   float wSum = 0.0;
   for (int i = 1; i <= 8; i++) {
     float fi = float(i) / 8.0;
-    float rise = fi * 1.65;
+    float rise = fi * 1.65 * uFlameHeight;
     float jitterX = sway * (0.28 + fi * 0.72) + sin(uv.y * 18.0 - t * 4.5 + fi * 4.0) * 0.14;
     float jitterY = rise + turb * 0.22 * fi;
     vec2 sUv1 = uv + vec2((jitterX + 0.32 * fi) * px.x, -jitterY * px.y);
     vec2 sUv2 = uv + vec2((jitterX - 0.32 * fi) * px.x, -jitterY * px.y);
-    float s = max(sampleBaseMask(sUv1), sampleBaseMask(sUv2));
+    float s1 = sampleBodyAlpha(sUv1);
+    float s2 = sampleBodyAlpha(sUv2);
+    float g1 = computeZoneGain(sUv1.y);
+    float g2 = computeZoneGain(sUv2.y);
     float weight = (1.0 - fi * 0.72);
-    plume += s * weight;
+    rawPlume += max(s1, s2) * weight;
+    weightedPlume += max(s1 * g1, s2 * g2) * weight;
     wSum += weight;
   }
-  plume /= max(0.001, wSum);
+  rawPlume /= max(0.001, wSum);
+  weightedPlume /= max(0.001, wSum);
+  float avgZonePlume = rawPlume > 0.001 ? weightedPlume / rawPlume : 0.0;
 
   // 局部侵蚀火舌，避免出现单调椭圆糊边
   float lickNoise = smoothstep(0.24, 0.78, n1 * 0.65 + n2 * 0.35);
-  float bodyMask = sampleBaseMask(uv);
-  float innerGlow = smoothstep(0.06, 0.45, ring) * (0.85 + 0.3 * n2);
-  float flames = smoothstep(0.05, 0.68, plume * (0.62 + 0.78 * lickNoise));
+  float bodyMask = sampleBodyAlpha(uv) * computeZoneGain(uv.y);
+  float innerGlow = smoothstep(0.06, 0.45, rawRing) * (0.85 + 0.3 * n2) * avgZoneRing;
+  float flames = smoothstep(0.05, 0.68, rawPlume * (0.62 + 0.78 * lickNoise)) * avgZonePlume;
   float outerAura = max(innerGlow * 0.95, flames * 1.12);
 
   // 人物实心内部略微压低背后火焰，但保留边缘穿插感
   return max(outerAura, bodyMask * 0.42);
 }
 
-float computePinFlames(vec2 uv, float t, float passSel) {
-  float sum = 0.0;
-  for (int i = 0; i < 16; i++) {
-    if (uPinMeta[i].x < 0.5) continue;
-    float depthFlag = uPinPos[i].w;
-    bool belongFront = (uLayerMode == 2) || (depthFlag > 0.5) || (uLayerMode == 0 && depthFlag > -0.5);
-    bool wantThisPass = (passSel > 0.5) ? belongFront : (!belongFront || uLayerMode == 1);
-    if (!wantThisPass) continue;
-
-    vec2 p = uPinPos[i].xy;
-    float rad = max(0.015, uPinPos[i].z * uSpread);
-    vec2 d = uv - p;
-    d.x *= uAspect;
-
-    // 火苗主体向上拉伸，底部圆润收拢，上方扭曲摇曳
-    float seed = uPinMeta[i].y;
-    float nPin = fbm(vec2(d.x / rad * 2.4 + seed, d.y / rad * 1.8 - t * 3.1 + seed));
-    float dyShift = clamp(d.y / (rad * 2.4), -0.4, 1.4);
-    float swayPin = (nPin - 0.5) * rad * (0.45 + max(0.0, dyShift) * 0.75);
-    vec2 warped = vec2(d.x - swayPin, d.y * (d.y > 0.0 ? 0.56 : 1.18) - rad * 0.25);
-
-    float dist = length(warped) / rad;
-    float teardrop = smoothstep(1.18, 0.05, dist + (nPin - 0.45) * 0.48);
-    float corePin = smoothstep(0.55, 0.02, dist) * 0.65;
-    sum = max(sum, teardrop + corePin);
-  }
-  return sum;
-}
-
-float computeEmbers(vec2 uv, float t, float maskHere, float pinEnergy) {
+float computeEmbers(vec2 uv, float t, float maskHere) {
   if (uEmbers <= 0.01) return 0.0;
   float glow = 0.0;
   for (int layer = 0; layer < 2; layer++) {
@@ -214,7 +179,7 @@ float computeEmbers(vec2 uv, float t, float maskHere, float pinEnergy) {
       glow += spark;
     }
   }
-  float zone = clamp(maskHere * 1.8 + pinEnergy * 1.6, 0.0, 1.0);
+  float zone = clamp(maskHere * 1.8, 0.0, 1.0);
   return glow * zone * uEmbers;
 }
 
@@ -229,58 +194,56 @@ void main() {
   float n1 = fbm(noiseUv);
   float n2 = fbm(noiseUv * 1.85 + vec2(sin(t * 0.7) * 0.8, -t * 1.1));
 
-  float bodyAlpha = texture2D(uLive2dTex, vUv).a;
-  float baseMask = sampleBaseMask(vUv);
-  float pinHeat = computePinFlames(vUv, t, uPass == 1 ? 1.0 : 0.0);
+  float zoneHere = computeZoneGain(vUv.y);
+  float bodyAlpha = sampleBodyAlpha(vUv);
 
   float heat = 0.0;
-  float emberZone = baseMask;
+  float emberZone = bodyAlpha * zoneHere;
 
   if (uPass == 0) {
-    // Behind Pass：完整包裹于人物背后的流体升腾烈焰 + 背后深度挂点火焰
+    // Behind Pass：完整包裹于人物背后的流体升腾烈焰
     float aura = computeAuraField(vUv, t, n1, n2);
-    emberZone = max(baseMask, aura * 0.8);
-    float sparks = computeEmbers(vUv, t, emberZone, pinHeat);
-    heat = (aura * uIntensity + pinHeat * uIntensity * 1.15 + sparks * 0.95);
+    emberZone = max(bodyAlpha * zoneHere, aura * 0.8);
+    float sparks = computeEmbers(vUv, t, emberZone);
+    heat = aura * uIntensity + sparks * 0.95;
   } else {
     // Front Pass
     if (uLayerMode == 2) {
       // 纯前景模式：全套火焰均在人物前方
       float aura = computeAuraField(vUv, t, n1, n2);
-      emberZone = max(baseMask, aura * 0.8);
+      emberZone = max(bodyAlpha * zoneHere, aura * 0.8);
       float rim = 0.0;
       if (uRimGlow > 0.01) {
         vec2 o = vec2(0.012 * uSpread / max(0.35, uAspect), 0.012 * uSpread);
         float inner = min(
-          min(sampleBaseMask(vUv + vec2(o.x, 0.0)), sampleBaseMask(vUv - vec2(o.x, 0.0))),
-          min(sampleBaseMask(vUv + vec2(0.0, o.y)), sampleBaseMask(vUv - vec2(0.0, o.y)))
+          min(sampleBodyAlpha(vUv + vec2(o.x, 0.0)), sampleBodyAlpha(vUv - vec2(o.x, 0.0))),
+          min(sampleBodyAlpha(vUv + vec2(0.0, o.y)), sampleBodyAlpha(vUv - vec2(0.0, o.y)))
         );
-        rim = clamp(baseMask - inner, 0.0, 1.0) * (0.85 + 0.4 * n2) * uRimGlow * 1.35;
+        rim = clamp(bodyAlpha - inner, 0.0, 1.0) * zoneHere * (0.85 + 0.4 * n2) * uRimGlow * 1.35;
       }
-      float sparks = computeEmbers(vUv, t, emberZone, pinHeat);
-      heat = aura * uIntensity + rim + pinHeat * uIntensity * 1.18 + sparks * 1.1;
+      float sparks = computeEmbers(vUv, t, emberZone);
+      heat = aura * uIntensity + rim + sparks * 1.1;
     } else if (uLayerMode == 0) {
-      // Wrap 环绕模式：前景只画边缘贴光 + 挂点火焰 + 漂浮火星（绝不糊住五官和衣服）
+      // Wrap 环绕模式：前景只画边缘贴光 + 漂浮火星（不糊住五官与服饰细节）
       float rim = 0.0;
       if (uRimGlow > 0.01) {
         vec2 o1 = vec2(0.0085 * uSpread / max(0.35, uAspect), 0.0085 * uSpread);
         vec2 o2 = o1 * 1.85;
         float erode1 = min(
-          min(sampleBaseMask(vUv + vec2(o1.x, 0.0)), sampleBaseMask(vUv - vec2(o1.x, 0.0))),
-          min(sampleBaseMask(vUv + vec2(0.0, o1.y)), sampleBaseMask(vUv - vec2(0.0, o1.y)))
+          min(sampleBodyAlpha(vUv + vec2(o1.x, 0.0)), sampleBodyAlpha(vUv - vec2(o1.x, 0.0))),
+          min(sampleBodyAlpha(vUv + vec2(0.0, o1.y)), sampleBodyAlpha(vUv - vec2(0.0, o1.y)))
         );
         float erode2 = min(
-          min(sampleBaseMask(vUv + vec2(o2.x, 0.0)), sampleBaseMask(vUv - vec2(o2.x, 0.0))),
-          min(sampleBaseMask(vUv + vec2(0.0, o2.y)), sampleBaseMask(vUv - vec2(0.0, o2.y)))
+          min(sampleBodyAlpha(vUv + vec2(o2.x, 0.0)), sampleBodyAlpha(vUv - vec2(o2.x, 0.0))),
+          min(sampleBodyAlpha(vUv + vec2(0.0, o2.y)), sampleBodyAlpha(vUv - vec2(0.0, o2.y)))
         );
-        float edge = clamp(baseMask - erode1 * 0.65 - erode2 * 0.35, 0.0, 1.0);
-        // 人物外部一圈微薄辉光，自然衔接到背后火焰
+        float edge = clamp(bodyAlpha - erode1 * 0.65 - erode2 * 0.35, 0.0, 1.0) * zoneHere;
         float halo = smoothstep(0.05, 0.6, computeAuraField(vUv, t, n1, n2)) * (1.0 - bodyAlpha) * 0.32;
         rim = (edge * (0.95 + 0.45 * n2) + halo) * uRimGlow * 1.25;
         emberZone = clamp(edge + halo, 0.0, 1.0);
       }
-      float sparks = computeEmbers(vUv, t, max(emberZone, bodyAlpha * 0.35), pinHeat);
-      heat = rim + pinHeat * uIntensity * 1.22 + sparks * 1.15;
+      float sparks = computeEmbers(vUv, t, max(emberZone, bodyAlpha * zoneHere * 0.35));
+      heat = rim + sparks * 1.15;
     }
   }
 
@@ -348,12 +311,6 @@ function syncTargetSize(target: HTMLCanvasElement, w: number, h: number): Canvas
   return target.getContext("2d");
 }
 
-function buildSelectionKey(model: AvatarLive2DModel, config: FlameEffectConfig): string {
-  const cubism = model.model as unknown as CubismModelRuntime | null;
-  const partCount = cubism?.getPartCount?.() ?? 0;
-  return `${partCount}|${config.mode}|${config.bodyGroups.join(",")}|${config.partIds.join(",")}`;
-}
-
 export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   const glCanvas = document.createElement("canvas");
   const gl = glCanvas.getContext("webgl", {
@@ -368,20 +325,12 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   }
 
   let flameProg: WebGLProgram | null = null;
-  let maskProg: WebGLProgram | null = null;
   let quadBuf: WebGLBuffer | null = null;
-  let maskVbo: WebGLBuffer | null = null;
-  let maskIbo: WebGLBuffer | null = null;
   let live2dTex: WebGLTexture | null = null;
-  let partMaskTex: WebGLTexture | null = null;
-  let partMaskFbo: WebGLFramebuffer | null = null;
-  let maskW = 0;
-  let maskH = 0;
 
   try {
     flameProg = linkProgram(gl, QUAD_VERTEX_SHADER, FLAME_FRAGMENT_SHADER);
-    maskProg = linkProgram(gl, MASK_VERTEX_SHADER, MASK_FRAGMENT_SHADER);
-    if (!flameProg || !maskProg) throw new Error("flame program link failed");
+    if (!flameProg) throw new Error("flame program link failed");
 
     quadBuf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
@@ -396,113 +345,64 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
       gl.STATIC_DRAW,
     );
 
-    maskVbo = gl.createBuffer();
-    maskIbo = gl.createBuffer();
-
     live2dTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, live2dTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-    partMaskTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, partMaskTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-    partMaskFbo = gl.createFramebuffer();
   } catch {
     gl.deleteProgram(flameProg);
-    gl.deleteProgram(maskProg);
     gl.deleteBuffer(quadBuf);
-    gl.deleteBuffer(maskVbo);
-    gl.deleteBuffer(maskIbo);
     gl.deleteTexture(live2dTex);
-    gl.deleteTexture(partMaskTex);
-    gl.deleteFramebuffer(partMaskFbo);
     return { rebindModel: () => {}, stop: () => {} };
   }
 
   const uLive2dTex = gl.getUniformLocation(flameProg, "uLive2dTex");
-  const uPartMaskTex = gl.getUniformLocation(flameProg, "uPartMaskTex");
   const uTime = gl.getUniformLocation(flameProg, "uTime");
   const uAspect = gl.getUniformLocation(flameProg, "uAspect");
-  const uMode = gl.getUniformLocation(flameProg, "uMode");
   const uPass = gl.getUniformLocation(flameProg, "uPass");
   const uLayerMode = gl.getUniformLocation(flameProg, "uLayerMode");
-  const uHasPartMask = gl.getUniformLocation(flameProg, "uHasPartMask");
   const uPrimaryColor = gl.getUniformLocation(flameProg, "uPrimaryColor");
   const uOuterColor = gl.getUniformLocation(flameProg, "uOuterColor");
   const uCoreColor = gl.getUniformLocation(flameProg, "uCoreColor");
   const uIntensity = gl.getUniformLocation(flameProg, "uIntensity");
   const uSpread = gl.getUniformLocation(flameProg, "uSpread");
+  const uFlameHeight = gl.getUniformLocation(flameProg, "uFlameHeight");
   const uSpeed = gl.getUniformLocation(flameProg, "uSpeed");
   const uRimGlow = gl.getUniformLocation(flameProg, "uRimGlow");
   const uEmbers = gl.getUniformLocation(flameProg, "uEmbers");
   const uOpacity = gl.getUniformLocation(flameProg, "uOpacity");
-  const uPinPos = gl.getUniformLocation(flameProg, "uPinPos[0]");
-  const uPinMeta = gl.getUniformLocation(flameProg, "uPinMeta[0]");
+  const uCharBounds = gl.getUniformLocation(flameProg, "uCharBounds");
+  const uZoneTop = gl.getUniformLocation(flameProg, "uZoneTop");
+  const uZoneMid = gl.getUniformLocation(flameProg, "uZoneMid");
+  const uZoneBottom = gl.getUniformLocation(flameProg, "uZoneBottom");
 
   const aQuadPos = gl.getAttribLocation(flameProg, "aPos");
   const aQuadUv = gl.getAttribLocation(flameProg, "aUv");
-  const aMaskPos = gl.getAttribLocation(maskProg, "aPos");
-  const uMaskMvp = gl.getUniformLocation(maskProg, "uMvp");
-  const uMaskAlpha = gl.getAttribLocation(maskProg, "aPos") >= 0 ? gl.getUniformLocation(maskProg, "uAlpha") : null;
+
+  const danceCompositeCanvas = document.createElement("canvas");
+  const danceCompositeCtx = danceCompositeCanvas.getContext("2d");
+  const boundsProbeCanvas = document.createElement("canvas");
+  boundsProbeCanvas.width = 48;
+  boundsProbeCanvas.height = 64;
+  const boundsProbeCtx = boundsProbeCanvas.getContext("2d", { willReadFrequently: true });
 
   let disposed = false;
   let boundModel: AvatarLive2DModel | null = null;
   let unhookDraw: (() => void) | null = null;
-  let cachedSelectionKey = "";
-  let cachedSelection: { drawableIndices: number[]; partIndices: number[] } = {
-    drawableIndices: [],
-    partIndices: [],
-  };
-  let cachedDrawableMap: Map<string, number> = new Map();
-  let overriddenModel: AvatarLive2DModel | null = null;
-  const overriddenParts = new Set<number>();
-  let lastPinEmitAt = 0;
-  let lastPinSignature = "";
+  let lastSourceKind: "none" | "live2d" | "dance" = "none";
+  let hasBounds = false;
+  let smoothBottomV = 0.05;
+  let smoothTopV = 0.95;
+  let lastBoundsProbeAt = 0;
   const startTime = performance.now();
   let fallbackRaf = 0;
 
-  const clearPartOverrides = () => {
-    const cubism = overriddenModel?.model as unknown as CubismModelRuntime | undefined;
-    if (cubism && overriddenParts.size > 0) {
-      for (const pIdx of overriddenParts) {
-        try {
-          cubism.setPartScreenColorByRGBA?.(pIdx, 0, 0, 0, 0);
-          cubism.setOverrideColorForPartScreenColors?.(pIdx, false);
-        } catch {
-          // 忽略模型销毁时的异常
-        }
-      }
-    }
-    overriddenParts.clear();
-    overriddenModel = null;
-  };
-
-  const ensureMaskFboSize = (targetW: number, targetH: number) => {
-    const longest = Math.max(targetW, targetH);
-    const scale = longest > 256 ? 256 / longest : 1;
-    const nw = Math.max(64, Math.round(targetW * scale));
-    const nh = Math.max(64, Math.round(targetH * scale));
-    if (nw === maskW && nh === maskH) return;
-    maskW = nw;
-    maskH = nh;
-    gl.bindTexture(gl.TEXTURE_2D, partMaskTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, nw, nh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, partMaskFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, partMaskTex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  };
-
-  const pinPosArray = new Float32Array(16 * 4);
-  const pinMetaArray = new Float32Array(16 * 4);
-
-  const renderFrame = (model: AvatarLive2DModel | null) => {
+  const renderFrame = (
+    model: AvatarLive2DModel | null,
+    danceSource: DanceFlameSource | null,
+  ) => {
     if (disposed) return;
 
     const hostCanvas = options.behindCanvas;
@@ -523,17 +423,49 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     const opacity = Math.min(1, Math.max(0, options.getOpacity()));
     const config = options.getConfig();
 
-    if (opacity <= 0.004 || !model || !model.loaded || !model.canvas || model.canvas.width <= 0 || model.canvas.height <= 0) {
-      clearPartOverrides();
+    let sourceCanvas: HTMLCanvasElement | null = null;
+    let sourceKind: "none" | "live2d" | "dance" = "none";
+
+    if (opacity > 0.004) {
+      if (danceSource && danceCompositeCtx) {
+        if (danceCompositeCanvas.width !== renderW || danceCompositeCanvas.height !== renderH) {
+          danceCompositeCanvas.width = renderW;
+          danceCompositeCanvas.height = renderH;
+        }
+        danceCompositeCtx.clearRect(0, 0, renderW, renderH);
+        const sx = renderW / cw;
+        const sy = renderH / ch;
+        try {
+          danceCompositeCtx.drawImage(
+            danceSource.element,
+            danceSource.rect.left * sx,
+            danceSource.rect.top * sy,
+            danceSource.rect.width * sx,
+            danceSource.rect.height * sy,
+          );
+          sourceCanvas = danceCompositeCanvas;
+          sourceKind = "dance";
+        } catch {
+          sourceCanvas = null;
+        }
+      } else if (
+        model &&
+        model.loaded &&
+        model.canvas &&
+        model.canvas.width > 0 &&
+        model.canvas.height > 0
+      ) {
+        sourceCanvas = model.canvas;
+        sourceKind = "live2d";
+      }
+    }
+
+    if (!sourceCanvas || opacity <= 0.004) {
+      lastSourceKind = "none";
       const bCtx = syncTargetSize(options.behindCanvas, renderW, renderH);
       const fCtx = syncTargetSize(options.frontCanvas, renderW, renderH);
       bCtx?.clearRect(0, 0, renderW, renderH);
       fCtx?.clearRect(0, 0, renderW, renderH);
-      if (options.onPinsProjected && config.pins.length > 0) {
-        options.onPinsProjected(
-          config.pins.map((p) => projectFlamePin(null, p)),
-        );
-      }
       return;
     }
 
@@ -541,150 +473,65 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
       glCanvas.width = renderW;
       glCanvas.height = renderH;
     }
-    ensureMaskFboSize(renderW, renderH);
-
-    // 1. 解析并缓存所选部件列表
-    const selKey = buildSelectionKey(model, config);
-    if (selKey !== cachedSelectionKey) {
-      cachedSelectionKey = selKey;
-      cachedSelection = resolveSelectedDrawables(model, config);
-      cachedDrawableMap = buildDrawableIndexMap(model);
-    }
-
-    // 2. 投影并上报挂点坐标
-    pinPosArray.fill(0);
-    pinMetaArray.fill(0);
-    const projectedPins: ProjectedFlamePin[] = [];
-    const pinPartIndices = new Set<number>();
-    const cubism = model.model as unknown as CubismModelRuntime | null;
-
-    for (let i = 0; i < Math.min(16, config.pins.length); i += 1) {
-      const pin = config.pins[i];
-      const proj = projectFlamePin(model, pin, cachedDrawableMap);
-      projectedPins.push(proj);
-      if (proj.visible) {
-        const idx4 = i * 4;
-        pinPosArray[idx4] = proj.x;
-        pinPosArray[idx4 + 1] = 1 - proj.y;
-        pinPosArray[idx4 + 2] = 0.048 * pin.scale * proj.scaleFactor;
-        pinPosArray[idx4 + 3] = pin.depth === "front" ? 1 : pin.depth === "behind" ? -1 : 0;
-        pinMetaArray[idx4] = 1;
-        pinMetaArray[idx4 + 1] = (i + 1) * 3.17;
-      }
-      if (cubism) {
-        const dIdx = cachedDrawableMap.get(pin.drawableId);
-        if (dIdx !== undefined) {
-          const pIdx = cubism.getDrawableParentPartIndex(dIdx);
-          if (pIdx >= 0) pinPartIndices.add(pIdx);
-        }
-      }
-    }
 
     const now = performance.now();
-    if (options.onPinsProjected && (now - lastPinEmitAt > 66 || projectedPins.length !== lastPinSignature.length)) {
-      const sig = projectedPins.map((p) => `${p.id}:${p.x.toFixed(3)},${p.y.toFixed(3)},${p.visible}`).join("|");
-      if (sig !== lastPinSignature || now - lastPinEmitAt > 250) {
-        lastPinSignature = sig;
-        lastPinEmitAt = now;
-        options.onPinsProjected(projectedPins);
-      }
-    }
+    const uniformZones =
+      Math.abs(config.zoneTop - config.zoneMid) < 0.005 &&
+      Math.abs(config.zoneMid - config.zoneBottom) < 0.005;
 
-    // 3. 可选角色部位火光 ScreenColor 映射
-    const [pr, pg, pb] = hexToRgb01(config.primaryColor);
-    const targetGlowParts = new Set<number>();
-    if (config.partGlow > 0.01 && cubism) {
-      if (config.mode !== "silhouette") {
-        for (const p of cachedSelection.partIndices) targetGlowParts.add(p);
-      }
-      for (const p of pinPartIndices) targetGlowParts.add(p);
-    }
-
-    if (cubism && targetGlowParts.size > 0) {
-      if (overriddenModel && overriddenModel !== model) {
-        clearPartOverrides();
-      }
-      overriddenModel = model;
-      for (const oldPart of Array.from(overriddenParts)) {
-        if (!targetGlowParts.has(oldPart)) {
-          try {
-            cubism.setPartScreenColorByRGBA?.(oldPart, 0, 0, 0, 0);
-            cubism.setOverrideColorForPartScreenColors?.(oldPart, false);
-          } catch {
-            // ignore
+    if (
+      !uniformZones &&
+      boundsProbeCtx &&
+      (!hasBounds || sourceKind !== lastSourceKind || now - lastBoundsProbeAt >= 90)
+    ) {
+      lastBoundsProbeAt = now;
+      boundsProbeCtx.clearRect(0, 0, boundsProbeCanvas.width, boundsProbeCanvas.height);
+      try {
+        boundsProbeCtx.drawImage(
+          sourceCanvas,
+          0,
+          0,
+          boundsProbeCanvas.width,
+          boundsProbeCanvas.height,
+        );
+        const img = boundsProbeCtx.getImageData(
+          0,
+          0,
+          boundsProbeCanvas.width,
+          boundsProbeCanvas.height,
+        );
+        const measured = measureSilhouetteVerticalBounds(
+          img.data,
+          boundsProbeCanvas.width,
+          boundsProbeCanvas.height,
+        );
+        if (measured.found) {
+          if (!hasBounds || sourceKind !== lastSourceKind) {
+            smoothBottomV = measured.bottomV;
+            smoothTopV = measured.topV;
+            hasBounds = true;
+          } else {
+            smoothBottomV += (measured.bottomV - smoothBottomV) * 0.35;
+            smoothTopV += (measured.topV - smoothTopV) * 0.35;
           }
-          overriddenParts.delete(oldPart);
         }
+      } catch {
+        // 忽略偶发未就绪读取异常
       }
-      const timeSec = (now - startTime) * 0.001;
-      const flicker = 0.85 + 0.15 * Math.sin(timeSec * 11.0 * config.speed);
-      const glow = config.partGlow * 0.34 * opacity * flicker;
-      for (const pIdx of targetGlowParts) {
-        try {
-          cubism.setOverrideColorForPartScreenColors?.(pIdx, true);
-          cubism.setPartScreenColorByRGBA?.(pIdx, pr * glow, pg * glow, pb * glow, 0);
-          overriddenParts.add(pIdx);
-        } catch {
-          // ignore
-        }
-      }
-    } else {
-      clearPartOverrides();
     }
+    lastSourceKind = sourceKind;
 
-    // 4. 上传 Live2D 当前帧到纹理
+    // 上传当前帧人物剪影（Live2D 或舞蹈视频帧）到 WebGL 纹理
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, live2dTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
     try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, model.canvas);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
     } catch {
       return;
     }
 
-    // 5. 若选择具体部位或混合模式，渲染选中部位精确网格遮罩到 FBO
-    let hasPartMask = 0;
-    if (
-      config.mode !== "silhouette" &&
-      cachedSelection.drawableIndices.length > 0 &&
-      cubism &&
-      model.projection
-    ) {
-      hasPartMask = 1;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, partMaskFbo);
-      gl.viewport(0, 0, maskW, maskH);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.disable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(maskProg);
-      gl.uniformMatrix4fv(uMaskMvp, false, model.projection.getArray());
-
-      gl.enableVertexAttribArray(aMaskPos);
-      for (const dIdx of cachedSelection.drawableIndices) {
-        if (!cubism.getDrawableDynamicFlagIsVisible(dIdx)) continue;
-        const dAlpha = cubism.getDrawableOpacity(dIdx);
-        if (dAlpha < 0.03) continue;
-        const vCount = cubism.getDrawableVertexCount(dIdx);
-        const iCount = cubism.getDrawableVertexIndexCount(dIdx);
-        if (vCount <= 0 || iCount <= 0) continue;
-
-        const verts = cubism.getDrawableVertexPositions(dIdx);
-        const indices = cubism.getDrawableVertexIndices(dIdx);
-        gl.bindBuffer(gl.ARRAY_BUFFER, maskVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, verts.subarray(0, vCount * 2), gl.DYNAMIC_DRAW);
-        gl.vertexAttribPointer(aMaskPos, 2, gl.FLOAT, false, 0, 0);
-
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, maskIbo);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices.subarray(0, iCount), gl.DYNAMIC_DRAW);
-        if (uMaskAlpha) gl.uniform1f(uMaskAlpha, Math.min(1, dAlpha));
-        gl.drawElements(gl.TRIANGLES, iCount, gl.UNSIGNED_SHORT, 0);
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    }
-
-    // 6. 绑定火焰主程序参数
+    // 绑定火焰主程序参数
     gl.viewport(0, 0, renderW, renderH);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
@@ -699,31 +546,29 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, live2dTex);
     gl.uniform1i(uLive2dTex, 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, partMaskTex);
-    gl.uniform1i(uPartMaskTex, 1);
 
+    const [pr, pg, pb] = hexToRgb01(config.primaryColor);
     const [or, og, ob] = hexToRgb01(config.outerColor);
     const [cr, cg, cb] = hexToRgb01(config.coreColor);
-    const modeCode = config.mode === "parts" ? 1 : config.mode === "both" ? 2 : 0;
     const layerCode = config.layerMode === "behind" ? 1 : config.layerMode === "front" ? 2 : 0;
 
     gl.uniform1f(uTime, (now - startTime) * 0.001);
     gl.uniform1f(uAspect, renderW / Math.max(1, renderH));
-    gl.uniform1i(uMode, modeCode);
     gl.uniform1i(uLayerMode, layerCode);
-    gl.uniform1f(uHasPartMask, hasPartMask);
     gl.uniform3f(uPrimaryColor, pr, pg, pb);
     gl.uniform3f(uOuterColor, or, og, ob);
     gl.uniform3f(uCoreColor, cr, cg, cb);
     gl.uniform1f(uIntensity, config.intensity);
     gl.uniform1f(uSpread, config.spread);
+    gl.uniform1f(uFlameHeight, config.flameHeight);
     gl.uniform1f(uSpeed, config.speed);
     gl.uniform1f(uRimGlow, config.rimGlow);
     gl.uniform1f(uEmbers, config.embers);
     gl.uniform1f(uOpacity, opacity);
-    gl.uniform4fv(uPinPos, pinPosArray);
-    gl.uniform4fv(uPinMeta, pinMetaArray);
+    gl.uniform2f(uCharBounds, smoothBottomV, smoothTopV);
+    gl.uniform1f(uZoneTop, config.zoneTop);
+    gl.uniform1f(uZoneMid, config.zoneMid);
+    gl.uniform1f(uZoneBottom, config.zoneBottom);
 
     const drawBehind = config.layerMode !== "front";
     const drawFront = config.layerMode !== "behind";
@@ -757,34 +602,42 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   const rebindModel = () => {
     if (disposed) return;
     const nextModel = options.getModel();
+    const danceSource = options.getDanceSource?.() ?? null;
     if (nextModel === boundModel) {
-      cachedSelectionKey = "";
-      renderFrame(boundModel);
+      renderFrame(boundModel, danceSource);
       return;
     }
     unhookDraw?.();
     unhookDraw = null;
-    clearPartOverrides();
     boundModel = nextModel;
-    cachedSelectionKey = "";
-    cachedDrawableMap.clear();
 
     if (nextModel) {
-      unhookDraw = onAfterLive2dDraw(nextModel, () => renderFrame(nextModel));
-      renderFrame(nextModel);
+      unhookDraw = onAfterLive2dDraw(nextModel, () => {
+        if (!options.getDanceSource?.()) {
+          renderFrame(nextModel, null);
+        }
+      });
+      renderFrame(nextModel, danceSource);
     } else {
-      renderFrame(null);
+      renderFrame(null, danceSource);
     }
   };
 
-  // 保底轮询：模型切换瞬间或暂停状态下也维持挂钩对齐与配置热响应
+  // 保底轮询：驱动舞蹈帧火焰、模型切换瞬间与退舞切回 Live2D
   const fallbackTick = () => {
     if (disposed) return;
-    const current = options.getModel();
-    if (current !== boundModel) {
-      rebindModel();
-    } else if (!current) {
-      renderFrame(null);
+    if (!document.hidden) {
+      const current = options.getModel();
+      const danceSource = options.getDanceSource?.() ?? null;
+      if (danceSource) {
+        renderFrame(current, danceSource);
+      } else if (current !== boundModel) {
+        rebindModel();
+      } else if (lastSourceKind === "dance") {
+        renderFrame(current, null);
+      } else if (!current) {
+        renderFrame(null, null);
+      }
     }
     fallbackRaf = window.requestAnimationFrame(fallbackTick);
   };
@@ -792,14 +645,10 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   rebindModel();
   fallbackRaf = window.requestAnimationFrame(fallbackTick);
 
-  // 触发一帧立即渲染，避免停顿状态添加特效后等待下一 RAF
   const active = options.getModel();
-  if (active) {
+  if (active && !options.getDanceSource?.()) {
     (active as unknown as { unthrottledUpdate?: () => void }).unthrottledUpdate?.();
   }
-
-  // 防 lint 未使用告警：cubismIdToString 由 parts.ts 统一管理
-  void cubismIdToString;
 
   return {
     rebindModel,
@@ -809,17 +658,11 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
       window.cancelAnimationFrame(fallbackRaf);
       unhookDraw?.();
       unhookDraw = null;
-      clearPartOverrides();
       clearCanvas2d(options.behindCanvas);
       clearCanvas2d(options.frontCanvas);
       gl.deleteProgram(flameProg);
-      gl.deleteProgram(maskProg);
       gl.deleteBuffer(quadBuf);
-      gl.deleteBuffer(maskVbo);
-      gl.deleteBuffer(maskIbo);
       gl.deleteTexture(live2dTex);
-      gl.deleteTexture(partMaskTex);
-      gl.deleteFramebuffer(partMaskFbo);
     },
   };
 }

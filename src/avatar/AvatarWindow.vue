@@ -196,12 +196,14 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
           behindCanvas,
           frontCanvas,
           getModel: () => (renderMode.value === "live2d" ? l2d : null),
+          getDanceSource: () =>
+            danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
           getConfig: () =>
             decorations.value.find((item) => item.id === decorId)?.flameConfig ??
             decor.flameConfig ??
             defaultFlameConfig(),
           getOpacity: () => {
-            if (renderMode.value !== "live2d" || danceVisible.value) return 0;
+            if (renderMode.value !== "live2d") return 0;
             const current = decorations.value.find((item) => item.id === decorId);
             if (!current || !current.enabled) return 0;
             return (current.opacity ?? 100) / 100;
@@ -254,6 +256,7 @@ let sizeReportTimer = 0;
 let cachedState: Live2dUiState | null = null;
 
 const live2dAnchor = ref<DanceAnchorBox>({ centerX: 384, footY: 400, height: 340 });
+const danceOverlayRef = ref<InstanceType<typeof DanceOverlay>>();
 const activeDance = ref<DanceAsset | null>(null);
 const activeDanceUrl = ref("");
 const activeDanceTaskId = ref("");
@@ -1036,6 +1039,7 @@ onBeforeUnmount(() => {
       />
       <DanceOverlay
         v-if="renderMode === 'live2d' && activeDance && activeDanceUrl"
+        ref="danceOverlayRef"
         :dance="activeDance"
         :video-url="activeDanceUrl"
         :anchor="live2dAnchor"
@@ -1122,8 +1126,6 @@ onBeforeUnmount(() => {
               height: '100%',
               pointerEvents: 'none',
               zIndex: 9,
-              opacity: danceVisible ? 0 : 1,
-              transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
             }"
           />
           <canvas
@@ -1137,8 +1139,6 @@ onBeforeUnmount(() => {
               height: '100%',
               pointerEvents: 'none',
               zIndex: 11,
-              opacity: danceVisible ? 0 : 1,
-              transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
             }"
           />
         </template>

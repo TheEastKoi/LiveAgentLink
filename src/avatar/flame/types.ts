@@ -1,22 +1,8 @@
-export type FlameRenderMode = "silhouette" | "parts" | "both";
 export type FlameLayerMode = "wrap" | "behind" | "front";
 export type FlamePresetId = "purple" | "fire" | "blue" | "cyan" | "pink" | "gold" | "custom";
-export type FlameBodyGroupId = "head" | "hair" | "eyes" | "torso" | "arms" | "legs" | "tail";
-
-export interface FlamePinPoint {
-  id: string;
-  label: string;
-  drawableId: string;
-  triangle: [number, number, number];
-  barycentric: [number, number, number];
-  scale: number;
-  depth: "auto" | "front" | "behind";
-  fallbackX: number;
-  fallbackY: number;
-}
+export type FlameZonePresetId = "balanced" | "protect-face" | "lower-burn" | "upper-halo";
 
 export interface FlameEffectConfig {
-  mode: FlameRenderMode;
   layerMode: FlameLayerMode;
   preset: FlamePresetId;
   primaryColor: string;
@@ -24,31 +10,13 @@ export interface FlameEffectConfig {
   coreColor: string;
   intensity: number;
   spread: number;
+  flameHeight: number;
   speed: number;
   rimGlow: number;
   embers: number;
-  partGlow: number;
-  bodyGroups: FlameBodyGroupId[];
-  partIds: string[];
-  pins: FlamePinPoint[];
-}
-
-export interface Live2dPartInfo {
-  id: string;
-  name: string;
-  displayLabel: string;
-  parentId: string;
-  drawableCount: number;
-  group: FlameBodyGroupId | null;
-}
-
-export interface ProjectedFlamePin {
-  id: string;
-  label: string;
-  x: number;
-  y: number;
-  visible: boolean;
-  scaleFactor: number;
+  zoneTop: number;
+  zoneMid: number;
+  zoneBottom: number;
 }
 
 export interface FlamePresetDef {
@@ -57,6 +25,14 @@ export interface FlamePresetDef {
   primaryColor: string;
   outerColor: string;
   coreColor: string;
+}
+
+export interface FlameZonePresetDef {
+  id: FlameZonePresetId;
+  label: string;
+  zoneTop: number;
+  zoneMid: number;
+  zoneBottom: number;
 }
 
 export const FLAME_PRESETS: FlamePresetDef[] = [
@@ -104,22 +80,46 @@ export const FLAME_PRESETS: FlamePresetDef[] = [
   },
 ];
 
-export const FLAME_BODY_GROUPS: Array<{ id: FlameBodyGroupId; label: string }> = [
-  { id: "head", label: "头部" },
-  { id: "hair", label: "头发" },
-  { id: "eyes", label: "双眼" },
-  { id: "torso", label: "上身躯干" },
-  { id: "arms", label: "手臂双手" },
-  { id: "legs", label: "下身双腿" },
-  { id: "tail", label: "尾巴配饰" },
+export const FLAME_ZONE_PRESETS: FlameZonePresetDef[] = [
+  {
+    id: "balanced",
+    label: "全身均衡",
+    zoneTop: 1.0,
+    zoneMid: 1.0,
+    zoneBottom: 1.0,
+  },
+  {
+    id: "protect-face",
+    label: "护脸弱头",
+    zoneTop: 0.35,
+    zoneMid: 1.0,
+    zoneBottom: 1.25,
+  },
+  {
+    id: "lower-burn",
+    label: "下身燃火",
+    zoneTop: 0.0,
+    zoneMid: 0.45,
+    zoneBottom: 1.5,
+  },
+  {
+    id: "upper-halo",
+    label: "上身光环",
+    zoneTop: 1.2,
+    zoneMid: 1.1,
+    zoneBottom: 0.25,
+  },
 ];
 
-const VALID_BODY_GROUPS = new Set<FlameBodyGroupId>(FLAME_BODY_GROUPS.map((g) => g.id));
 const VALID_PRESETS = new Set<FlamePresetId>([...FLAME_PRESETS.map((p) => p.id), "custom"]);
 
 function clampNum(value: unknown, min: number, max: number, fallback: number): number {
   const n = Number(value);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 function normalizeHex(value: unknown, fallback: string): string {
@@ -131,7 +131,6 @@ function normalizeHex(value: unknown, fallback: string): string {
 export function defaultFlameConfig(): FlameEffectConfig {
   const preset = FLAME_PRESETS[0];
   return {
-    mode: "silhouette",
     layerMode: "wrap",
     preset: "purple",
     primaryColor: preset.primaryColor,
@@ -139,46 +138,13 @@ export function defaultFlameConfig(): FlameEffectConfig {
     coreColor: preset.coreColor,
     intensity: 1.15,
     spread: 1.0,
+    flameHeight: 1.0,
     speed: 1.0,
     rimGlow: 0.85,
     embers: 0.8,
-    partGlow: 0.2,
-    bodyGroups: [],
-    partIds: [],
-    pins: [],
-  };
-}
-
-function normalizePin(raw: unknown, index: number): FlamePinPoint | null {
-  if (!raw || typeof raw !== "object") return null;
-  const item = raw as Partial<FlamePinPoint>;
-  const drawableId = typeof item.drawableId === "string" ? item.drawableId.trim() : "";
-  if (!drawableId) return null;
-  const tri = Array.isArray(item.triangle) && item.triangle.length === 3 ? item.triangle : [0, 0, 0];
-  const bary =
-    Array.isArray(item.barycentric) && item.barycentric.length === 3 ? item.barycentric : [1, 0, 0];
-  const b0 = Number.isFinite(Number(bary[0])) ? Number(bary[0]) : 1;
-  const b1 = Number.isFinite(Number(bary[1])) ? Number(bary[1]) : 0;
-  const b2 = Number.isFinite(Number(bary[2])) ? Number(bary[2]) : 0;
-  const bSum = b0 + b1 + b2;
-  const normBary: [number, number, number] =
-    Math.abs(bSum) > 1e-6 ? [b0 / bSum, b1 / bSum, b2 / bSum] : [1, 0, 0];
-
-  const depth = item.depth === "front" || item.depth === "behind" ? item.depth : "auto";
-  return {
-    id: typeof item.id === "string" && item.id ? item.id : `pin-${index + 1}`,
-    label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : `挂点 ${index + 1}`,
-    drawableId,
-    triangle: [
-      Math.max(0, Math.floor(Number(tri[0]) || 0)),
-      Math.max(0, Math.floor(Number(tri[1]) || 0)),
-      Math.max(0, Math.floor(Number(tri[2]) || 0)),
-    ],
-    barycentric: normBary,
-    scale: Math.round(clampNum(item.scale, 0.4, 2.2, 1.0) * 100) / 100,
-    depth,
-    fallbackX: clampNum(item.fallbackX, 0, 1, 0.5),
-    fallbackY: clampNum(item.fallbackY, 0, 1, 0.5),
+    zoneTop: 1.0,
+    zoneMid: 1.0,
+    zoneBottom: 1.0,
   };
 }
 
@@ -187,8 +153,6 @@ export function normalizeFlameConfig(raw: unknown): FlameEffectConfig {
   if (!raw || typeof raw !== "object") return base;
   const item = raw as Partial<FlameEffectConfig>;
 
-  const mode: FlameRenderMode =
-    item.mode === "parts" || item.mode === "both" ? item.mode : "silhouette";
   const layerMode: FlameLayerMode =
     item.layerMode === "behind" || item.layerMode === "front" ? item.layerMode : "wrap";
   const preset: FlamePresetId =
@@ -197,45 +161,21 @@ export function normalizeFlameConfig(raw: unknown): FlameEffectConfig {
       : "purple";
   const matchedPreset = FLAME_PRESETS.find((p) => p.id === preset);
 
-  const bodyGroups = Array.isArray(item.bodyGroups)
-    ? Array.from(
-        new Set(
-          item.bodyGroups.filter(
-            (g): g is FlameBodyGroupId => typeof g === "string" && VALID_BODY_GROUPS.has(g as FlameBodyGroupId),
-          ),
-        ),
-      )
-    : [];
-
-  const partIds = Array.isArray(item.partIds)
-    ? Array.from(
-        new Set(item.partIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)),
-      )
-    : [];
-
-  const pins = Array.isArray(item.pins)
-    ? item.pins
-        .map((pin, idx) => normalizePin(pin, idx))
-        .filter((pin): pin is FlamePinPoint => pin !== null)
-        .slice(0, 16)
-    : [];
-
   return {
-    mode,
     layerMode,
     preset,
     primaryColor: normalizeHex(item.primaryColor, matchedPreset?.primaryColor ?? base.primaryColor),
     outerColor: normalizeHex(item.outerColor, matchedPreset?.outerColor ?? base.outerColor),
     coreColor: normalizeHex(item.coreColor, matchedPreset?.coreColor ?? base.coreColor),
-    intensity: Math.round(clampNum(item.intensity, 0.2, 2.0, base.intensity) * 100) / 100,
-    spread: Math.round(clampNum(item.spread, 0.3, 2.2, base.spread) * 100) / 100,
-    speed: Math.round(clampNum(item.speed, 0.3, 2.5, base.speed) * 100) / 100,
-    rimGlow: Math.round(clampNum(item.rimGlow, 0, 1.5, base.rimGlow) * 100) / 100,
-    embers: Math.round(clampNum(item.embers, 0, 1.5, base.embers) * 100) / 100,
-    partGlow: Math.round(clampNum(item.partGlow, 0, 1.0, base.partGlow) * 100) / 100,
-    bodyGroups,
-    partIds,
-    pins,
+    intensity: round2(clampNum(item.intensity, 0.2, 2.0, base.intensity)),
+    spread: round2(clampNum(item.spread, 0.3, 2.2, base.spread)),
+    flameHeight: round2(clampNum(item.flameHeight, 0.3, 2.0, base.flameHeight)),
+    speed: round2(clampNum(item.speed, 0.3, 2.5, base.speed)),
+    rimGlow: round2(clampNum(item.rimGlow, 0, 1.5, base.rimGlow)),
+    embers: round2(clampNum(item.embers, 0, 1.5, base.embers)),
+    zoneTop: round2(clampNum(item.zoneTop, 0, 1.8, base.zoneTop)),
+    zoneMid: round2(clampNum(item.zoneMid, 0, 1.8, base.zoneMid)),
+    zoneBottom: round2(clampNum(item.zoneBottom, 0, 1.8, base.zoneBottom)),
   };
 }
 
@@ -249,4 +189,66 @@ export function hexToRgb01(hex: string): [number, number, number] {
     ];
   }
   return [0.75, 0.28, 1.0];
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * 与片元着色器对齐的三段式垂直局部火焰权重（头部 / 躯干 / 下身）。
+ * v 为 WebGL UV 纵坐标（0=画布底部，1=画布顶部）。
+ */
+export function computeFlameZoneGain(
+  v: number,
+  bottomV: number,
+  topV: number,
+  zoneTop: number,
+  zoneMid: number,
+  zoneBottom: number,
+): number {
+  const span = Math.max(0.08, topV - bottomV);
+  const h = Math.min(1, Math.max(0, (topV - v) / span));
+  const topToMid = smoothstep(0.14, 0.48, h);
+  const midToBot = smoothstep(0.48, 0.84, h);
+  const g1 = zoneTop + (zoneMid - zoneTop) * topToMid;
+  return g1 + (zoneBottom - g1) * midToBot;
+}
+
+/**
+ * 从 RGBA 剪影缓冲测量人物垂直边界，并转换为 WebGL UV 纵坐标（UNPACK_FLIP_Y_WEBGL = 1）。
+ */
+export function measureSilhouetteVerticalBounds(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): { found: boolean; bottomV: number; topV: number } {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return { found: false, bottomV: 0.05, topV: 0.95 };
+  }
+  const rowThreshold = Math.max(2, Math.floor(width * 0.02));
+  let minY = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 1) {
+    let rowCount = 0;
+    const rowBase = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      if (rgba[rowBase + x * 4 + 3] >= 28) {
+        rowCount += 1;
+      }
+    }
+    if (rowCount >= rowThreshold) {
+      if (minY < 0) minY = y;
+      maxY = y;
+    }
+  }
+  if (minY < 0 || maxY <= minY) {
+    return { found: false, bottomV: 0.05, topV: 0.95 };
+  }
+  return {
+    found: true,
+    bottomV: 1 - (maxY + 1) / height,
+    topV: 1 - minY / height,
+  };
 }

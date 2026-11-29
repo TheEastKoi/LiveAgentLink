@@ -162,7 +162,7 @@ export interface AvatarDecoration {
   effect: string;
   /** effect 类型：粒子大小倍率（0.4-2.5，缺省 1=原始大小），只影响飘落物/星星等粒子尺寸 */
   effectScale?: number;
-  /** effect === "flame" 类型：人物火焰专属配置（作用范围、部位列表、挂点与配色） */
+  /** effect === "flame" 类型：人物火焰专属配置（层级、头部/躯干/下身局部权重、形态与配色） */
   flameConfig?: FlameEffectConfig;
   /** text 类型的文字内容，其余类型为空串 */
   text: string;

@@ -12,6 +12,11 @@ export interface DancePlacementRect {
   height: number;
 }
 
+export interface DanceFlameSource {
+  element: HTMLCanvasElement | HTMLVideoElement;
+  rect: DancePlacementRect;
+}
+
 export interface MeasuredCharacterBounds {
   found: boolean;
   centerX: number;
