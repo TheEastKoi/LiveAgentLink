@@ -61,6 +61,8 @@ export interface ModelView {
 export interface DecorationScene {
   id: string;
   name: string;
+  /** 可选：该场景绑定的直播画面比例（如 9:16 竖屏 / 16:9 横屏） */
+  ratio?: WindowRatioId;
   /** 该场景保存的整套装扮元素 */
   decorations: AvatarDecoration[];
 }
@@ -242,8 +244,11 @@ export function normalizeDecorations(raw: unknown): AvatarDecoration[] {
         strokeColor,
         strokeWidth: clampNum(item.strokeWidth, 0, 12, 0),
         bold: item.bold === true,
-        pluginId:
-          kind === "plugin" && typeof item.pluginId === "string" ? item.pluginId : "",
+        pluginId: (() => {
+          const rawPluginId =
+            kind === "plugin" && typeof item.pluginId === "string" ? item.pluginId : "";
+          return rawPluginId === "gift-menu" ? "gift" : rawPluginId;
+        })(),
         pluginConfig:
           kind === "plugin" && item.pluginConfig && typeof item.pluginConfig === "object"
             ? { ...item.pluginConfig }
@@ -289,11 +294,19 @@ export function normalizeScenes(raw: unknown, legacyDecorations: unknown): Decor
   if (Array.isArray(raw) && raw.length) {
     const scenes = raw
       .filter((item): item is Partial<DecorationScene> => !!item && typeof item === "object")
-      .map((item, index) => ({
-        id: typeof item.id === "string" && item.id ? item.id : `scene-${Date.now()}-${index}`,
-        name: typeof item.name === "string" && item.name ? item.name : `场景${index + 1}`,
-        decorations: normalizeDecorations(item.decorations),
-      }));
+      .map((item, index) => {
+        const ratio =
+          typeof item.ratio === "string" &&
+          (item.ratio === "free" || WINDOW_RATIOS.some((r) => r.id === item.ratio))
+            ? (item.ratio as WindowRatioId)
+            : undefined;
+        return {
+          id: typeof item.id === "string" && item.id ? item.id : `scene-${Date.now()}-${index}`,
+          name: typeof item.name === "string" && item.name ? item.name : `场景${index + 1}`,
+          ...(ratio ? { ratio } : {}),
+          decorations: normalizeDecorations(item.decorations),
+        };
+      });
     if (scenes.length) return scenes;
   }
   return [
@@ -317,6 +330,7 @@ export function normalizeActingSettings(raw: unknown): ActingSettings {
       mouthForm: channels.mouthForm !== false,
       head: channels.head !== false,
       body: channels.body !== false,
+      ears: channels.ears !== false,
       breath: channels.breath !== false,
     },
   };

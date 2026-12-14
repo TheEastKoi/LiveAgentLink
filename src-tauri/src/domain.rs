@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +80,21 @@ pub struct AppSettings {
     pub breeze_ref_audio: String,
     /// 指令强度（1-10，design/direction 生效）
     pub breeze_cfg_scale: f64,
+    /// 本地 Breeze 推理代码目录（breeze-tts，留空则自动探测）
+    #[serde(default)]
+    pub breeze_repo_dir: String,
+    /// 本地 Breeze 模型权重目录（breeze-tts-2，留空则自动探测）
+    #[serde(default)]
+    pub breeze_model_dir: String,
+    /// 本地 Breeze 启动是否启用 --fast-backbone-decode --fast-depth-decoder 加速预热（默认关闭以适配 12GB 显存）
+    #[serde(default)]
+    pub breeze_fast_mode: bool,
+    /// 多语种自动切音色开关（Edge-TTS 按文本语种切换）
+    #[serde(default)]
+    pub auto_lang_voice: bool,
+    /// 按语种码覆盖默认音色（如 {"en": "en-US-AvaNeural", "ja": "ja-JP-NanamiNeural"}）
+    #[serde(default)]
+    pub voice_by_lang: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -98,6 +115,11 @@ impl Default for AppSettings {
             breeze_ref_text: String::new(),
             breeze_ref_audio: String::new(),
             breeze_cfg_scale: 4.0,
+            breeze_repo_dir: String::new(),
+            breeze_model_dir: String::new(),
+            breeze_fast_mode: false,
+            auto_lang_voice: false,
+            voice_by_lang: HashMap::new(),
         }
     }
 }

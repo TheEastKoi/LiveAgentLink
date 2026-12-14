@@ -1,21 +1,29 @@
+mod analytics;
 mod assistant;
 #[cfg(windows)]
 mod avatar_frame;
+mod breeze_local;
 mod bridge;
 mod danmaku;
 mod domain;
 mod engagement;
 mod engine;
 mod interaction;
+mod language;
 mod live2d;
 mod live3d;
+mod minigame;
 mod mock;
 mod news;
+mod persona;
+mod platforms;
 mod protocol;
 mod reply_queue;
+mod safety;
 mod song_intent;
 mod songs;
 mod storage;
+mod system_beat;
 mod topics;
 mod tts;
 
@@ -66,6 +74,18 @@ struct AppState {
     news: news::NewsCollector,
     /// 互动协调器（生成/分发双 worker）
     interaction: Arc<Interaction>,
+    /// Phase 3：限时 AI 人格 Buff
+    persona_modifiers: persona::PersonaModifierStore,
+    /// Phase 3：AI 轻互动小游戏引擎
+    minigame: minigame::MiniGameEngine,
+    /// Phase 4：多语种安全护栏
+    safety: safety::SafetyGuard,
+    /// Phase 4：单场 60 秒转化归因引擎
+    analytics: analytics::AnalyticsEngine,
+    /// Phase 5：多平台统一适配管理器
+    platform_manager: platforms::PlatformManager,
+    /// 系统音频输出环回节拍采集器（用于跟随外部点歌台播放器律动）
+    system_beat: system_beat::SystemBeatCapture,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,6 +341,246 @@ fn get_assistant_api_key(state: State<'_, AppState>) -> String {
 #[tauri::command]
 fn get_bridge_info(bridge: State<'_, BridgeService>) -> BridgeInfo {
     bridge.info()
+}
+
+#[tauri::command]
+fn get_danmaku_status(state: State<'_, AppState>) -> danmaku::DanmakuStatus {
+    state.danmaku.status()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DouyinGiftCatalogItem {
+    id: String,
+    name: String,
+    diamond_count: u64,
+    icon_url: String,
+}
+
+static DOUYIN_GIFT_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Vec<DouyinGiftCatalogItem>>> =
+    std::sync::OnceLock::new();
+static TIKTOK_GIFT_CACHE: std::sync::OnceLock<tokio::sync::RwLock<Vec<DouyinGiftCatalogItem>>> =
+    std::sync::OnceLock::new();
+
+fn extract_platform_gifts(value: &serde_json::Value, is_tiktok: bool) -> Vec<DouyinGiftCatalogItem> {
+    let mut raw_list: Vec<&serde_json::Value> = Vec::new();
+    if let Some(gifts) = value
+        .get("data")
+        .and_then(|d| d.get("gifts"))
+        .and_then(|g| g.as_array())
+    {
+        raw_list.extend(gifts.iter());
+    }
+    if let Some(pages) = value
+        .get("data")
+        .and_then(|d| d.get("pages"))
+        .and_then(|p| p.as_array())
+    {
+        for page in pages {
+            if let Some(gifts) = page.get("gifts").and_then(|g| g.as_array()) {
+                raw_list.extend(gifts.iter());
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in raw_list {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let icon_url = item
+            .get("image")
+            .and_then(|img| img.get("url_list"))
+            .and_then(|urls| urls.as_array())
+            .and_then(|urls| {
+                urls.iter()
+                    .filter_map(|u| u.as_str())
+                    .find(|u| u.starts_with("https://") || u.starts_with("http://"))
+            })
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        if icon_url.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(ToOwned::to_owned))
+            })
+            .unwrap_or_else(|| name.clone());
+        let diamond_count = item
+            .get("diamond_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default();
+        out.push(DouyinGiftCatalogItem {
+            id,
+            name,
+            diamond_count,
+            icon_url,
+        });
+    }
+
+    const POPULAR_DOUYIN_GIFTS: [&str; 16] = [
+        "小心心",
+        "玫瑰",
+        "大啤酒",
+        "啤酒",
+        "棒棒糖",
+        "鲜花",
+        "人气票",
+        "粉丝团灯牌",
+        "比心",
+        "蛋糕",
+        "墨镜",
+        "热气球",
+        "跑车",
+        "火箭",
+        "抖音1号",
+        "嘉年华",
+    ];
+    const POPULAR_TIKTOK_GIFTS: [&str; 14] = [
+        "Rose",
+        "Heart",
+        "Heart Me",
+        "Finger Heart",
+        "GG",
+        "Ice Cream Cone",
+        "Doughnut",
+        "Perfume",
+        "Hand Heart",
+        "Sunglasses",
+        "Corgi",
+        "Galaxy",
+        "Sports Car",
+        "Lion",
+    ];
+    let popular: &[&str] = if is_tiktok {
+        &POPULAR_TIKTOK_GIFTS
+    } else {
+        &POPULAR_DOUYIN_GIFTS
+    };
+    out.sort_by(|a, b| {
+        let rank_a = popular
+            .iter()
+            .position(|&p| p == a.name)
+            .unwrap_or(usize::MAX);
+        let rank_b = popular
+            .iter()
+            .position(|&p| p == b.name)
+            .unwrap_or(usize::MAX);
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| a.diamond_count.cmp(&b.diamond_count))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+#[tauri::command]
+async fn fetch_douyin_gift_catalog(
+    force_refresh: Option<bool>,
+) -> Result<Vec<DouyinGiftCatalogItem>, String> {
+    let cache = DOUYIN_GIFT_CACHE.get_or_init(|| tokio::sync::RwLock::new(Vec::new()));
+    if !force_refresh.unwrap_or(false) {
+        let guard = cache.read().await;
+        if !guard.is_empty() {
+            return Ok(guard.clone());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|error| format!("构建 HTTP 客户端失败：{error}"))?;
+    let endpoints = [
+        "https://live.douyin.com/webcast/gift/list/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web",
+        "https://webcast.amemv.com/webcast/gift/list/?aid=1128",
+    ];
+    let mut last_err = String::from("未能获取抖音礼物列表");
+    for url in endpoints {
+        let resp = client
+            .get(url)
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .header(reqwest::header::REFERER, "https://live.douyin.com/")
+            .send()
+            .await;
+        match resp {
+            Ok(res) if res.status().is_success() => match res.json::<serde_json::Value>().await {
+                Ok(json) => {
+                    let parsed = extract_platform_gifts(&json, false);
+                    if !parsed.is_empty() {
+                        *cache.write().await = parsed.clone();
+                        return Ok(parsed);
+                    }
+                    last_err = "抖音礼物接口返回空列表".to_owned();
+                }
+                Err(error) => last_err = format!("解析抖音礼物数据失败：{error}"),
+            },
+            Ok(res) => last_err = format!("抖音礼物接口状态异常：{}", res.status()),
+            Err(error) => last_err = format!("请求抖音礼物接口失败：{error}"),
+        }
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn fetch_platform_gift_catalog(
+    platform: String,
+    force_refresh: Option<bool>,
+) -> Result<Vec<DouyinGiftCatalogItem>, String> {
+    if !platform.eq_ignore_ascii_case("tiktok") {
+        return fetch_douyin_gift_catalog(force_refresh).await;
+    }
+
+    let cache = TIKTOK_GIFT_CACHE.get_or_init(|| tokio::sync::RwLock::new(Vec::new()));
+    if !force_refresh.unwrap_or(false) {
+        let guard = cache.read().await;
+        if !guard.is_empty() {
+            return Ok(guard.clone());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("构建 HTTP 客户端失败：{error}"))?;
+    let resp = client
+        .get("https://webcast.tiktok.com/webcast/gift/list/?aid=1988&app_name=tiktok_web&device_platform=web")
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header(reqwest::header::REFERER, "https://www.tiktok.com/")
+        .send()
+        .await;
+    match resp {
+        Ok(res) if res.status().is_success() => {
+            let json = res
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|error| format!("解析 TikTok 礼物数据失败：{error}"))?;
+            let parsed = extract_platform_gifts(&json, true);
+            if !parsed.is_empty() {
+                *cache.write().await = parsed.clone();
+                return Ok(parsed);
+            }
+            Err("TikTok 礼物接口返回空列表".to_owned())
+        }
+        Ok(res) => Err(format!("TikTok 礼物接口状态异常：{}", res.status())),
+        Err(error) => Err(format!("请求 TikTok 礼物接口失败：{error}")),
+    }
 }
 
 // ── 统一回复队列命令（技术方案第 7 节契约） ─────────────────────────────
@@ -733,6 +993,218 @@ async fn generate_motion_ai(
             vec![
                 serde_json::json!({ "role": "system", "content": system }),
                 serde_json::json!({ "role": "user", "content": content }),
+            ],
+        )
+        .await?;
+    Ok(text)
+}
+
+/// 智能礼物编排：复用全局 AI 配置（state.assistant.generate_with），根据当前平台礼物价值与可用舞台资源生成礼物触发组合 JSON。
+#[tauri::command]
+async fn generate_gift_choreography_ai(
+    prompt: String,
+    platform: String,
+    resource_catalog: String,
+    gift_catalog: String,
+    tier_count: Option<usize>,
+    current_triggers: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if prompt.chars().count() > 2_000 {
+        return Err("编排要求描述不能超过 2000 字".to_owned());
+    }
+    if resource_catalog.len() > 40_000 || gift_catalog.len() > 40_000 {
+        return Err("资源或礼物清单过长，请精简后重试".to_owned());
+    }
+    let target_tiers = tier_count.unwrap_or(6).clamp(3, 10);
+    let system = r#"你是 LiveAgentLink 互动直播舞台总导演。请把现有连击音效(sfx)、物理投掷/投喂(throw)、头饰气泡贴纸(prop)、火焰觉醒(flame_burst)、镜头特效(camera_fx)、粒子爆发(burst)、视频舞蹈(dance)、Live2D表演(perform)、活体状态(vitality)、舞台插件联动(plugin_fx)统一视为可调度资源，按当前直播平台的礼物钻石价值从低到高设计一套极富节目效果的礼物触发器列表。
+只输出一个 JSON 对象，不要 Markdown、代码围栏或额外解释。结构严格如下：
+{
+  "summary": "20字内中文总体编排风格总结",
+  "triggers": [
+    {
+      "label": "简短标题(<=12字)",
+      "match": "单个官方礼物名(必须来自礼物清单，抖音用中文名，TikTok用英文名)",
+      "diamondCount": 1,
+      "cooldownSec": 2,
+      "minCombo": 1,
+      "deferSpeechOnCombo": true,
+      "steps": [
+        { "kind": "sfx", "sfxId": "coin_combo", "sfxVolume": 0.85, "comboPitchStep": 0.06 },
+        { "kind": "throw", "throwAssetId": "heart", "throwMode": "feed|hit|kiss", "throwCount": 1 },
+        { "kind": "prop", "propId": "crown", "durationMs": 15000 },
+        { "kind": "flame_burst", "flamePreset": "purple", "flameIntensity": 1.35, "flameSharpness": 0.72, "durationMs": 8000 },
+        { "kind": "camera_fx", "cameraAction": "zoom_punch", "cameraStrength": 1.0, "durationMs": 3200 },
+        { "kind": "dance", "danceId": "目录里的dance id" },
+        { "kind": "perform", "emotion": "happy", "expression": "白名单表情", "motion": "白名单动作", "intensity": 0.85, "text": "" },
+        { "kind": "burst", "effect": "fireworks", "durationMs": 3600 },
+        { "kind": "vitality", "vitalityAction": "boost", "vitalityAmount": 20 },
+        { "kind": "plugin_fx", "pluginFxAction": "goal_charge", "pluginFxAmount": 25 }
+      ]
+    }
+  ]
+}
+硬性规则：
+1. 所有 sfxId / cameraAction / flamePreset / throwAssetId / propId / effect / expression / motion / danceId / vitalityAction / pluginFxAction 必须严格来自我提供的「可用资源白名单」，绝不允许编造不存在的 id（没有舞蹈或表情时不要填该步骤）。其中 throwMode 支持 feed(投喂吃掉) / hit(砸中弹开) / kiss(甜蜜飞吻，适合玫瑰)，burst 支持 fireworks(放烟花) / confetti(撒礼花) 等。
+2. triggers 数量严格控制在要求档位左右（按 diamondCount 从小到大排列），每个触发器搭配 2~5 个有层次的步骤，高价礼物效果显著更震撼（可用火焰、热舞、活体觉醒 awaken、全民狂热 goal_fever、VIP飞卡致谢 vip_spotlight 等）。
+3. 1 钻高频小礼物优先使用 sfx + 轻量 throw(feed/hit) + 少量活力/充能，并将 cooldownSec 设为 0~2 秒、deferSpeechOnCombo 设为 true，避免卡顿与语音刷屏。
+4. match 只放一个与 platform 一致的精确官方礼物名。"#;
+    let user_msg = format!(
+        "当前直播平台：{}\n期望礼物档位数：{}\n风格要求：{}\n\n可用资源白名单：\n{}\n\n候选官方礼物清单（含钻石价值）：\n{}\n\n现有触发器参考（可参考或升级）：\n{}",
+        platform,
+        target_tiers,
+        if prompt.trim().is_empty() { "二次元高互动直播间，高低价值层次分明" } else { prompt.trim() },
+        resource_catalog,
+        gift_catalog,
+        current_triggers.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("无")
+    );
+    let (text, _) = state
+        .assistant
+        .generate_with(
+            60_000,
+            4_500,
+            "",
+            false,
+            vec![
+                serde_json::json!({ "role": "system", "content": system }),
+                serde_json::json!({ "role": "user", "content": user_msg }),
+            ],
+        )
+        .await?;
+    Ok(text)
+}
+
+/// 通用全场景 AI 互动智能编排：覆盖 8 大类触发器（礼物/弹幕关键词/点赞里程碑/弹幕暴涨/充能达成/观众进场/新增关注/定时）。
+#[tauri::command]
+async fn generate_behavior_choreography_ai(
+    categories: Vec<String>,
+    prompt: String,
+    platform: String,
+    resource_catalog: String,
+    gift_catalog: Option<String>,
+    counts: Option<std::collections::HashMap<String, usize>>,
+    current_triggers: Option<String>,
+    persona_summary: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    const VALID_KINDS: [&str; 8] = [
+        "gift",
+        "keyword",
+        "like_milestone",
+        "chat_surge",
+        "goal_reached",
+        "enter",
+        "follow",
+        "timer",
+    ];
+    let selected: Vec<String> = categories
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| VALID_KINDS.contains(&s.as_str()))
+        .collect();
+    if selected.is_empty() {
+        return Err("请至少选择一个互动分类".to_owned());
+    }
+    if prompt.chars().count() > 2_000 {
+        return Err("编排要求描述不能超过 2000 字".to_owned());
+    }
+    if resource_catalog.len() > 40_000
+        || gift_catalog.as_deref().map_or(0, str::len) > 40_000
+        || current_triggers.as_deref().map_or(0, str::len) > 20_000
+    {
+        return Err("资源、礼物或触发器清单过长，请精简后重试".to_owned());
+    }
+    if persona_summary
+        .as_deref()
+        .map_or(0, |s| s.chars().count())
+        > 1_500
+    {
+        return Err("主播人设摘要过长".to_owned());
+    }
+
+    let counts_json =
+        serde_json::to_string(&counts.unwrap_or_default()).unwrap_or_else(|_| "{}".to_owned());
+    let system = r#"你是 LiveAgentLink 互动直播舞台总导演。请统筹调度音效(sfx)、物理投掷/投喂(throw)、头饰气泡贴纸(prop)、火焰觉醒(flame_burst)、镜头特效(camera_fx)、粒子爆发(burst)、视频舞蹈(dance)、Live2D表演(perform)、活体状态(vitality)、AI字幕(subtitle)、弹幕点歌(song)、舞台插件联动(plugin_fx)，为指定的一个或多个直播互动分类生成协调一致、富有人设感的触发器组合。
+只输出一个 JSON 对象，不要 Markdown、代码围栏或额外解释。结构严格如下：
+{
+  "summary": "24字内中文总体编排风格总结",
+  "triggers": [
+    {
+      "kind": "gift | keyword | like_milestone | chat_surge | goal_reached | enter | follow | timer",
+      "label": "简短标题(<=12字)",
+      "match": "gift=单个官方礼物名; keyword=逗号分隔关键词; goal_reached=charge或countdown或空串; 其他留空",
+      "diamondCount": 1,
+      "minCombo": 1,
+      "deferSpeechOnCombo": true,
+      "threshold": 100,
+      "windowSec": 10,
+      "intervalSec": 180,
+      "cooldownSec": 6,
+      "steps": [
+        { "kind": "sfx", "sfxId": "coin_combo", "sfxVolume": 0.85, "comboPitchStep": 0.06 },
+        { "kind": "throw", "throwAssetId": "heart", "throwMode": "feed|hit|kiss", "throwCount": 1 },
+        { "kind": "prop", "propId": "crown", "durationMs": 15000 },
+        { "kind": "flame_burst", "flamePreset": "purple", "flameIntensity": 1.35, "flameSharpness": 0.72, "durationMs": 8000 },
+        { "kind": "camera_fx", "cameraAction": "zoom_punch", "cameraStrength": 1.0, "durationMs": 3200 },
+        { "kind": "dance", "danceId": "目录里的dance id" },
+        { "kind": "perform", "emotion": "happy", "expression": "白名单表情", "motion": "白名单动作", "intensity": 0.8, "text": "" },
+        { "kind": "subtitle", "text": "欢迎 {user} 来到直播间～" },
+        { "kind": "burst", "effect": "fireworks", "durationMs": 3600 },
+        { "kind": "vitality", "vitalityAction": "boost", "vitalityAmount": 20 },
+        { "kind": "plugin_fx", "pluginFxAction": "goal_charge", "pluginFxAmount": 25 }
+      ]
+    }
+  ]
+}
+硬性规则：
+1. 只输出要求 categories 内的 kind，数量参考期望条数。
+2. 所有 sfxId / cameraAction / flamePreset / throwAssetId / propId / effect / expression / motion / danceId / vitalityAction / pluginFxAction 必须严格来自「可用资源白名单」，无对应舞蹈/表情时不要强行输出该步骤。其中 throwMode 支持 feed(投喂吃掉) / hit(砸中弹开) / kiss(甜蜜飞吻)，burst 支持 fireworks(放烟花) / confetti(撒礼花) 等。
+3. 场景专属与防打扰护栏：
+   - gift：严格使用礼物清单里的官方礼物名，按 diamondCount 从低到高分层，1 钻高频小礼优先 sfx + 轻量 throw + 活力/充能，cooldownSec=0~2，deferSpeechOnCombo=true。
+   - keyword：设置实用好玩的弹幕梗/互动词，cooldownSec=5~15。
+   - like_milestone：threshold 阶梯递增（如 100 / 500 / 2000）。
+   - chat_surge：设置 windowSec(5~20) 与 threshold(10~40) 并在高潮瞬间配合火焰/狂热/镜头。
+   - goal_reached：匹配满格或倒计时达成，安排最高规格庆祝。
+   - enter：极高频事件，必须轻量克制！禁止使用 flame_burst / dance / camera_fx / goal_fever，cooldownSec 必须 >= 10，可用轻音效 + 微笑表演 + subtitle。
+   - follow：有仪式感但不拖沓，cooldownSec >= 3。
+   - timer：错峰间隔 intervalSec(180~900)，适合暖场字幕与活体 sleepy 卖萌提醒。
+4. 台词可用变量：{user}、{gift}、{count}、{likeTotal}、{goal}；若有主播人设摘要，台词口吻需贴合人设。"#;
+
+    let user_msg = format!(
+        "目标分类：{}\n各分类期望条数：{}\n当前直播平台：{}\n风格要求：{}\n\n主播人设参考：\n{}\n\n可用资源白名单：\n{}\n\n候选官方礼物清单：\n{}\n\n现有触发器参考：\n{}",
+        selected.join(", "),
+        counts_json,
+        platform,
+        if prompt.trim().is_empty() {
+            "高互动统一风格直播间，层次分明、不刷屏卡顿"
+        } else {
+            prompt.trim()
+        },
+        persona_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("默认亲切活泼直播助手"),
+        resource_catalog,
+        gift_catalog
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("无需礼物清单"),
+        current_triggers
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("无")
+    );
+
+    let (text, _) = state
+        .assistant
+        .generate_with(
+            75_000,
+            5_500,
+            "",
+            false,
+            vec![
+                serde_json::json!({ "role": "system", "content": system }),
+                serde_json::json!({ "role": "user", "content": user_msg }),
             ],
         )
         .await?;
@@ -1476,21 +1948,15 @@ fn split_keywords(raw: &str) -> Vec<String> {
         .collect()
 }
 
-#[tauri::command]
-async fn request_song(
+async fn execute_song_request(
+    app: &AppHandle,
+    state: &AppState,
     query: String,
     user_id: String,
     nickname: String,
     mode: Option<String>,
     local_path: Option<String>,
-    state: State<'_, AppState>,
-    app: AppHandle,
 ) -> Result<SongSnapshot, String> {
-    // 有人点歌时暂停歌单连播，把队列让给点歌
-    state.songs.set_playlist_playing(false);
-    // 歌单那首可能只是补进队列还没真正播放，先清掉，否则同名点歌会被判重复
-    state.songs.drop_current_if_autoplay();
-
     if let Some(path) = local_path
         .as_deref()
         .map(str::trim)
@@ -1506,9 +1972,9 @@ async fn request_song(
         let mut song = songs::local_sing_song(path)?;
         song.requester_id = user_id.clone();
         song.requested_by = nickname.clone();
-        let snapshot = state.songs.add_song(song, now_ms())?;
-        if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
-            start_song_playback(&app, state.inner(), &snapshot)?;
+        let (snapshot, should_start) = state.songs.add_requested_song(song, now_ms())?;
+        if should_start {
+            start_song_playback(app, state, &snapshot)?;
         }
         return Ok(snapshot);
     }
@@ -1526,10 +1992,39 @@ async fn request_song(
         Some(intent) => (intent.title.clone(), intent.artist.clone()),
         None => (query.trim().to_owned(), None),
     };
-    let candidates = state
-        .songs
-        .search_candidates(&title, artist.as_deref())
-        .await?;
+    let candidates = if song_config.music_provider_mode == "local_safe" {
+        let dir = state
+            .repository
+            .load_json_setting("local_safe_music_dir")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                app.path()
+                    .app_data_dir()
+                    .unwrap_or_default()
+                    .join("safe_music")
+            });
+        let provider = songs::LocalSafeLibraryProvider { dir };
+        let local_matches = provider
+            .search_sync(&title, artist.as_deref())
+            .unwrap_or_default();
+        if !local_matches.is_empty() {
+            local_matches
+        } else {
+            state
+                .songs
+                .search_candidates(&title, artist.as_deref())
+                .await?
+        }
+    } else {
+        state
+            .songs
+            .search_candidates(&title, artist.as_deref())
+            .await?
+    };
     let mut last_error = String::new();
     for mut song in candidates {
         // 听原唱时对时长做一次体检，避免点到相声/说书这类长音频
@@ -1560,10 +2055,13 @@ async fn request_song(
         song.play_mode = mode.as_str().to_owned();
         song.requester_id = user_id.clone();
         song.requested_by = nickname.clone();
-        match state.songs.add_song(song, now_ms()) {
-            Ok(snapshot) => {
-                if snapshot.elapsed_ms == 0 && snapshot.current.is_some() {
-                    start_song_playback(&app, state.inner(), &snapshot)?;
+        if song_config.chorus_highlight_enabled && song.highlight_duration_ms == 0 {
+            song.highlight_duration_ms = song_config.chorus_default_duration_ms.max(10_000);
+        }
+        match state.songs.add_requested_song(song, now_ms()) {
+            Ok((snapshot, should_start)) => {
+                if should_start {
+                    start_song_playback(app, state, &snapshot)?;
                 }
                 return Ok(snapshot);
             }
@@ -1575,6 +2073,28 @@ async fn request_song(
     } else {
         last_error
     })
+}
+
+#[tauri::command]
+async fn request_song(
+    query: String,
+    user_id: String,
+    nickname: String,
+    mode: Option<String>,
+    local_path: Option<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<SongSnapshot, String> {
+    execute_song_request(
+        &app,
+        state.inner(),
+        query,
+        user_id,
+        nickname,
+        mode,
+        local_path,
+    )
+    .await
 }
 
 /// 搜不到歌时给 AI 播报用的候选：「歌名 - 歌手」，最多 3 条。
@@ -1642,20 +2162,10 @@ async fn song_playlist_play(state: State<'_, AppState>, app: AppHandle) -> Resul
     }
     state.songs.set_playlist_playing(true);
     let snapshot = state.songs.snapshot(now_ms());
-    let mut should_start = snapshot
-        .current
-        .as_ref()
-        .map(|song| song.autoplay)
-        .unwrap_or(false);
-    if snapshot.current.is_none() {
-        if let Some(song) = state.songs.next_autoplay(now_ms()) {
-            state.songs.add_song(song, now_ms())?;
-            should_start = true;
-        }
-    }
-    // 观众点的歌正在播时不抢麦，等它放完再自动接歌单
-    if should_start {
-        start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
+    if snapshot.current.as_ref().is_some_and(|song| song.autoplay) {
+        start_song_playback(&app, state.inner(), &snapshot)?;
+    } else if let Some(resumed) = state.songs.resume_playlist_if_idle(now_ms()) {
+        start_song_playback(&app, state.inner(), &resumed)?;
     }
     Ok(true)
 }
@@ -1672,9 +2182,35 @@ fn song_playlist_playing(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-fn skip_song(state: State<'_, AppState>, app: AppHandle) -> Result<SongSnapshot, String> {
+fn set_system_beat_capture(
+    enabled: bool,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    state.system_beat.set_enabled(app, enabled)
+}
+
+#[tauri::command]
+fn skip_song(
+    expected_id: Option<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<SongSnapshot, String> {
     let config = state.assistant.config();
-    let snapshot = state.songs.skip(now_ms(), true, config.song_min_play_sec)?;
+    let (mut snapshot, advanced) = state.songs.skip(
+        now_ms(),
+        true,
+        config.song_min_play_sec,
+        expected_id.as_deref(),
+    )?;
+    if !advanced {
+        return Ok(snapshot);
+    }
+    if snapshot.current.is_none() {
+        if let Some(resumed) = state.songs.resume_playlist_if_idle(now_ms()) {
+            snapshot = resumed;
+        }
+    }
     if snapshot.current.is_some() {
         start_song_playback(&app, state.inner(), &snapshot)?;
     }
@@ -1700,6 +2236,8 @@ fn start_song_playback(
                 "artist": current.artist,
                 "requestedBy": current.requested_by,
                 "localPath": current.local_path,
+                "highlightStartMs": current.highlight_start_ms,
+                "highlightDurationMs": current.highlight_duration_ms,
             }),
         );
         return Ok(());
@@ -1716,8 +2254,12 @@ fn start_song_playback(
                     "title": current.title,
                     "artist": current.artist,
                     "requestedBy": current.requested_by,
+                    "playMode": current.play_mode,
+                    "localPath": current.local_path,
                     "raw": true,
                     "reason": reason,
+                    "highlightStartMs": current.highlight_start_ms,
+                    "highlightDurationMs": current.highlight_duration_ms,
                 }),
             );
             Ok(())
@@ -2183,6 +2725,50 @@ fn delete_news_entry(
     Ok(state.news.snapshot(&config.topics, now_ms()))
 }
 
+/// 冲刷进场攒批与礼物连击结算（窗口到期后合并成一条场景任务入队）。
+/// tick_assistant 与定时冲刷任务共用，避免欢迎/答谢只依赖前端 5 秒轮询。
+fn flush_batched_interactions(state: &AppState, tab_id: i32) -> Vec<AssistantDispatch> {
+    let config = state.assistant.config();
+    let mut records = Vec::new();
+    for hit in state.assistant.flush_member_batch(now_ms()).hits {
+        records.push(submit_task(
+            state,
+            scene_hit_task(&hit, &hit.room_id, tab_id, false, &config, None),
+        ));
+    }
+    for hit in state.assistant.flush_gift_combos(now_ms()).hits {
+        records.push(submit_task(
+            state,
+            scene_hit_task(&hit, &hit.room_id, tab_id, false, &config, None),
+        ));
+    }
+    records
+}
+
+/// 进场/礼物事件入攒批后，按窗口时长精确定时冲刷：
+/// 之前只靠前端 5 秒 tick 顺带冲刷，单观众进场平均多等 2.5~5 秒才生成欢迎，
+/// 观众高峰期叠加 LLM/TTS 耗时后「人走了才欢迎」。窗口到期即冲刷，重复调度幂等（冲刷后即空批）。
+fn schedule_batch_flush(app: AppHandle, tab_id: i32, delay_ms: i64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms.max(0) as u64)).await;
+        let state = app.state::<AppState>();
+        let settings = state
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .clone();
+        if !settings.enabled {
+            return;
+        }
+        let records = flush_batched_interactions(state.inner(), tab_id);
+        if !records.is_empty() {
+            state.interaction.emit_queue_changed_public();
+        }
+        state.interaction.kick_generation();
+        state.interaction.kick_dispatch();
+    });
+}
+
 #[tauri::command]
 async fn tick_assistant(
     online: u64,
@@ -2196,15 +2782,20 @@ async fn tick_assistant(
         song_config.song_min_play_sec,
         song_config.song_full_play,
     ) {
-        start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
-    }
-    // 歌单连播：没人点歌时自动补下一首
-    if state.songs.playlist_playing() && state.songs.snapshot(now_ms()).current.is_none() {
-        if let Some(song) = state.songs.next_autoplay(now_ms()) {
-            if state.songs.add_song(song, now_ms()).is_ok() {
-                start_song_playback(&app, state.inner(), &state.songs.snapshot(now_ms()))?;
-            }
+        let snapshot = state.songs.snapshot(now_ms());
+        if snapshot.current.is_some() {
+            start_song_playback(&app, state.inner(), &snapshot)?;
         }
+    }
+    // 歌单连播：点歌队列全部播完或空闲时自动切回并续播原有歌单
+    if let Some(resumed) = state.songs.resume_playlist_if_idle(now_ms()) {
+        start_song_playback(&app, state.inner(), &resumed)?;
+    }
+    for rec in state.analytics.drain_finalized(now_ms()) {
+        let _ = state.repository.insert_conversion_event(&rec);
+    }
+    if let Some(answer) = state.minigame.tick(now_ms()) {
+        let _ = app.emit("minigame-expired", answer);
     }
     let config = state.assistant.config();
     let settings = state
@@ -2214,13 +2805,8 @@ async fn tick_assistant(
         .clone();
     let mut records: Vec<AssistantDispatch> = Vec::new();
     if settings.enabled {
-        // 进场批量欢迎：攒批窗口到期后合并成一条触发（独立于暖场，助理启用时始终执行）
-        for hit in state.assistant.flush_member_batch(now_ms()).hits {
-            records.push(submit_task(
-                state.inner(),
-                scene_hit_task(&hit, &hit.room_id, tab_id, false, &config, None),
-            ));
-        }
+        // 进场批量欢迎与礼物连击汇聚：攒批/停手结算窗口到期后合并成一条触发
+        records.extend(flush_batched_interactions(state.inner(), tab_id));
     }
     if !settings.enabled {
         return Ok(AssistantProcessResult {
@@ -2244,11 +2830,23 @@ async fn tick_assistant(
                     // 阶段四：从统一主题列表（builtin/text/news）按各主题开关与权重
                     // 选一个主话题（近期用过不重复），随上下文快照固定，
                     // 回调与排查可还原生成依据
-                    if let Some(topic) = state.topics.lock().expect("topics lock poisoned").select(
-                        &config.news_collector.topics,
-                        &state.news,
-                        now_ms(),
-                    ) {
+                    if config.warmup_auto_minigame
+                        && state.minigame.snapshot(now_ms()).status
+                            == minigame::MiniGameStatus::Idle
+                        && state.songs.snapshot(now_ms()).current.is_none()
+                    {
+                        let g =
+                            state
+                                .minigame
+                                .start(minigame::MiniGameKind::EmojiGuess, 90, now_ms());
+                        generation_context.topic_title = Some("暖场猜梗小游戏".to_owned());
+                        generation_context.topic_summary = Some(g.prompt);
+                    } else if let Some(topic) = state
+                        .topics
+                        .lock()
+                        .expect("topics lock poisoned")
+                        .select(&config.news_collector.topics, &state.news, now_ms())
+                    {
                         generation_context.topic_key = Some(topic.key);
                         generation_context.topic_title = Some(topic.title);
                         generation_context.topic_summary = Some(topic.summary);
@@ -2394,17 +2992,71 @@ async fn test_assistant_ai(state: State<'_, AppState>) -> Result<AssistantProces
 
 #[tauri::command]
 async fn process_assistant_event(
-    event: AssistantEvent,
+    mut event: AssistantEvent,
     tab_id: i32,
     simulated: bool,
     state: State<'_, AppState>,
-    _app: AppHandle,
+    app: AppHandle,
 ) -> Result<AssistantProcessResult, String> {
     if !state.assistant.accept_event(&event) || (!simulated && now_ms() - event.ts > 20_000) {
         return Ok(AssistantProcessResult::empty(state.inner()));
     }
+    let pre_config = state.assistant.config();
+    if let Some(content) = event.content.as_deref() {
+        if !state.safety.check_text(content).allowed {
+            return Ok(AssistantProcessResult::empty(state.inner()));
+        }
+    }
+    if let Some(user) = event.user.as_mut() {
+        user.nickname = state
+            .safety
+            .sanitize_nickname(&user.nickname, &pre_config.locale_preset);
+    }
     state.warmup.on_event(&event, now_ms());
     state.assistant.record_public_user_event(&event);
+    match event.event_type {
+        protocol::AssistantEventType::Like => {
+            let n = event.like.as_ref().map(|l| l.count as i64).unwrap_or(1);
+            state.analytics.record_event_outcome(n, 0, 0, 0, now_ms());
+        }
+        protocol::AssistantEventType::Chat => {
+            state.analytics.record_event_outcome(0, 1, 0, 0, now_ms());
+        }
+        protocol::AssistantEventType::Follow => {
+            state.analytics.record_event_outcome(0, 0, 1, 0, now_ms());
+        }
+        protocol::AssistantEventType::Gift | protocol::AssistantEventType::GiftCombo => {
+            let diamonds = event
+                .gift
+                .as_ref()
+                .map(|g| (g.diamond_count * g.count.max(1)) as i64)
+                .or_else(|| event.combo.as_ref().map(|c| c.diamond_value as i64))
+                .unwrap_or(1);
+            state
+                .analytics
+                .record_event_outcome(0, 0, 0, diamonds, now_ms());
+        }
+        protocol::AssistantEventType::Share => {
+            state.analytics.record_event_outcome(0, 1, 0, 0, now_ms());
+            if let Some(user) = &event.user {
+                if let Some(updated) =
+                    state
+                        .audience
+                        .award_bonus_points(&user.id, &user.nickname, 5, now_ms())
+                {
+                    let _ = persist_audience_user(
+                        state.inner(),
+                        &updated.record.user_id,
+                        &updated.record.nickname,
+                    );
+                }
+            }
+        }
+        protocol::AssistantEventType::Subscribe => {
+            state.analytics.record_event_outcome(0, 0, 1, 200, now_ms());
+        }
+        _ => {}
+    }
     // 直播结束：等待中的任务全部失效；新一场直播开始恢复调度
     if event.control_status == Some(0) {
         state.reply_queue.mark_live_ended(now_ms());
@@ -2495,6 +3147,158 @@ async fn process_assistant_event(
 
     // 观众记忆：问“还记得我吗/上次”时；开启 AI 时注入结构化老粉记忆由 AI 自然作答，未开 AI 时走模板兜底
     let mut has_reply = false;
+    if event.event_type == protocol::AssistantEventType::Chat {
+        if let (Some(content), Some(user)) = (event.content.as_deref(), event.user.as_ref()) {
+            if let Some(hit) = state
+                .minigame
+                .on_chat(&user.id, &user.nickname, content, now_ms())
+            {
+                has_reply = true;
+                if let Some(updated) = state.audience.award_bonus_points(
+                    &hit.user_id,
+                    &hit.nickname,
+                    hit.bonus_points,
+                    now_ms(),
+                ) {
+                    let _ = persist_audience_user(
+                        state.inner(),
+                        &updated.record.user_id,
+                        &updated.record.nickname,
+                    );
+                }
+                let _ = app.emit(
+                    "minigame-win",
+                    serde_json::json!({
+                        "nickname": hit.nickname,
+                        "answer": hit.answer,
+                        "points": hit.bonus_points
+                    }),
+                );
+                records.push(submit_task(
+                    state.inner(),
+                    NewTask {
+                        room_id: event.room_id.clone(),
+                        event_id: Some(event.id.clone()),
+                        dedupe_key: Some(format!("minigame-win:{}", event.id)),
+                        scene_id: Some("minigame-win".to_owned()),
+                        source: TaskSource::System,
+                        priority: TaskPriority::P1,
+                        targets: vec![AudienceTarget {
+                            user_id: hit.user_id,
+                            nickname_snapshot: hit.nickname.clone(),
+                        }],
+                        trigger_text: hit.answer.clone(),
+                        dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                        generation_context: GenerationContextSnapshot::default(),
+                        text: Some(format!(
+                            "恭喜 {} 抢答成功！答案就是【{}】，送你 +{} 亲密度积分！",
+                            hit.nickname, hit.answer, hit.bonus_points
+                        )),
+                        output_policy: voice_policy(&config, config.ai_tts_enabled),
+                        host_insert_mode: None,
+                    },
+                ));
+            }
+        }
+    }
+    // 内置弹幕点歌：开启「弹幕点歌」后自动识别「点歌/来一首/唱一首...」，
+    // 异步搜歌入队并发出语音/字幕确认，同时避免再进入通用闲聊 LLM。
+    if !has_reply && config.song_enabled && event.event_type == protocol::AssistantEventType::Chat
+    {
+        if let (Some(content), Some(user)) = (event.content.as_deref(), event.user.as_ref()) {
+            let listen_kw = split_keywords(&config.song_listen_keywords);
+            let sing_kw = split_keywords(&config.song_sing_keywords);
+            if let Some(intent) = song_intent::parse_song_intent_with(content, &listen_kw, &sing_kw)
+            {
+                has_reply = true;
+                let app_handle = app.clone();
+                let query = content.to_owned();
+                let room_id = event.room_id.clone();
+                let user_id = if user.id.is_empty() {
+                    user.nickname.clone()
+                } else {
+                    user.id.clone()
+                };
+                let nickname = user.nickname.clone();
+                let mode = intent.mode.as_str().to_owned();
+                let intent_title = intent.title.clone();
+                let song_event_id = event.id.clone();
+                let tts_on = config.ai_tts_enabled;
+                let song_policy = voice_policy(&config, tts_on);
+                tauri::async_runtime::spawn(async move {
+                    let Some(state) = app_handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let outcome = execute_song_request(
+                        &app_handle,
+                        state.inner(),
+                        query,
+                        user_id.clone(),
+                        nickname.clone(),
+                        Some(mode),
+                        None,
+                    )
+                    .await;
+                    let feedback = match outcome {
+                        Ok(snapshot) => {
+                            let _ = app_handle.emit("assistant-song-updated", &snapshot);
+                            let pos = snapshot.queue.len();
+                            let title = if pos > 0 {
+                                snapshot
+                                    .queue
+                                    .last()
+                                    .map(|s| s.title.clone())
+                                    .unwrap_or_else(|| intent_title.clone())
+                            } else {
+                                snapshot
+                                    .current
+                                    .as_ref()
+                                    .map(|s| s.title.clone())
+                                    .unwrap_or_else(|| intent_title.clone())
+                            };
+                            if pos == 0 {
+                                format!("收到 {nickname} 点歌《{title}》，正在为你播放～")
+                            } else {
+                                format!("收到 {nickname} 点歌《{title}》，排在第 {pos} 位啦～")
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[song] danmaku request failed for {intent_title}: {err}");
+                            format!("没有找到《{intent_title}》的可播音源，换一首试试吧～")
+                        }
+                    };
+                    submit_task(
+                        state.inner(),
+                        NewTask {
+                            room_id,
+                            event_id: Some(format!("song:{song_event_id}")),
+                            dedupe_key: Some(format!("song:{song_event_id}")),
+                            scene_id: Some("song-request".to_owned()),
+                            source: TaskSource::Song,
+                            priority: TaskSource::Song.default_priority(),
+                            targets: vec![AudienceTarget {
+                                user_id,
+                                nickname_snapshot: nickname,
+                            }],
+                            trigger_text: intent_title,
+                            dispatch_context: DispatchContextSnapshot { tab_id, simulated },
+                            generation_context: GenerationContextSnapshot {
+                                event_type: "song".to_owned(),
+                                trigger_kind: "song".to_owned(),
+                                scene_name: Some("弹幕点歌".to_owned()),
+                                ..GenerationContextSnapshot::default()
+                            },
+                            text: Some(feedback),
+                            output_policy: song_policy,
+                            host_insert_mode: None,
+                        },
+                    );
+                    state.interaction.kick_generation();
+                    state.interaction.kick_dispatch();
+                });
+            }
+        }
+    }
     if !has_reply {
         if let Some(fallback_memory) = state.audience.memory_reply(&event) {
             if let Err(error) = state
@@ -2560,6 +3364,17 @@ async fn process_assistant_event(
     let scene_hits: Vec<SceneHit>;
     if !has_reply && config.interaction_enabled {
         let planned = state.assistant.plan_event(&event, now_ms());
+        // 进场攒批/礼物连击结算入批后，按窗口时长精确定时冲刷，
+        // 不再只等前端 5 秒 tick（单观众进场平均多等 2.5~5 秒的根因）
+        match event.event_type {
+            protocol::AssistantEventType::Member => {
+                schedule_batch_flush(app.clone(), tab_id, assistant::MEMBER_WINDOW_MS + 100);
+            }
+            protocol::AssistantEventType::Gift | protocol::AssistantEventType::GiftCombo => {
+                schedule_batch_flush(app.clone(), tab_id, assistant::GIFT_COMBO_SETTLE_MS + 100);
+            }
+            _ => {}
+        }
         let no_skipped = planned.skipped.is_empty();
         records.extend(planned.skipped.into_iter().map(|reason| AssistantDispatch {
             task_id: None,
@@ -2763,6 +3578,143 @@ fn mock_stop(service: State<mock::MockService>) -> mock::MockState {
     service.stop()
 }
 
+/// 检测本地 Breeze TTS 2 代码/模型目录与服务健康状态
+#[tauri::command]
+async fn breeze_local_status(
+    repo_dir: Option<String>,
+    model_dir: Option<String>,
+    base_url: Option<String>,
+    service: State<'_, breeze_local::BreezeLocalService>,
+    state: State<'_, AppState>,
+) -> Result<breeze_local::BreezeLocalStatus, String> {
+    let (saved_repo, saved_model, saved_url) = {
+        let settings = state
+            .settings
+            .read()
+            .map_err(|_| "读取设置失败".to_owned())?;
+        (
+            settings.breeze_repo_dir.clone(),
+            settings.breeze_model_dir.clone(),
+            settings.breeze_base_url.clone(),
+        )
+    };
+    let repo = repo_dir.unwrap_or(saved_repo);
+    let model = model_dir.unwrap_or(saved_model);
+    let url = base_url.unwrap_or(saved_url);
+    Ok(service.status(&repo, &model, &url).await)
+}
+
+/// 一键启动本地 Breeze TTS 2 服务
+#[tauri::command]
+async fn breeze_local_start(
+    repo_dir: Option<String>,
+    model_dir: Option<String>,
+    base_url: Option<String>,
+    fast_mode: Option<bool>,
+    app: AppHandle,
+    service: State<'_, breeze_local::BreezeLocalService>,
+    state: State<'_, AppState>,
+) -> Result<breeze_local::BreezeLocalStatus, String> {
+    let (saved_repo, saved_model, saved_url, saved_fast) = {
+        let settings = state
+            .settings
+            .read()
+            .map_err(|_| "读取设置失败".to_owned())?;
+        (
+            settings.breeze_repo_dir.clone(),
+            settings.breeze_model_dir.clone(),
+            settings.breeze_base_url.clone(),
+            settings.breeze_fast_mode,
+        )
+    };
+    let repo = repo_dir.unwrap_or(saved_repo);
+    let model = model_dir.unwrap_or(saved_model);
+    let url = base_url.unwrap_or(saved_url);
+    let fast = fast_mode.unwrap_or(saved_fast);
+    service.start(&app, &repo, &model, &url, fast).await
+}
+
+/// 停止由本软件托管启动的本地 Breeze TTS 2 服务
+#[tauri::command]
+async fn breeze_local_stop(
+    service: State<'_, breeze_local::BreezeLocalService>,
+    state: State<'_, AppState>,
+) -> Result<breeze_local::BreezeLocalStatus, String> {
+    let (saved_repo, saved_model, saved_url) = {
+        let settings = state
+            .settings
+            .read()
+            .map_err(|_| "读取设置失败".to_owned())?;
+        (
+            settings.breeze_repo_dir.clone(),
+            settings.breeze_model_dir.clone(),
+            settings.breeze_base_url.clone(),
+        )
+    };
+    let svc = service.inner().clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        svc.stop();
+    })
+    .await;
+    Ok(service.status(&saved_repo, &saved_model, &saved_url).await)
+}
+
+/// 打开系统目录选择器并返回选中的本地文件夹路径
+#[tauri::command]
+async fn pick_local_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let dialog_title = title.unwrap_or_else(|| "选择目录".to_owned());
+    tokio::task::spawn_blocking(move || {
+        Ok(rfd::FileDialog::new()
+            .set_title(&dialog_title)
+            .pick_folder()
+            .map(|path| path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| format!("打开目录选择窗口失败：{error}"))?
+}
+
+/// 使用系统默认浏览器打开 http/https 下载链接
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_owned());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^'))
+    {
+        return Err("链接包含非法字符".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|err| format!("打开浏览器失败：{err}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("打开浏览器失败：{err}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("打开浏览器失败：{err}"))?;
+    }
+    Ok(())
+}
+
 /// 皮套窗口缩放比例约束：Some(宽/高) 锁比例，None 自定义（自由缩放）
 #[tauri::command]
 fn set_avatar_aspect(aspect: Option<f64>) {
@@ -2773,6 +3725,18 @@ fn set_avatar_aspect(aspect: Option<f64>) {
     #[cfg(not(windows))]
     {
         let _ = aspect;
+    }
+}
+
+#[tauri::command]
+fn get_avatar_cursor_relative() -> Option<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        avatar_frame::cursor_relative_to_avatar().and_then(|info| serde_json::to_value(info).ok())
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -3086,6 +4050,41 @@ impl InteractionIO for LiveInteractionIO {
             system.push_str("\n补充风格：");
             system.push_str(config.companion_custom_prompt.trim());
         }
+        if let Some(safety_prompt) = state.safety.anti_bait_system_prompt() {
+            system.push('\n');
+            system.push_str(safety_prompt);
+        }
+        if let Some(buff) = state.persona_modifiers.prompt_injection(now_ms()) {
+            system.push('\n');
+            system.push_str(&buff);
+        }
+        if let Some(game_ctx) = state.minigame.prompt_context(now_ms()) {
+            system.push('\n');
+            system.push_str(&game_ctx);
+        }
+        if config.multilingual_auto_reply && !task.trigger_text.trim().is_empty() {
+            let detected = language::detect_language(&task.trigger_text);
+            match detected {
+                language::DetectedLang::En => {
+                    system.push_str("\n【多语种自动切换】当前观众使用英文，请用自然口语化的英文回复（不超过 2 句）。");
+                }
+                language::DetectedLang::Ja => {
+                    system.push_str("\n【多语种自动切换】当前观众使用日文，请用自然口语化的日文回复（不超过 2 句）。");
+                }
+                language::DetectedLang::MsId => {
+                    system.push_str("\n【多语种自动切换】当前观众使用马来/印尼语，请用亲切简短的马来语或新马双语回复。");
+                }
+                language::DetectedLang::Es => {
+                    system.push_str(
+                        "\n【多语种自动切换】当前观众使用西班牙语，请用简短自然的西班牙语回复。",
+                    );
+                }
+                _ => {}
+            }
+        }
+        if config.bilingual_subtitle && json && !performance_only {
+            system.push_str("\n请额外在 JSON 中返回 \"translation\" 字段：给出简短的跨语种对照翻译（若正文是英文则给中文翻译，若正文是中文则给简短英文翻译）。");
+        }
         // 阶段三：陪伴风格预设只影响表达与话题倾向，不覆盖安全边界
         system.push_str("\n陪伴风格：");
         system.push_str(topics::companion_style_prompt(&config.companion_style));
@@ -3255,6 +4254,12 @@ impl InteractionIO for LiveInteractionIO {
                 "\n观众表达了疲惫或低落等情绪：优先共情回应，再轻量接话；不要插入无关话题或资讯，不说教。",
             );
         }
+        // Phase 1：礼物答谢承接前端 0.1s 瞬时预反应，避免 AI 句首重复发出惊叹词
+        if task.source == TaskSource::Gift {
+            system.push_str(
+                "\n你刚才已经第一时间发出了简短惊呼与视觉反馈；现在请直接自然接下一句个性化的点名答谢（不要重复“哇/哎呀/天哪”等开场惊叹词），简短有活力。",
+            );
+        }
         let feed = state.assistant.public_feed_items(&task.room_id);
         if !feed.is_empty() {
             user.push_str("【房间公共弹幕流水（其他观众，不是你的回复对象，禁止点名）】\n");
@@ -3406,6 +4411,9 @@ impl InteractionIO for LiveInteractionIO {
 
     fn tts_voice(&self) -> Option<String> {
         let state = self.app.state::<AppState>();
+        if let Some(buff_voice) = state.persona_modifiers.active_tts_override(now_ms()) {
+            return Some(buff_voice);
+        }
         let config = state.assistant.config();
         config.persona_tts_voice(&config.companion_style)
     }
@@ -3509,9 +4517,161 @@ impl TextGenerator for OpenAiTextGenerator {
                 text,
                 tokens,
                 performance: None,
+                translation: None,
             })
         })
     }
+}
+
+#[tauri::command]
+fn list_persona_modifiers(state: State<'_, AppState>) -> persona::PersonaModifierSnapshot {
+    state.persona_modifiers.snapshot(now_ms())
+}
+
+#[tauri::command]
+fn activate_persona_modifier(
+    preset_id: String,
+    duration_sec: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<persona::PersonaModifier, String> {
+    state
+        .persona_modifiers
+        .activate_preset(&preset_id, duration_sec, now_ms())
+}
+
+#[tauri::command]
+fn clear_persona_modifiers(state: State<'_, AppState>) {
+    state.persona_modifiers.clear();
+}
+
+#[tauri::command]
+fn get_minigame_state(state: State<'_, AppState>) -> minigame::MiniGameSnapshot {
+    state.minigame.snapshot(now_ms())
+}
+
+#[tauri::command]
+fn start_minigame(
+    kind: minigame::MiniGameKind,
+    duration_sec: Option<u64>,
+    state: State<'_, AppState>,
+) -> minigame::MiniGameSnapshot {
+    state
+        .minigame
+        .start(kind, duration_sec.unwrap_or(90), now_ms())
+}
+
+#[tauri::command]
+fn stop_minigame(state: State<'_, AppState>) -> minigame::MiniGameSnapshot {
+    state.minigame.stop(now_ms())
+}
+
+#[tauri::command]
+fn next_minigame_hint(state: State<'_, AppState>) -> minigame::MiniGameSnapshot {
+    state.minigame.next_hint(now_ms())
+}
+
+#[tauri::command]
+fn get_safety_config(state: State<'_, AppState>) -> safety::SafetyConfig {
+    state.safety.get_config()
+}
+
+#[tauri::command]
+fn save_safety_config(
+    config: safety::SafetyConfig,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let val = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+    state
+        .repository
+        .save_json_setting("safety_config", &val)
+        .map_err(|e| e.to_string())?;
+    state.safety.set_config(config);
+    Ok(())
+}
+
+#[tauri::command]
+fn check_text_safety(text: String, state: State<'_, AppState>) -> safety::SafetyVerdict {
+    state.safety.check_text(&text)
+}
+
+#[tauri::command]
+fn record_conversion_trigger(
+    action_kind: String,
+    action_label: String,
+    state: State<'_, AppState>,
+) {
+    state
+        .analytics
+        .record_trigger(&action_kind, &action_label, now_ms());
+}
+
+#[tauri::command]
+fn get_analytics_summary(
+    state: State<'_, AppState>,
+) -> Result<analytics::AnalyticsSummary, String> {
+    for rec in state.analytics.drain_finalized(now_ms()) {
+        let _ = state.repository.insert_conversion_event(&rec);
+    }
+    let persisted = state
+        .repository
+        .list_conversion_events(200)
+        .map_err(|e| e.to_string())?;
+    Ok(state.analytics.summarize(&persisted))
+}
+
+#[tauri::command]
+fn clear_analytics(state: State<'_, AppState>) -> Result<(), String> {
+    state.analytics.clear();
+    state
+        .repository
+        .clear_conversion_events()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_platform_status(state: State<'_, AppState>) -> platforms::AdapterStatus {
+    state.platform_manager.status()
+}
+
+#[tauri::command]
+async fn connect_platform_room(
+    platform: protocol::PlatformKind,
+    room_input: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+    bridge: State<'_, BridgeService>,
+) -> Result<platforms::AdapterStatus, String> {
+    state
+        .platform_manager
+        .connect_room(
+            platform,
+            room_input,
+            app,
+            bridge.inner().clone(),
+            state.danmaku.clone(),
+            state.danmaku_device_id.clone(),
+        )
+        .await
+}
+
+#[tauri::command]
+fn disconnect_platform_room(state: State<'_, AppState>) -> platforms::AdapterStatus {
+    state.platform_manager.disconnect_sync()
+}
+
+#[tauri::command]
+fn push_platform_event(
+    event: AssistantEvent,
+    state: State<'_, AppState>,
+    app: AppHandle,
+    bridge: State<'_, BridgeService>,
+) {
+    state.platform_manager.emit_events_through_aggregator(
+        &app,
+        bridge.inner(),
+        vec![event],
+        now_ms(),
+    );
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3713,6 +4873,15 @@ pub fn run() {
             {
                 news.restore(serde_json::from_value(saved).map_err(std::io::Error::other)?);
             }
+            let safety_guard = safety::SafetyGuard::default();
+            if let Some(saved_safety) = repository
+                .load_json_setting("safety_config")
+                .map_err(std::io::Error::other)?
+            {
+                if let Ok(cfg) = serde_json::from_value::<safety::SafetyConfig>(saved_safety) {
+                    safety_guard.set_config(cfg);
+                }
+            }
             app.manage(AppState {
                 repository,
                 engine: RuleEngine::new(rules),
@@ -3731,13 +4900,21 @@ pub fn run() {
                 topics: Mutex::new(topics::TopicEngine::default()),
                 news,
                 interaction: Arc::clone(&interaction),
+                persona_modifiers: persona::PersonaModifierStore::default(),
+                minigame: minigame::MiniGameEngine::default(),
+                safety: safety_guard,
+                analytics: analytics::AnalyticsEngine::default(),
+                platform_manager: platforms::PlatformManager::new(),
+                system_beat: system_beat::SystemBeatCapture::default(),
             });
             app.manage(bridge);
             // 启动双 worker：生成与分发各自独立循环
             interaction.start();
-            // 上次被强杀时留下的 mock 进程会占着端口，启动先兜底清掉
+            // 上次被强杀时留下的 mock / 本地 Breeze 进程会占着端口，启动先兜底清掉
             mock::cleanup_orphan();
             app.manage(mock::MockService::default());
+            breeze_local::cleanup_orphan();
+            app.manage(breeze_local::BreezeLocalService::default());
             // 直连模式：启动时就拉起弹幕直连客户端（未绑定房间则保持停止）
             if startup_danmaku_source == "direct" && !startup_room_url.trim().is_empty() {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -3785,6 +4962,9 @@ pub fn run() {
             set_assistant_api_key,
             get_assistant_api_key,
             get_bridge_info,
+            get_danmaku_status,
+            fetch_douyin_gift_catalog,
+            fetch_platform_gift_catalog,
             get_reply_queue_snapshot,
             enqueue_host_message,
             cancel_reply_task,
@@ -3802,6 +4982,8 @@ pub fn run() {
             save_acting_bindings,
             read_motion_editor_model,
             generate_motion_ai,
+            generate_gift_choreography_ai,
+            generate_behavior_choreography_ai,
             save_motion3,
             save_exp3,
             pick_dance_video,
@@ -3832,6 +5014,7 @@ pub fn run() {
             song_playlist_play,
             song_playlist_stop,
             song_playlist_playing,
+            set_system_beat_capture,
             skip_song,
             song_snapshot,
             mark_song_started,
@@ -3850,18 +5033,44 @@ pub fn run() {
             save_live3d_performance,
             read_live3d_performance,
             set_avatar_aspect,
+            get_avatar_cursor_relative,
             open_avatar_window,
             close_avatar_window,
             mock_state,
             mock_start,
-            mock_stop
+            mock_stop,
+            breeze_local_status,
+            breeze_local_start,
+            breeze_local_stop,
+            pick_local_folder,
+            open_external_url,
+            list_persona_modifiers,
+            activate_persona_modifier,
+            clear_persona_modifiers,
+            get_minigame_state,
+            start_minigame,
+            stop_minigame,
+            next_minigame_hint,
+            get_safety_config,
+            save_safety_config,
+            check_text_safety,
+            record_conversion_trigger,
+            get_analytics_summary,
+            clear_analytics,
+            get_platform_status,
+            connect_platform_room,
+            disconnect_platform_room,
+            push_platform_event
         ])
         .build(tauri::generate_context!())
         .expect("error while building LiveAgentLink")
         .run(|app_handle, event| {
-            // 退出时把 mock 子进程一起收掉，别留孤儿 node
+            // 退出时把 mock 与托管的本地 Breeze 子进程一起收掉
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(service) = app_handle.try_state::<mock::MockService>() {
+                    service.stop();
+                }
+                if let Some(service) = app_handle.try_state::<breeze_local::BreezeLocalService>() {
                     service.stop();
                 }
             }

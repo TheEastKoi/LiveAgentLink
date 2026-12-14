@@ -28,6 +28,11 @@ pub struct Song {
     /// 本地演唱音源路径；非空时不走 QQ 音乐下载
     #[serde(default)]
     pub local_path: String,
+    /// Phase 3：副歌高潮快唱起点与持续时长（毫秒；0 表示全曲）
+    #[serde(default)]
+    pub highlight_start_ms: u64,
+    #[serde(default)]
+    pub highlight_duration_ms: u64,
 }
 
 fn default_play_mode() -> String {
@@ -95,6 +100,8 @@ pub fn local_sing_song(input: &str) -> Result<Song, String> {
         play_mode: "sing".to_owned(),
         autoplay: false,
         local_path: canonical.to_string_lossy().into_owned(),
+        highlight_start_ms: 0,
+        highlight_duration_ms: 0,
     })
 }
 
@@ -115,6 +122,8 @@ impl Song {
             play_mode: "listen".to_owned(),
             autoplay: false,
             local_path: String::new(),
+            highlight_start_ms: 0,
+            highlight_duration_ms: 0,
         }
     }
 }
@@ -353,16 +362,137 @@ pub fn cover_path_for(source: &Path) -> PathBuf {
 
 /// 音源目录里的一个可演唱文件。
 #[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalSourceInfo {
     pub path: String,
     pub name: String,
     /// 目录里是否已有对应的 AI 成品（可直接播放，无需重新转换）。
     pub converted: bool,
+    pub highlight_start_ms: u64,
+    pub highlight_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SafeLibraryManifestEntry {
+    pub file: String,
+    pub title: String,
+    pub artist: String,
+    pub highlight_start_ms: u64,
+    pub highlight_duration_ms: u64,
+    pub dmca_safe: bool,
+}
+
+fn load_safe_manifest(dir: &Path) -> Vec<SafeLibraryManifestEntry> {
+    let manifest_path = dir.join("manifest.json");
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SafeLibraryManifestEntry>>(&raw).unwrap_or_default()
+}
+
+/// 音源提供方抽象（Phase 3）：区分国内 QQ 音乐与海外无版权本地曲库
+#[allow(dead_code)]
+pub trait MusicProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn search<'a>(
+        &'a self,
+        title: &'a str,
+        artist: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Song>, String>> + Send + 'a>>;
+}
+
+#[allow(dead_code)]
+pub struct QqMusicProvider<'a> {
+    pub manager: &'a SongManager,
+}
+
+impl<'a> MusicProvider for QqMusicProvider<'a> {
+    fn name(&self) -> &'static str {
+        "qq"
+    }
+
+    fn search<'b>(
+        &'b self,
+        title: &'b str,
+        artist: Option<&'b str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Song>, String>> + Send + 'b>>
+    {
+        Box::pin(self.manager.search_candidates(title, artist))
+    }
+}
+
+pub struct LocalSafeLibraryProvider {
+    pub dir: PathBuf,
+}
+
+impl LocalSafeLibraryProvider {
+    pub fn search_sync(&self, title: &str, artist: Option<&str>) -> Result<Vec<Song>, String> {
+        let sources = list_local_sources(&self.dir)?;
+        let manifest = load_safe_manifest(&self.dir);
+        let q = title.trim().to_lowercase();
+        let a = artist.map(|v| v.trim().to_lowercase()).unwrap_or_default();
+        let mut results = Vec::new();
+        for src in sources {
+            let meta = manifest
+                .iter()
+                .find(|entry| entry.file.eq_ignore_ascii_case(&src.name));
+            let display_title = meta
+                .map(|m| m.title.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    Path::new(&src.name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&src.name)
+                        .to_owned()
+                });
+            let display_artist = meta
+                .map(|m| m.artist.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "DMCA-Free 安全曲库".to_owned());
+            let haystack =
+                format!("{} {} {}", src.name, display_title, display_artist).to_lowercase();
+            if !q.is_empty() && !haystack.contains(&q) && (a.is_empty() || !haystack.contains(&a)) {
+                continue;
+            }
+            if let Ok(mut song) = local_sing_song(&src.path) {
+                song.title = display_title;
+                song.artist = display_artist;
+                song.highlight_start_ms = meta
+                    .map(|m| m.highlight_start_ms)
+                    .unwrap_or(src.highlight_start_ms);
+                song.highlight_duration_ms = meta
+                    .map(|m| m.highlight_duration_ms)
+                    .unwrap_or(src.highlight_duration_ms);
+                results.push(song);
+            }
+        }
+        Ok(results)
+    }
+}
+
+impl MusicProvider for LocalSafeLibraryProvider {
+    fn name(&self) -> &'static str {
+        "local_safe"
+    }
+
+    fn search<'a>(
+        &'a self,
+        title: &'a str,
+        artist: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Song>, String>> + Send + 'a>>
+    {
+        let title = title.to_owned();
+        let artist = artist.map(str::to_owned);
+        Box::pin(async move { self.search_sync(&title, artist.as_deref()) })
+    }
 }
 
 /// 扫描本地音源目录：列出支持的音频文件（`_AI.wav` 成品除外），按文件名排序。
 pub fn list_local_sources(dir: &Path) -> Result<Vec<LocalSourceInfo>, String> {
     let entries = std::fs::read_dir(dir).map_err(|error| format!("读取音源目录失败:{error}"))?;
+    let manifest = load_safe_manifest(dir);
     let mut sources = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -383,13 +513,19 @@ pub fn list_local_sources(dir: &Path) -> Result<Vec<LocalSourceInfo>, String> {
         if stem.ends_with("_ai") {
             continue;
         }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let meta = manifest
+            .iter()
+            .find(|entry| entry.file.eq_ignore_ascii_case(&name));
         sources.push(LocalSourceInfo {
             path: path.to_string_lossy().into_owned(),
-            name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            name,
             converted: cover_path_for(&path).is_file(),
+            highlight_start_ms: meta.map(|m| m.highlight_start_ms).unwrap_or(0),
+            highlight_duration_ms: meta.map(|m| m.highlight_duration_ms).unwrap_or(0),
         });
     }
     sources.sort_by_key(|source| source.name.to_lowercase());
@@ -985,10 +1121,11 @@ impl SongManager {
 
     /// 标记歌单播放状态
     pub fn set_playlist_playing(&self, playing: bool) {
-        self.state
-            .lock()
-            .expect("song lock poisoned")
-            .playlist_playing = playing;
+        let mut state = self.state.lock().expect("song lock poisoned");
+        state.playlist_playing = playing;
+        if playing {
+            state.last_autoplay_at = 0;
+        }
     }
 
     pub fn playlist_playing(&self) -> bool {
@@ -1019,36 +1156,7 @@ impl SongManager {
         from_playlist
     }
 
-    /// 取下一首用于歌单连播的歌；队列里已有的会跳过。
-    pub fn next_autoplay(&self, now: i64) -> Option<Song> {
-        let mut state = self.state.lock().expect("song lock poisoned");
-        let total = state.playlist.len();
-        if total == 0 {
-            return None;
-        }
-        // 1.5 秒内只补一次，避免 tick 频繁触发导致列表闪动
-        if now - state.last_autoplay_at < 1500 {
-            return None;
-        }
-        state.last_autoplay_at = now;
-        let mut picked = None;
-        for _ in 0..total {
-            let index = state.playlist_cursor % total;
-            state.playlist_cursor = state.playlist_cursor.wrapping_add(1);
-            let song = state.playlist[index].clone();
-            let busy = state
-                .current
-                .as_ref()
-                .is_some_and(|current| same_song(current, &song))
-                || state.queue.iter().any(|queued| same_song(queued, &song));
-            if !busy {
-                picked = Some(song);
-                break;
-            }
-        }
-        picked
-    }
-
+    #[cfg(test)]
     pub fn add_song(&self, mut song: Song, now: i64) -> Result<SongSnapshot, String> {
         let mut state = self.state.lock().expect("song lock poisoned");
         if state
@@ -1077,15 +1185,101 @@ impl SongManager {
         Ok(snapshot(&state, now))
     }
 
-    pub fn skip(&self, now: i64, force: bool, min_play_sec: u64) -> Result<SongSnapshot, String> {
+    /// 观众/主播点歌入队（或顶掉正在连播的背景歌单曲目），保留原歌单连播开关，
+    /// 以便整组点歌队列播完后自动切回原有歌单。返回值 `(snapshot, should_start_immediately)`。
+    pub fn add_requested_song(
+        &self,
+        mut song: Song,
+        now: i64,
+    ) -> Result<(SongSnapshot, bool), String> {
+        song.autoplay = false;
         let mut state = self.state.lock().expect("song lock poisoned");
+        let duplicate_current = state
+            .current
+            .as_ref()
+            .is_some_and(|current| !current.autoplay && same_song(current, &song));
+        if duplicate_current || state.queue.iter().any(|queued| same_song(queued, &song)) {
+            return Err("这首歌正在播放或已在队列中".to_owned());
+        }
+        if state.queue.len() >= 30 {
+            return Err("点歌队列已满 30 首".to_owned());
+        }
+        if song.duration_ms == 0 && song.local_path.is_empty() {
+            song.duration_ms = 240_000;
+        }
+        let preempt = state
+            .current
+            .as_ref()
+            .is_none_or(|current| current.autoplay);
+        if preempt {
+            state.current = Some(song);
+            state.started_at = now;
+            state.last_autoplay_at = 0;
+        } else if song.priority {
+            state.queue.push_front(song);
+        } else {
+            state.queue.push_back(song);
+        }
+        Ok((snapshot(&state, now), preempt))
+    }
+
+    /// 当点歌队列播完空闲且原有歌单处于开启状态时，无缝切回并续播下一首原歌单曲目。
+    pub fn resume_playlist_if_idle(&self, now: i64) -> Option<SongSnapshot> {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        let total = state.playlist.len();
+        if !state.playlist_playing
+            || state.current.is_some()
+            || !state.queue.is_empty()
+            || total == 0
+        {
+            return None;
+        }
+        if state.last_autoplay_at > 0 && now - state.last_autoplay_at < 1500 {
+            return None;
+        }
+        let index = state.playlist_cursor % total;
+        state.playlist_cursor = state.playlist_cursor.wrapping_add(1);
+        let mut song = state.playlist[index].clone();
+        song.autoplay = true;
+        if song.duration_ms == 0 && song.local_path.is_empty() {
+            song.duration_ms = 240_000;
+        }
+        state.current = Some(song);
+        state.started_at = now;
+        state.last_autoplay_at = now;
+        Some(snapshot(&state, now))
+    }
+
+    /// 切歌。`expected` 为调用方期望切掉的当前曲（id 或 songmid）：
+    /// 后端 tick 与前端自然播完回执都会驱动切歌，若另一方已先行切走，
+    /// 期望不匹配时返回 `(当前快照, false)` 且不再触发重播，避免连跳或重放刚切换的下一首。
+    pub fn skip(
+        &self,
+        now: i64,
+        force: bool,
+        min_play_sec: u64,
+        expected: Option<&str>,
+    ) -> Result<(SongSnapshot, bool), String> {
+        let mut state = self.state.lock().expect("song lock poisoned");
+        if let Some(expected) = expected.map(str::trim).filter(|value| !value.is_empty()) {
+            let matches_current = state
+                .current
+                .as_ref()
+                .is_some_and(|song| song.id == expected || song.songmid == expected);
+            if !matches_current {
+                return Ok((snapshot(&state, now), false));
+            }
+        }
         if !force && state.current.is_some() && now - state.started_at < min_play_sec as i64 * 1000
         {
             return Err(format!("当前歌曲至少播放 {min_play_sec} 秒"));
         }
         state.current = state.queue.pop_front();
         state.started_at = now;
-        Ok(snapshot(&state, now))
+        if state.current.is_none() {
+            state.last_autoplay_at = 0;
+        }
+        Ok((snapshot(&state, now), true))
     }
 
     pub fn tick(&self, now: i64, min_play_sec: u64, full_play: bool) -> bool {
@@ -1109,6 +1303,9 @@ impl SongManager {
         }
         state.current = state.queue.pop_front();
         state.started_at = now;
+        if state.current.is_none() {
+            state.last_autoplay_at = 0;
+        }
         true
     }
 
@@ -1265,6 +1462,8 @@ fn song_from_item(item: &serde_json::Value) -> Song {
         play_mode: default_play_mode(),
         autoplay: false,
         local_path: String::new(),
+        highlight_start_ms: 0,
+        highlight_duration_ms: 0,
     }
 }
 
@@ -1528,11 +1727,10 @@ mod tests {
         let manager = SongManager::new().unwrap();
         manager.add_song(song("1", "u1"), 0).unwrap();
         manager.add_song(song("2", "u2"), 0).unwrap();
-        assert!(manager.skip(30_000, false, 60).is_err());
-        assert_eq!(
-            manager.skip(60_000, false, 60).unwrap().current.unwrap().id,
-            "2"
-        );
+        assert!(manager.skip(30_000, false, 60, None).is_err());
+        let (snap, advanced) = manager.skip(60_000, false, 60, None).unwrap();
+        assert!(advanced);
+        assert_eq!(snap.current.unwrap().id, "2");
     }
 
     #[test]
@@ -1540,6 +1738,98 @@ mod tests {
         let manager = SongManager::new().unwrap();
         manager.add_song(song("1", "u1"), 1000).unwrap();
         assert_eq!(manager.snapshot(6000).elapsed_ms, 5000);
+    }
+
+    #[test]
+    fn skip_with_stale_expected_does_not_double_advance() {
+        let manager = SongManager::new().unwrap();
+        manager.add_song(song("1", "u1"), 0).unwrap();
+        manager.add_song(song("2", "u2"), 0).unwrap();
+        manager.add_song(song("3", "u3"), 0).unwrap();
+        // 后端 tick 已先把 1 切成 2
+        assert!(manager.tick(300_000, 60, true));
+        assert_eq!(manager.snapshot(300_000).current.unwrap().id, "2");
+        // 前端拿着「刚播完的 1」来切歌：期望不匹配，不再推进，2 不会被一闪而过
+        let (snap, advanced) = manager.skip(301_000, true, 60, Some("1")).unwrap();
+        assert!(!advanced);
+        assert_eq!(snap.current.unwrap().id, "2");
+        // 期望匹配（按 id 或 songmid）时正常切歌
+        let (snap, advanced) = manager.skip(302_000, true, 60, Some("2")).unwrap();
+        assert!(advanced);
+        assert_eq!(snap.current.unwrap().id, "3");
+    }
+
+    #[test]
+    fn requested_queue_preempts_playlist_and_auto_resumes_after_finishing() {
+        let manager = SongManager::new().unwrap();
+        let mut p1 = song("p1", "playlist");
+        p1.autoplay = true;
+        let mut p2 = song("p2", "playlist");
+        p2.autoplay = true;
+        manager.set_playlist(vec![p1, p2]);
+        manager.set_playlist_playing(true);
+
+        // 1. 歌单开始播放第一首 P1
+        let start = manager.resume_playlist_if_idle(1000).expect("starts p1");
+        assert_eq!(start.current.as_ref().unwrap().id, "p1");
+        assert!(start.current.as_ref().unwrap().autoplay);
+
+        // 2. 观众连续点歌 R1、R2：R1 立即顶掉 P1，R2 排队；原歌单状态保持开启
+        let (snap1, start1) = manager.add_requested_song(song("r1", "u1"), 2000).unwrap();
+        assert!(start1);
+        assert_eq!(snap1.current.as_ref().unwrap().id, "r1");
+        assert!(manager.playlist_playing());
+
+        let (snap2, start2) = manager.add_requested_song(song("r2", "u2"), 2100).unwrap();
+        assert!(!start2);
+        assert_eq!(snap2.queue.len(), 1);
+        assert_eq!(snap2.queue[0].id, "r2");
+
+        // 3. R1 到时切 R2；R2 播完后队列清空，立刻无缝切回原歌单 P2
+        assert!(manager.tick(250_000, 60, true));
+        assert_eq!(manager.snapshot(250_000).current.unwrap().id, "r2");
+        assert!(manager.resume_playlist_if_idle(250_100).is_none());
+
+        assert!(manager.tick(500_000, 60, true));
+        assert!(manager.snapshot(500_000).current.is_none());
+        let resumed = manager
+            .resume_playlist_if_idle(500_000)
+            .expect("auto resumes playlist after requested queue ends");
+        assert_eq!(resumed.current.as_ref().unwrap().id, "p2");
+        assert!(resumed.current.as_ref().unwrap().autoplay);
+    }
+
+    #[test]
+    fn skip_last_requested_song_resumes_playlist_unless_explicitly_stopped() {
+        let manager = SongManager::new().unwrap();
+        let mut p1 = song("p1", "playlist");
+        p1.autoplay = true;
+        manager.set_playlist(vec![p1]);
+        manager.set_playlist_playing(true);
+        assert!(manager.resume_playlist_if_idle(1000).is_some());
+
+        // 同名点歌抢占正在播放的歌单曲目，不应误报重复
+        let mut same_as_p1 = song("p1", "viewer");
+        same_as_p1.autoplay = true; // 即便入参意外带 true，也会强制清为 false
+        let (snap, started) = manager.add_requested_song(same_as_p1, 2000).unwrap();
+        assert!(started);
+        assert!(!snap.current.unwrap().autoplay);
+
+        // 跳过最后一首点歌：清掉防抖，立即恢复原歌单
+        let (skipped, advanced) = manager.skip(2200, true, 60, None).unwrap();
+        assert!(advanced);
+        assert!(skipped.current.is_none());
+        let resumed = manager
+            .resume_playlist_if_idle(2200)
+            .expect("skipping last request immediately resumes playlist");
+        assert_eq!(resumed.current.unwrap().id, "p1");
+
+        // 只有主播显式暂停歌单后，播完/跳过才不再自动续播
+        manager.stop_playlist();
+        let (after_stop, advanced2) = manager.skip(3000, true, 60, None).unwrap();
+        assert!(advanced2);
+        assert!(after_stop.current.is_none());
+        assert!(manager.resume_playlist_if_idle(5000).is_none());
     }
 
     #[test]
@@ -1719,6 +2009,8 @@ mod tests {
             play_mode: "player".to_owned(),
             autoplay: false,
             local_path: String::new(),
+            highlight_start_ms: 0,
+            highlight_duration_ms: 0,
         };
         {
             let mut state = manager.state.lock().expect("song lock poisoned");
@@ -1841,5 +2133,34 @@ fn song_from_playlist_item(item: &serde_json::Value) -> Option<Song> {
         play_mode: default_play_mode(),
         autoplay: true,
         local_path: String::new(),
+        highlight_start_ms: 0,
+        highlight_duration_ms: 0,
     })
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn local_safe_provider_reads_manifest_and_chorus_highlights() {
+        let dir =
+            std::env::temp_dir().join(format!("liveagent-safe-music-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lofi_beat.mp3"), b"fake-mp3-data").unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"[{"file":"lofi_beat.mp3","title":"Midnight Lo-Fi","artist":"SafeTunes","highlightStartMs":42000,"highlightDurationMs":20000,"dmcaSafe":true}]"#,
+        )
+        .unwrap();
+
+        let provider = LocalSafeLibraryProvider { dir: dir.clone() };
+        let matches = provider.search_sync("Midnight", None).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].title, "Midnight Lo-Fi");
+        assert_eq!(matches[0].artist, "SafeTunes");
+        assert_eq!(matches[0].highlight_start_ms, 42_000);
+        assert_eq!(matches[0].highlight_duration_ms, 20_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

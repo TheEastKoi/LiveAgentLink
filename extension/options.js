@@ -1,14 +1,66 @@
-import { bindRoom, resolveRoom } from './binding.js';
+import { bindRoom, resolveRoom, focusOrOpenLiveTab } from './binding.js';
 
 const address = document.querySelector('#address');
 const token = document.querySelector('#token');
 const status = document.querySelector('#status');
+const bridgeConfig = document.querySelector('#bridgeConfig');
+
+async function testHealth(parsed) {
+  const headers = {};
+  if (parsed.token) headers['x-live-agent-token'] = parsed.token;
+  try {
+    const response = await fetch(`${parsed.address}/v1/health`, {
+      headers,
+      signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(3000) : undefined,
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      status.style.color = '#d9534f';
+      status.style.background = '#fef2f2';
+      status.textContent = '❌ 连接失败，请检查软件是否已启动';
+      if (bridgeConfig) bridgeConfig.open = true;
+      return false;
+    }
+    if (data.authorized === false) {
+      status.style.color = '#b45309';
+      status.style.background = '#fffbeb';
+      status.textContent = parsed.token
+        ? '⚠️ 访问令牌不匹配，请从软件点击「复制地址与令牌」后粘贴到下方'
+        : '⚠️ 尚未填写访问令牌，请从软件「复制地址与令牌」后直接粘贴到下方';
+      if (bridgeConfig) bridgeConfig.open = true;
+      return false;
+    }
+    status.style.color = '#15803d';
+    status.style.background = '#f0fdf4';
+    const boundNote = data.boundRoom ? `（已绑 ${data.boundRoom}）` : '';
+    status.textContent = `✅ 已连接 ${data.name} ${data.version}${boundNote}`;
+    if (bridgeConfig) bridgeConfig.open = false;
+    return true;
+  } catch (error) {
+    status.style.color = '#d9534f';
+    status.style.background = '#fef2f2';
+    status.textContent = `❌ 未连接到 LiveAgentLink，请先启动桌面端软件（${error.message}）`;
+    if (bridgeConfig) bridgeConfig.open = true;
+    return false;
+  }
+}
 
 async function load() {
-  const data = await chrome.storage.local.get('liveAgentLink.bridge');
+  const data = await chrome.storage.local.get(['liveAgentLink.bridge', 'liveAgentLink.diag']);
   const value = data['liveAgentLink.bridge'] || {};
   address.value = value.address || 'http://127.0.0.1:8765';
   token.value = value.token || '';
+  const ok = await testHealth({
+    address: address.value.replace(/\/+$/, ''),
+    token: token.value.trim(),
+  });
+  const diag = data['liveAgentLink.diag'];
+  if (ok && diag?.lastForwardOkAt && Date.now() - diag.lastForwardOkAt < 120000) {
+    const t = new Date(diag.lastForwardOkAt).toLocaleTimeString('zh-CN', { hour12: false });
+    status.textContent += ` · 最近已正常同步弹幕 (${t})`;
+  } else if (ok && diag?.lastForwardError) {
+    status.textContent += ` · 最近转发提示：${diag.lastForwardError}`;
+  }
 }
 
 /** 从任意粘贴内容中提取桥接地址和令牌：支持「地址：xxx 令牌：yyy」整段粘贴进任一栏 */
@@ -25,28 +77,44 @@ function extractBridge(addressText, tokenText) {
   return { address, token };
 }
 
-document.querySelector('#save').addEventListener('click', async () => {
+async function saveAndVerify(reloadHint = false) {
   const parsed = extractBridge(address.value, token.value);
   await chrome.storage.local.set({ 'liveAgentLink.bridge': parsed });
   address.value = parsed.address;
   token.value = parsed.token;
-  status.textContent = parsed.token.length >= 32
-    ? '已保存。请刷新已打开的抖音直播间。'
-    : '已保存，但没识别出 32 位以上的令牌，请检查令牌是否粘贴完整。';
+  if (parsed.token.length < 32) {
+    status.style.color = '#b45309';
+    status.style.background = '#fffbeb';
+    status.textContent = '⚠️ 未识别出 32 位以上令牌，请确认粘贴完整';
+    return;
+  }
+  const ok = await testHealth(parsed);
+  if (ok && reloadHint) {
+    status.textContent += '（设置已自动保存）';
+  }
+}
+
+for (const inputEl of [address, token]) {
+  inputEl.addEventListener('paste', () => {
+    setTimeout(() => {
+      void saveAndVerify(true);
+    }, 30);
+  });
+  inputEl.addEventListener('change', () => {
+    void saveAndVerify(true);
+  });
+}
+
+document.querySelector('#save').addEventListener('click', () => {
+  void saveAndVerify(true);
 });
 
 document.querySelector('#test').addEventListener('click', async () => {
+  status.style.color = '#73809a';
+  status.style.background = '#eef2ff';
   status.textContent = '正在测试…';
-  try {
-    const headers = {};
-    const tok = (token.value || '').trim();
-    if (tok) headers['x-live-agent-token'] = tok;
-    const response = await fetch(`${address.value.trim().replace(/\/+$/, '')}/v1/health`, { headers });
-    const data = await response.json();
-    status.textContent = response.ok ? `连接成功：${data.name} ${data.version}` : '连接失败';
-  } catch (error) {
-    status.textContent = `连接失败：${error.message}`;
-  }
+  const parsed = extractBridge(address.value, token.value);
+  await testHealth(parsed);
 });
 
 const roomQuery = document.querySelector('#roomQuery');
@@ -111,21 +179,22 @@ document.querySelector('#bind').addEventListener('click', async () => {
       `<span style="color:#1a9e63">链接成功：软件绑定已更新为</span><br>` +
       `<span class="rid">${result.webRid || result.roomId}</span><br>` +
       `<span style="color:#8993a8;font-size:11px">${realNote}${result.tabState || ''}，弹幕即将流入软件</span>`;
-    // 先检查是否已存在该直播间标签页，存在则聚焦而不重复打开新页签
-    window.setTimeout(async () => {
-      try {
-        const existing = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
-        const targetId = result.webRid || result.roomId;
-        const match = existing.find((tab) => tab.url && (tab.url === result.roomUrl || (targetId && tab.url.includes(targetId))));
-        if (match?.id) {
-          await chrome.tabs.update(match.id, { active: true });
-          return;
-        }
-      } catch {
-        // 查询标签页失败时回落打开新标签页
-      }
-      void chrome.tabs.create({ url: result.roomUrl, active: true });
-    }, 1600);
+    // 交给 background 执行切页/唤醒，即使弹窗立刻关闭也不会丢失定时器
+    chrome.runtime
+      .sendMessage({
+        type: 'lal-focus-tab',
+        roomUrl: result.roomUrl,
+        webRid: result.webRid,
+        roomId: result.roomId,
+        query,
+        delayMs: 1200,
+      })
+      .catch(() => focusOrOpenLiveTab({
+        roomUrl: result.roomUrl,
+        webRid: result.webRid,
+        roomId: result.roomId,
+        query,
+      }));
   } catch (error) {
     roomResult.textContent = `链接失败：${orphanHint(error)}`;
   }

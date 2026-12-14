@@ -202,6 +202,44 @@ impl AudienceEngine {
             .clear();
     }
 
+    #[allow(dead_code)]
+    pub fn localized_title_for_level(level: u32, locale: &str) -> &'static str {
+        crate::language::localized_level_title(level, locale)
+    }
+
+    /// 供小游戏/分享事件奖励额外亲密度积分
+    pub fn award_bonus_points(
+        &self,
+        user_id: &str,
+        nickname: &str,
+        points: u64,
+        now: i64,
+    ) -> Option<AudienceUpdate> {
+        let key = Self::record_key(user_id, nickname);
+        if key.is_empty() || points == 0 {
+            return None;
+        }
+        let mut records = self.records.write().expect("audience lock poisoned");
+        let record = records.entry(key).or_insert_with(|| AudienceRecord {
+            user_id: user_id.to_owned(),
+            nickname: nickname.to_owned(),
+            title: "路人".to_owned(),
+            ..AudienceRecord::default()
+        });
+        record.nickname = nickname.to_owned();
+        record.last_seen_at = now;
+        let old_level = record.level;
+        record.points = record.points.saturating_add(points);
+        let (new_level, title) = level_for_points(record.points);
+        record.level = new_level;
+        record.title = title.to_owned();
+        Some(AudienceUpdate {
+            record: record.clone(),
+            gained: points,
+            level_up: new_level > old_level,
+        })
+    }
+
     /// 取当前内部 map 的主键及快照（供单条 SQLite 持久化使用）
     pub fn record_key(user_id: &str, nickname: &str) -> String {
         if user_id.is_empty() || user_id == "0" {
@@ -506,6 +544,7 @@ mod tests {
             method: "test".to_owned(),
             ts: 0,
             room_id: "1".to_owned(),
+            platform: crate::protocol::PlatformKind::Douyin,
             user: Some(AssistantUser {
                 id: "u1".to_owned(),
                 nickname: "小明".to_owned(),
@@ -517,9 +556,11 @@ mod tests {
             content: Some("你好".to_owned()),
             can_reply: true,
             gift: None,
+            combo: None,
             member: None,
             like: None,
             stats: None,
+            subscribe: None,
             control_status: None,
         }
     }

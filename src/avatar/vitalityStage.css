@@ -1,0 +1,105 @@
+/* 角色活体状态（11 种）的舞台质感滤镜与全身律动 */
+.vitality-char-wrap {
+  transform-origin: 50% 42%;
+  transition: filter 320ms ease, transform 360ms ease;
+}
+
+.vitality-char-wrap.vit-normal {
+  filter: none;
+  transform: none;
+}
+
+.vitality-char-wrap.vit-awakened {
+  filter: brightness(1.09) saturate(1.18) drop-shadow(0 0 18px rgba(253, 224, 71, 0.52));
+  transform: translateY(-4px) scale(1.035);
+}
+
+.vitality-char-wrap.vit-sleepy {
+  filter: brightness(0.84) saturate(0.72) hue-rotate(-10deg);
+  animation: vit-sleepy-sway 3.6s ease-in-out infinite;
+}
+
+.vitality-char-wrap.vit-hyper {
+  filter: brightness(1.06) saturate(1.25) drop-shadow(0 0 14px rgba(244, 114, 182, 0.42));
+  animation: vit-hyper-bounce 0.65s ease-in-out infinite;
+}
+
+.vitality-char-wrap.vit-shy {
+  filter: saturate(1.1) drop-shadow(0 0 16px rgba(251, 113, 133, 0.46));
+  transform: scale(0.97) rotate(-1.6deg);
+}
+
+.vitality-char-wrap.vit-pout {
+  filter: contrast(1.08) saturate(1.15) drop-shadow(0 0 14px rgba(225, 29, 72, 0.45));
+  transform: translateX(-4px) rotate(2deg);
+}
+
+.vitality-char-wrap.vit-hungry {
+  filter: brightness(1.04) saturate(1.16) sepia(0.08) drop-shadow(0 0 16px rgba(251, 146, 60, 0.45));
+  animation: vit-hungry-lean 1.5s ease-in-out infinite;
+}
+
+.vitality-char-wrap.vit-dizzy {
+  filter: saturate(1.12) hue-rotate(8deg) drop-shadow(0 0 14px rgba(167, 139, 250, 0.46));
+  animation: vit-dizzy-wobble 1.3s ease-in-out infinite;
+}
+
+.vitality-char-wrap.vit-cozy {
+  filter: brightness(0.99) saturate(1.08) sepia(0.18) drop-shadow(0 0 16px rgba(245, 158, 11, 0.36));
+  animation: vit-cozy-float 3.4s ease-in-out infinite;
+}
+
+.vitality-char-wrap.vit-proud {
+  filter: brightness(1.07) contrast(1.06) saturate(1.14) drop-shadow(0 0 16px rgba(250, 204, 21, 0.44));
+  transform: translateY(-5px) scale(1.03);
+}
+
+.vitality-char-wrap.vit-focused {
+  filter: contrast(1.08) saturate(1.06) hue-rotate(-4deg) drop-shadow(0 0 15px rgba(56, 189, 248, 0.45));
+  transform: scale(1.055);
+}
+
+@keyframes vit-sleepy-sway {
+  0%, 100% {
+    transform: translateY(2px) rotate(-1.2deg);
+  }
+  50% {
+    transform: translateY(6px) rotate(1.4deg);
+  }
+}
+
+@keyframes vit-hyper-bounce {
+  0%, 100% {
+    transform: translateY(0) scale(1.02);
+  }
+  50% {
+    transform: translateY(-7px) scale(1.04);
+  }
+}
+
+@keyframes vit-hungry-lean {
+  0%, 100% {
+    transform: scale(1.045) translateY(0);
+  }
+  50% {
+    transform: scale(1.065) translateY(-2px);
+  }
+}
+
+@keyframes vit-dizzy-wobble {
+  0%, 100% {
+    transform: rotate(-2.8deg) translateX(-3px);
+  }
+  50% {
+    transform: rotate(2.8deg) translateX(3px);
+  }
+}
+
+@keyframes vit-cozy-float {
+  0%, 100% {
+    transform: rotate(-1deg) translateY(0);
+  }
+  50% {
+    transform: rotate(1.1deg) translateY(-3px);
+  }
+}

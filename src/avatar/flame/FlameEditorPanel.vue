@@ -288,6 +288,48 @@ function updateCustomColor(
     </div>
 
     <div class="decor-prop-row">
+      <span class="decor-label">火苗锐度</span>
+      <el-slider
+        :model-value="config.sharpness"
+        size="small"
+        :min="0.2"
+        :max="1.0"
+        :step="0.05"
+        @update:model-value="patchConfig({ sharpness: Number($event) })"
+      />
+      <el-input-number
+        :model-value="config.sharpness"
+        size="small"
+        :min="0.2"
+        :max="1.0"
+        :step="0.05"
+        :controls="false"
+        @update:model-value="patchConfig({ sharpness: Number($event) })"
+      />
+    </div>
+
+    <div class="decor-prop-row">
+      <span class="decor-label">纹理细腻度</span>
+      <el-slider
+        :model-value="config.detail"
+        size="small"
+        :min="0.3"
+        :max="1.5"
+        :step="0.05"
+        @update:model-value="patchConfig({ detail: Number($event) })"
+      />
+      <el-input-number
+        :model-value="config.detail"
+        size="small"
+        :min="0.3"
+        :max="1.5"
+        :step="0.05"
+        :controls="false"
+        @update:model-value="patchConfig({ detail: Number($event) })"
+      />
+    </div>
+
+    <div class="decor-prop-row">
       <span class="decor-label">流动速度</span>
       <el-slider
         :model-value="config.speed"

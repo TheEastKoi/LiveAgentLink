@@ -45,67 +45,100 @@ function createGesture(
   let effectiveDuration = durationMs;
   switch (intent) {
     case "nod":
-      values.headPitch = -0.65 * s;
-      values.bodyRoll = 0.08 * s;
-      effectiveDuration = 950;
+      values.headPitch = -0.42 * s;
+      values.bodyRoll = 0.12 * s;
+      values.browY_L = 0.22 * s;
+      values.browY_R = 0.22 * s;
+      values.earL = 0.58 * s;
+      values.earR = 0.58 * s;
+      effectiveDuration = 1000;
       break;
     case "doubleNod":
-      values.headPitch = -0.58 * s;
+      values.headPitch = -0.36 * s;
+      values.bodyRoll = 0.1 * s;
+      values.browY_L = 0.28 * s;
+      values.browY_R = 0.28 * s;
+      values.earL = 0.68 * s;
+      values.earR = 0.68 * s;
       wave = "double";
-      effectiveDuration = 1250;
+      effectiveDuration = 1300;
       break;
     case "shake":
-      values.headYaw = 0.72 * s;
-      values.bodyYaw = 0.18 * s;
+      values.headYaw = 0.96 * s;
+      values.bodyYaw = 0.36 * s;
+      values.headRoll = 0.18 * s;
+      values.earL = -0.58 * s;
+      values.earR = 0.58 * s;
       wave = "oscillate";
-      break;
-    case "tiltLeft":
-      values.headRoll = -0.62 * s;
-      values.bodyRoll = -0.22 * s;
-      values.headYaw = -0.14 * s;
-      effectiveDuration = 1100;
-      break;
-    case "tiltRight":
-      values.headRoll = 0.62 * s;
-      values.bodyRoll = 0.22 * s;
-      values.headYaw = 0.14 * s;
-      effectiveDuration = 1100;
-      break;
-    case "leanIn":
-      values.headPitch = 0.36 * s;
-      values.bodyYaw = 0.26 * s;
-      values.bodyRoll = 0.18 * s;
-      values.browY_L = 0.38 * s;
-      values.browY_R = 0.38 * s;
-      values.eyeOpenL = 0.24 * s;
-      values.eyeOpenR = 0.24 * s;
-      effectiveDuration = 1150;
-      break;
-    case "excitedBounce":
-      values.headPitch = 0.42 * s;
-      values.headRoll = 0.28 * s;
-      values.bodyRoll = 0.36 * s;
-      values.browY_L = 0.45 * s;
-      values.browY_R = 0.45 * s;
-      wave = "bounce";
       effectiveDuration = 1050;
       break;
+    case "tiltLeft":
+      values.headRoll = -0.9 * s;
+      values.bodyRoll = -0.42 * s;
+      values.headYaw = -0.26 * s;
+      values.browY_R = 0.35 * s;
+      values.earL = -0.68 * s;
+      values.earR = 0.82 * s;
+      effectiveDuration = 1200;
+      break;
+    case "tiltRight":
+      values.headRoll = 0.9 * s;
+      values.bodyRoll = 0.42 * s;
+      values.headYaw = 0.26 * s;
+      values.browY_L = 0.35 * s;
+      values.earL = 0.82 * s;
+      values.earR = -0.68 * s;
+      effectiveDuration = 1200;
+      break;
+    case "leanIn":
+      values.headPitch = -0.14 * s;
+      values.bodyYaw = 0.22 * s;
+      values.bodyRoll = 0.16 * s;
+      values.browY_L = 0.5 * s;
+      values.browY_R = 0.5 * s;
+      values.eyeOpenL = 0.36 * s;
+      values.eyeOpenR = 0.36 * s;
+      values.mouthForm = 0.35 * s;
+      values.earL = 0.72 * s;
+      values.earR = 0.72 * s;
+      effectiveDuration = 1250;
+      break;
+    case "excitedBounce":
+      values.headPitch = -0.16 * s;
+      values.headRoll = 0.24 * s;
+      values.bodyRoll = 0.26 * s;
+      values.bodyYaw = 0.14 * s;
+      values.browY_L = 0.55 * s;
+      values.browY_R = 0.55 * s;
+      values.mouthForm = 0.5 * s;
+      values.earL = 0.85 * s;
+      values.earR = 0.85 * s;
+      wave = "bounce";
+      effectiveDuration = 1200;
+      break;
     case "lowerHead":
-      values.headPitch = -0.58 * s;
-      values.bodyRoll = 0.12 * s;
-      values.gazeY = -0.45 * s;
-      values.eyeOpenL = -0.25 * s;
-      values.eyeOpenR = -0.25 * s;
-      effectiveDuration = 1150;
+      values.headPitch = -0.45 * s;
+      values.bodyRoll = 0.24 * s;
+      values.gazeY = -0.68 * s;
+      values.eyeOpenL = -0.42 * s;
+      values.eyeOpenR = -0.42 * s;
+      values.browAngle_L = 0.38 * s;
+      values.browAngle_R = 0.38 * s;
+      values.earL = -0.88 * s;
+      values.earR = -0.88 * s;
+      effectiveDuration = 1300;
       break;
     case "lookThinking":
-      values.gazeX = -0.55 * s;
-      values.gazeY = 0.3 * s;
-      values.headYaw = -0.35 * s;
-      values.headRoll = 0.28 * s;
-      values.browY_L = 0.25 * s;
-      values.browY_R = 0.1 * s;
-      effectiveDuration = 1250;
+      values.gazeX = -0.78 * s;
+      values.gazeY = 0.48 * s;
+      values.headYaw = -0.55 * s;
+      values.headRoll = 0.46 * s;
+      values.bodyYaw = -0.24 * s;
+      values.browY_L = 0.45 * s;
+      values.browY_R = 0.12 * s;
+      values.earL = 0.72 * s;
+      values.earR = -0.36 * s;
+      effectiveDuration = 1400;
       break;
     case "none":
     default:
@@ -129,26 +162,34 @@ function createBeat(
   const values: ChannelValues = {};
   switch (beat.action) {
     case "nod":
-      values.headPitch = -0.4 * s;
+      values.headPitch = -0.56 * s;
+      values.earL = 0.32 * s;
+      values.earR = 0.32 * s;
       break;
     case "glanceLeft":
-      values.gazeX = -0.65 * s;
-      values.headYaw = -0.2 * s;
+      values.gazeX = -0.78 * s;
+      values.headYaw = -0.34 * s;
+      values.earL = 0.3 * s;
       break;
     case "glanceRight":
-      values.gazeX = 0.65 * s;
-      values.headYaw = 0.2 * s;
+      values.gazeX = 0.78 * s;
+      values.headYaw = 0.34 * s;
+      values.earR = 0.3 * s;
       break;
     case "blink":
-      values.eyeOpenL = -0.8 * s;
-      values.eyeOpenR = -0.8 * s;
+      values.eyeOpenL = -0.88 * s;
+      values.eyeOpenR = -0.88 * s;
+      values.earL = -0.18 * s;
+      values.earR = -0.18 * s;
       break;
     case "emphasize":
-      values.browY_L = 0.2 * s;
-      values.browY_R = 0.2 * s;
-      values.eyeOpenL = 0.1 * s;
-      values.eyeOpenR = 0.1 * s;
-      values.headPitch = -0.1 * s;
+      values.browY_L = 0.35 * s;
+      values.browY_R = 0.35 * s;
+      values.eyeOpenL = 0.2 * s;
+      values.eyeOpenR = 0.2 * s;
+      values.headPitch = -0.22 * s;
+      values.earL = 0.42 * s;
+      values.earR = 0.42 * s;
       break;
     default:
       break;
@@ -203,7 +244,8 @@ export class GestureLayer {
         // 连续两次干净点头：两段独立脉冲
         factor = t < 0.5 ? pulse(t * 2) : pulse((t - 0.5) * 2) * 0.85;
       } else if (g.wave === "bounce") {
-        factor = Math.abs(Math.sin(2 * Math.PI * t)) * Math.sin(Math.PI * t);
+        // 平滑 C1 连续弹性包络：避免 abs(sin) 尖角带来的生硬二次顿挫抖动
+        factor = 0.5 * (1 - Math.cos(2 * Math.PI * t)) * Math.sin(Math.PI * t);
       } else if (g.released) {
         factor = damped(t);
       } else {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch, watchEffect } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch, watchEffect } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize } from "@tauri-apps/api/dpi";
@@ -48,35 +48,78 @@ import {
 } from "./avatar/acting/allowlist";
 import {
   DEFAULT_BEHAVIOR_SETTINGS,
+  PLUGIN_FX_OPTIONS,
   STEP_LABELS,
   TRIGGER_LABELS,
+  VITALITY_STEP_OPTIONS,
   createBehaviorStep,
   createBehaviorTrigger,
   normalizeBehaviorSettings,
+  type BehaviorStep,
   type BehaviorStepKind,
   type BehaviorTrigger,
   type TriggerKind,
 } from "./avatar/behaviors/types";
-import { behaviorRuntime, migrateGiftMappings, setBehaviorSettingsSource, syncBehaviorTimers } from "./avatar/behaviors";
+import {
+  ALL_CHOREOGRAPHABLE_KINDS,
+  CATEGORY_PLUGIN_META,
+  PLUGIN_DISPLAY_META,
+  behaviorRuntime,
+  buildGiftChoreographyResources,
+  dispatchBehaviorEvent,
+  migrateGiftMappings,
+  resolveCategoryPlugins,
+  resolveTriggerPlugins,
+  setBehaviorSettingsSource,
+  syncBehaviorTimers,
+} from "./avatar/behaviors";
+import { BUILTIN_SFX_LIST, playSfx } from "./avatar/audio/sfx";
+import { CAMERA_FX_ACTIONS } from "./avatar/camera/fx";
 import StagePreview from "./avatar/StagePreview.vue";
 // 功能插件注册：import 即完成全部插件注册（pluginRegistry）
 import "./avatar/plugins";
 import { applySkin, defaultSkinIdOf, pluginRegistry } from "./avatar/plugins/registry";
 import type { AvatarPlugin } from "./avatar/plugins/registry";
-import { mainFeed, pluginFeedKey } from "./avatar/plugins/feed";
+import { pluginContext } from "./avatar/plugins/context";
+import {
+  detectLivePlatform,
+  mainFeed,
+  pluginFeedKey,
+  pushDanceQueueState,
+  pushGoalState,
+  pushPollBattleState,
+  pushSubtitle,
+  pushVipSpotlightState,
+  syncBehaviorFeed,
+  syncLivePlatform,
+} from "./avatar/plugins/feed";
+import { FeverDanceCycler, goalBarManager } from "./avatar/plugins/goalBar";
+import { danceQueueManager } from "./avatar/plugins/danceQueue";
+import { pollBattleManager } from "./avatar/plugins/pollBattle";
+import { vipSpotlightManager } from "./avatar/plugins/vipSpotlight";
+import { resolveThrowableAsset, THROWABLE_ASSETS } from "./avatar/physics/throwable";
+import { PROP_PRESETS } from "./avatar/props/types";
+import { audioBeatEngine, type BgmPlayerState } from "./avatar/audio/beat";
+import { acquireSongFeed, songFeed } from "./avatar/plugins/song-feed";
+import { vitalityManager, VITALITY_STATE_CATALOG, type VitalityState, type VitalityStatus } from "./avatar/vitality";
 import { TEXT_FONTS } from "./avatar/fonts";
 import brandIcon from "./assets/brand-icon.png";
 import LiveAssistant from "./live-assistant/LiveAssistant.vue";
 import MotionEditor from "./avatar/motion-editor/MotionEditor.vue";
 import Live3DPanel from "./avatar/live3d/Live3DPanel.vue";
 import { activateLive2dMode } from "./avatar/live3d/link";
+import { assistantConfig } from "./live-assistant/config-store";
 import AiConfigPanel from "./AiConfigPanel.vue";
 import VoiceStudioPanel from "./components/VoiceStudioPanel.vue";
+import DirectorDock from "./components/DirectorDock.vue";
+import UiIcon from "./components/UiIcon.vue";
 import LogsPanel, { type LogEntry } from "./components/LogsPanel.vue";
 import ActingSettingsPanel, { type EditorAssetMode } from "./components/ActingSettingsPanel.vue";
+import BehaviorChoreographyModal from "./components/BehaviorChoreographyModal.vue";
+import { ensureDouyinGiftCatalog, ensureGiftCatalog } from "./avatar/plugins/douyinGifts";
 import { AVATAR_EFFECTS } from "./avatar/effects";
 import FlameEditorPanel from "./avatar/flame/FlameEditorPanel.vue";
-import { defaultFlameConfig, type FlameEffectConfig } from "./avatar/flame/types";
+import { defaultFlameConfig, FLAME_PRESETS, type FlameEffectConfig } from "./avatar/flame/types";
 import type { AppSettings, Live2dModelInfo } from "./types";
 
 type TabId = "assistant" | "ai" | "voice" | "live2d" | "live3d" | "logs";
@@ -106,7 +149,7 @@ const activeTab = ref<TabId>("assistant");
 
 const settings = ref<AppSettings>({
   enabled: true,
-  rehearsal: true,
+  rehearsal: false,
   voice: "zh-CN-XiaoxiaoNeural",
   rate: 0,
   volume: 0,
@@ -120,6 +163,9 @@ const settings = ref<AppSettings>({
   breezeRefText: "",
   breezeRefAudio: "",
   breezeCfgScale: 4,
+  breezeRepoDir: "",
+  breezeModelDir: "",
+  breezeFastMode: false,
 });
 const pendingSpeech = ref(0);
 const currentSpeech = ref("");
@@ -144,7 +190,7 @@ const linkageDraft = reactive<Live2dLinkage>({
   acting: {
     enabled: false,
     idleLifeEnabled: true,
-    intensity: 0.5,
+    intensity: 0.78,
     channels: {
       blink: true,
       gaze: true,
@@ -152,6 +198,7 @@ const linkageDraft = reactive<Live2dLinkage>({
       mouthForm: true,
       head: true,
       body: true,
+      ears: true,
       breath: true,
     },
   },
@@ -360,6 +407,8 @@ let unlistenAvatarVisibility: UnlistenFn | undefined;
 let unlistenAvatarSize: UnlistenFn | undefined;
 let unlistenAvatarStageRequest: UnlistenFn | undefined;
 let unlistenActingCatalog: UnlistenFn | undefined;
+let unlistenSystemBeat: UnlistenFn | undefined;
+let releaseSongFeed: (() => void) | null = null;
 
 function addLog(kind: LogEntry["kind"], title: string, detail = ""): void {
   logs.value.unshift({
@@ -378,6 +427,11 @@ function updateAssistantStatus(status: { connected: boolean; bound: boolean; onl
 
 function updateRehearsal(value: boolean): void {
   settings.value.rehearsal = value;
+  void persistSettings();
+}
+
+function onToggleGlobalEnabled(value: boolean): void {
+  settings.value.enabled = value;
   void persistSettings();
 }
 
@@ -463,6 +517,21 @@ function syncLinkageDraft(): void {
     saveLinkage();
   }
   syncBehaviorTimers();
+  syncLiveStagePlugins();
+}
+
+/** 同步舞台互动插件数据总线（价目表触发器 + 充能条目标管理器） */
+function syncLiveStagePlugins(): void {
+  if (hasTauriIpc) {
+    void syncLivePlatform(mainFeed.platform);
+    void syncBehaviorFeed(linkageDraft.behaviors.triggers);
+  } else {
+    mainFeed.triggers = linkageDraft.behaviors.triggers.map((t) => ({ ...t }));
+  }
+  goalBarManager.syncDecorations(linkageDraft.decorations, () => danceOptions.value[0]?.id ?? "");
+  danceQueueManager.syncDecorations(linkageDraft.decorations);
+  pollBattleManager.syncDecorations(linkageDraft.decorations);
+  vipSpotlightManager.syncDecorations(linkageDraft.decorations);
 }
 
 /** 切换装扮场景：当前装扮改为指向目标场景的数组（共享引用），后续编辑直接落在该场景里 */
@@ -472,17 +541,20 @@ function switchScene(id: string): void {
   linkageDraft.activeSceneId = scene.id;
   linkageDraft.decorations = scene.decorations;
   selectedDecorId.value = "";
+  syncLiveStagePlugins();
   saveLinkage();
 }
 
-function addScene(): void {
+function addScene(bindRatio = false): void {
   if (linkageDraft.decorationScenes.length >= 10) {
     ElMessage.warning("最多 10 个场景");
     return;
   }
+  const ratioTag = bindRatio && currentRatio.value !== "free" ? currentRatio.value : undefined;
   const scene: DecorationScene = {
     id: `scene-${newId()}`,
-    name: `场景${linkageDraft.decorationScenes.length + 1}`,
+    name: ratioTag ? `${ratioTag} 排版` : `场景${linkageDraft.decorationScenes.length + 1}`,
+    ...(ratioTag ? { ratio: ratioTag } : {}),
     decorations: [],
   };
   linkageDraft.decorationScenes.push(scene);
@@ -553,8 +625,443 @@ let linkageSaveTimer = 0;
  *  `Cannot read properties of undefined (reading 'invoke')`，保存与广播需要跳过。 */
 const hasTauriIpc = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+const feverDanceCycler = new FeverDanceCycler();
+let feverEffectsTimer = 0;
+let feverWaveIndex = 0;
+
+function clearFeverEffects(): void {
+  if (feverEffectsTimer) {
+    window.clearInterval(feverEffectsTimer);
+    feverEffectsTimer = 0;
+  }
+  feverWaveIndex = 0;
+}
+
+function enqueueNextFeverDance(preferredFirstId?: string): void {
+  const danceIds = danceOptions.value.map((d) => d.id);
+  const nextId = feverDanceCycler.pickNext(danceIds, preferredFirstId);
+  if (!nextId) return;
+  if (danceQueueManager.isActive()) {
+    danceQueueManager.enqueue(nextId, "全民狂热", 999);
+  } else {
+    void triggerDance(nextId);
+  }
+}
+
+goalBarManager.configureHost(
+  {
+    emitFlameState(payload) {
+      if (hasTauriIpc) void emit("avatar-flame-state", payload);
+    },
+    pushState(state) {
+      if (hasTauriIpc) void pushGoalState(state);
+      else mainFeed.goalState = state ? { ...state } : null;
+    },
+    onFeverStart(cfg) {
+      clearFeverEffects();
+      feverDanceCycler.reset();
+      const durationMs = Math.max(5000, cfg.feverDurationSec * 1000);
+      void pluginContext.playSfx("cheer", { volume: 0.95 });
+      void pluginContext.cameraFx("zoom_punch", { strength: 1.15, durationMs: 3000 });
+      void pluginContext.burst("fireworks", 4600, 1.5);
+      void pluginContext.equipProp({ propId: "crown", durationMs });
+      vitalityManager.setState("awakened", durationMs);
+      if (cfg.feverFlameEnabled) {
+        void pluginContext.flameBurst({
+          preset: cfg.feverFlamePreset,
+          config: cfg.feverFlameConfig,
+          opacity: cfg.feverFlameOpacity / 100,
+          durationMs,
+        });
+      }
+      feverEffectsTimer = window.setInterval(() => {
+        if (!goalBarManager.isFeverActive()) {
+          clearFeverEffects();
+          return;
+        }
+        const wave = feverWaveIndex % 5;
+        feverWaveIndex += 1;
+        if (wave === 0) {
+          void pluginContext.burst("confetti", 3400, 1.35);
+          void pluginContext.cameraFx("disco", { strength: 0.95, durationMs: 2600 });
+        } else if (wave === 1) {
+          void pluginContext.playSfx("anime_wow", { volume: 0.85 });
+          void pluginContext.burst("fireworks", 3800, 1.45);
+        } else if (wave === 2) {
+          void pluginContext.burst("heart", 3200, 1.35);
+          void pluginContext.cameraFx("zoom_punch", { strength: 1.08, durationMs: 2600 });
+        } else if (wave === 3) {
+          void pluginContext.burst("fireworks", 4000, 1.5);
+          void pluginContext.cameraFx("disco", { strength: 1.0, durationMs: 2800 });
+        } else {
+          void pluginContext.playSfx("cheer", { volume: 0.9 });
+          void pluginContext.burst("confetti", 3600, 1.4);
+        }
+      }, 10_000);
+      if (cfg.autoPlayDance) {
+        enqueueNextFeverDance(cfg.feverDanceId);
+      }
+      void pushSubtitle(`${cfg.title} 满格进入 ${cfg.feverDurationSec}s 狂热时刻！`, "ai");
+      dispatchBehaviorEvent({ kind: "goal_reached", goalName: cfg.title, goalMode: "charge" });
+    },
+    onFeverEnd() {
+      clearFeverEffects();
+    },
+    onFeverFlameUpdated(cfg, remainingMs) {
+      if (!cfg.feverFlameEnabled) {
+        void pluginContext.flameBurst({ clear: true });
+        return;
+      }
+      void pluginContext.flameBurst({
+        preset: cfg.feverFlamePreset,
+        config: cfg.feverFlameConfig,
+        opacity: cfg.feverFlameOpacity / 100,
+        durationMs: remainingMs,
+      });
+    },
+    onFeverReset() {
+      clearFeverEffects();
+      void pluginContext.flameBurst({ clear: true });
+    },
+    onCountdownExpired(cfg) {
+      void pluginContext.playSfx("alert_siren", { volume: 0.75 });
+      void pushSubtitle(cfg.expiredText, "ai");
+      dispatchBehaviorEvent({ kind: "goal_reached", goalName: cfg.title, goalMode: "countdown" });
+    },
+  },
+  () => danceOptions.value[0]?.id ?? "",
+);
+
+// Phase 2：排舞队列 + 活体状态槽 + 本地 BGM 音画律动宿主配置
+const vitalityState = ref<VitalityState>(vitalityManager.snapshot());
+const beatEnabled = ref(audioBeatEngine.isEnabled());
+const bgmState = ref<BgmPlayerState>(audioBeatEngine.getBgmState());
+const songlistBeatTitle = computed(() =>
+  bgmState.value.inAppSongActive ? bgmState.value.inAppSongTitle : (songFeed.current?.title ?? ""),
+);
+const unsubBgmState = audioBeatEngine.onBgmState((state) => {
+  bgmState.value = state;
+});
+let systemBeatActive = false;
+
+watch(
+  [
+    beatEnabled,
+    () => bgmState.value.playing,
+    () => bgmState.value.inAppSongActive,
+    () => songFeed.current?.id ?? "",
+  ],
+  ([enabled, bgmPlaying, inAppSong, songId]) => {
+    const wantSystem = Boolean(hasTauriIpc && enabled && !bgmPlaying && !inAppSong && songId);
+    if (wantSystem !== systemBeatActive) {
+      systemBeatActive = wantSystem;
+      void api.setSystemBeatCapture(wantSystem).catch(() => undefined);
+    }
+    if (!enabled || (!bgmPlaying && !inAppSong && !songId)) {
+      audioBeatEngine.clearBeat();
+    }
+  },
+  { immediate: true },
+);
+
+danceQueueManager.configureHost({
+  startDance: (danceId, taskId) => {
+    void triggerDance(danceId, taskId);
+  },
+  stopDance: () => {
+    void stopDance();
+  },
+  pushState: (snap) => {
+    if (hasTauriIpc) void pushDanceQueueState(snap);
+    else mainFeed.danceQueue = snap;
+  },
+  resolveDanceName: (idOrName) => {
+    const q = idOrName.trim();
+    if (!q) return null;
+    const exact = danceOptions.value.find((item) => item.id === q || item.name === q);
+    if (exact) return { id: exact.id, name: exact.name };
+    const lower = q.toLowerCase();
+    const ciExact = danceOptions.value.find((item) => item.name.toLowerCase() === lower);
+    if (ciExact) return { id: ciExact.id, name: ciExact.name };
+    if (lower.length >= 2) {
+      const fuzzy = danceOptions.value.find(
+        (item) => item.name.toLowerCase().includes(lower) || lower.includes(item.name.toLowerCase()),
+      );
+      if (fuzzy) return { id: fuzzy.id, name: fuzzy.name };
+    }
+    return null;
+  },
+});
+
+vitalityManager.configureHost({
+  emitState: (state) => {
+    vitalityState.value = state;
+    if (hasTauriIpc) void emit("avatar-vitality-state", state);
+  },
+  onRevived: () => {
+    void pluginContext.playSfx("ding", { volume: 0.75 });
+    void pluginContext.equipProp({ propId: "sparkle", durationMs: 3500 });
+  },
+  onAwakened: () => {
+    void pluginContext.playSfx("cheer", { volume: 0.85 });
+    void pluginContext.cameraFx("zoom_punch", { strength: 1.0, durationMs: 2400 });
+  },
+});
+
+audioBeatEngine.configureHost({
+  emitBeat: (frame) => {
+    if (hasTauriIpc) void emit("avatar-beat-frame", frame);
+  },
+});
+
+const safeZoneMode = ref<"off" | "tiktok_9_16" | "douyin_9_16" | "bilibili_16_9">("off");
+
+pollBattleManager.configureHost({
+  pushState: (snap) => {
+    if (hasTauriIpc) void pushPollBattleState(snap);
+    else mainFeed.pollBattle = snap;
+  },
+  onFinished: (snap) => {
+    if (snap.winnerLabel) {
+      void pluginContext.playSfx("cheer", { volume: 0.85 });
+      void pluginContext.burst("confetti", 3000, 1.25);
+      void pushSubtitle(`🏆 「${snap.title}」胜出：${snap.winnerLabel}！`, "ai");
+      const labelLower = snap.winnerLabel.trim().toLowerCase();
+      const matchedDance = danceOptions.value.find(
+        (d) =>
+          d.name.toLowerCase() === labelLower ||
+          (labelLower.length >= 2 &&
+            (d.name.toLowerCase().includes(labelLower) || labelLower.includes(d.name.toLowerCase()))),
+      );
+      if (matchedDance && danceQueueManager.allowsChatRequest()) {
+        danceQueueManager.enqueue(matchedDance.id, "投票胜出", 100);
+      }
+    }
+  },
+});
+
+vipSpotlightManager.configureHost({
+  pushState: (snap) => {
+    if (hasTauriIpc) void pushVipSpotlightState(snap);
+    else mainFeed.vipSpotlight = snap;
+  },
+});
+
+function toggleBeatReactive(value: boolean): void {
+  beatEnabled.value = value;
+  audioBeatEngine.setEnabled(value);
+}
+
+function onBgmFileSelected(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  void audioBeatEngine.loadBgmFile(file).catch((err) => {
+    ElMessage.error(`BGM 加载失败：${String(err)}`);
+  });
+}
+
+function toggleBgmPlay(): void {
+  void audioBeatEngine.toggleBgm().catch((err) => {
+    ElMessage.error(`BGM 播放失败：${String(err)}`);
+  });
+}
+
+function onBgmVolumeChange(vol: number | number[]): void {
+  const num = Array.isArray(vol) ? vol[0] : vol;
+  audioBeatEngine.setBgmVolume(num);
+}
+
+function stopBgmTrack(): void {
+  audioBeatEngine.stopBgm();
+}
+
+function toggleVitalityEnabled(value: boolean): void {
+  vitalityManager.setEnabled(value);
+}
+
+interface QuickInteractionAction {
+  id: string;
+  label: string;
+  group: "feed" | "hit" | "stage";
+  run: () => void;
+}
+
+const QUICK_INTERACTION_ACTIONS: QuickInteractionAction[] = [
+  // 投喂类：飞入嘴部 + 咀嚼 + 回血
+  {
+    id: "feed-boba",
+    label: "投喂奶茶",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "boba", mode: "feed", count: 1 });
+      vitalityManager.recordInteraction("feed", 1);
+    },
+  },
+  {
+    id: "feed-cake",
+    label: "投喂蛋糕",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "cake", mode: "feed", count: 1 });
+      vitalityManager.recordInteraction("feed", 1);
+    },
+  },
+  {
+    id: "feed-lollipop",
+    label: "投喂棒棒糖",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "lollipop", mode: "feed", count: 1 });
+      vitalityManager.recordInteraction("feed", 1);
+    },
+  },
+  {
+    id: "feed-riceball",
+    label: "投喂饭团",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "riceball", mode: "feed", count: 1 });
+      vitalityManager.recordInteraction("feed", 1);
+    },
+  },
+  {
+    id: "feed-heart",
+    label: "投喂爱心",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "heart", mode: "feed", count: 1 });
+      vitalityManager.recordInteraction("feed", 1);
+    },
+  },
+  // 砸脸整活类：抛物线撞头 + 受击后仰 + 漫画星芒
+  {
+    id: "hit-tomato",
+    label: "番茄砸脸",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "tomato", mode: "hit", count: 1 }),
+  },
+  {
+    id: "hit-cake",
+    label: "砸蛋糕",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "cake", mode: "hit", count: 1 }),
+  },
+  {
+    id: "hit-pillow",
+    label: "抱枕暴击",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "pillow", mode: "hit", count: 1 }),
+  },
+  {
+    id: "hit-duck",
+    label: "砸小黄鸭",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "duck", mode: "hit", count: 1 }),
+  },
+  {
+    id: "hit-water",
+    label: "水花泼脸",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "water", mode: "hit", count: 1 }),
+  },
+  {
+    id: "stage-fireworks",
+    label: "放烟花",
+    group: "stage",
+    run: () => {
+      void pluginContext.playSfx("cheer", { volume: 0.88 });
+      void pluginContext.burst("fireworks", 3600, 1.25);
+    },
+  },
+  {
+    id: "hit-rose",
+    label: "甜蜜飞吻",
+    group: "feed",
+    run: () => {
+      void pluginContext.throwItem({ assetId: "rose", mode: "kiss", count: 2 });
+      vitalityManager.recordInteraction("like", 2);
+    },
+  },
+  {
+    id: "hit-star",
+    label: "星光砸头",
+    group: "hit",
+    run: () => void pluginContext.throwItem({ assetId: "star", mode: "hit", count: 1 }),
+  },
+  // 舞台特效与限时头饰类（再次点击可立即摘除）
+  {
+    id: "stage-sunglasses",
+    label: "戴墨镜",
+    group: "stage",
+    run: () => void pluginContext.equipProp({ propId: "sunglasses", durationMs: 10_000, toggle: true }),
+  },
+  {
+    id: "stage-cat-ears",
+    label: "戴猫耳",
+    group: "stage",
+    run: () => void pluginContext.equipProp({ propId: "cat_ears", durationMs: 12_000, toggle: true }),
+  },
+  {
+    id: "stage-crown",
+    label: "戴皇冠",
+    group: "stage",
+    run: () => void pluginContext.equipProp({ propId: "crown", durationMs: 12_000, toggle: true }),
+  },
+  {
+    id: "stage-zoom",
+    label: "推脸特写",
+    group: "stage",
+    run: () => void pluginContext.cameraFx("zoom_punch", { strength: 1.15, durationMs: 3200 }),
+  },
+  {
+    id: "stage-shake",
+    label: "震屏整活",
+    group: "stage",
+    run: () => void pluginContext.cameraFx("shake", { strength: 0.9, durationMs: 900 }),
+  },
+  {
+    id: "stage-confetti",
+    label: "撒礼花",
+    group: "stage",
+    run: () => {
+      void pluginContext.playSfx("cheer", { volume: 0.85 });
+      void pluginContext.burst("confetti", 2800, 1.25);
+    },
+  },
+];
+
+function triggerQuickInteraction(action: QuickInteractionAction): void {
+  action.run();
+}
+
+function triggerVitalityState(status: VitalityStatus, event?: MouseEvent): void {
+  if (event?.currentTarget instanceof HTMLElement) {
+    event.currentTarget.blur();
+  }
+  vitalityManager.setState(status);
+  // 切换瞬间补一个轻巧过渡微动，让状态点击立刻有反馈
+  if (hasTauriIpc) {
+    const impulseMap: Partial<Record<VitalityStatus, { angleX?: number; angleY?: number; bodyX?: number; durationMs?: number }>> = {
+      hyper: { angleY: 0.35, durationMs: 380 },
+      shy: { angleX: -0.25, angleY: -0.22, durationMs: 420 },
+      pout: { angleX: 0.32, bodyX: 0.16, durationMs: 420 },
+      hungry: { angleY: 0.25, durationMs: 360 },
+      dizzy: { angleX: 0.38, bodyX: -0.22, durationMs: 480 },
+      proud: { angleY: 0.3, durationMs: 380 },
+      focused: { angleY: -0.18, durationMs: 320 },
+    };
+    const imp = impulseMap[status];
+    if (imp) {
+      void emit("avatar-acting-impulse", imp);
+    }
+  }
+}
+
 function saveLinkage(): void {
   window.clearTimeout(linkageSaveTimer);
+  syncLiveStagePlugins();
   if (!hasTauriIpc) {
     syncBehaviorTimers();
     return;
@@ -609,8 +1116,11 @@ function onSaveCustomEmotions(next: CustomEmotionPreset[]): void {
   void emit("avatar-acting-emotions", linkageDraft.customEmotions);
 }
 const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: string }[] = [
-  { kind: "gift", label: "礼物", hint: "观众送出匹配的礼物时触发" },
+  { kind: "gift", label: "礼物", hint: "观众送出匹配的礼物时触发（支持连击阶梯）" },
   { kind: "keyword", label: "弹幕关键词", hint: "弹幕包含匹配的关键词时触发" },
+  { kind: "like_milestone", label: "点赞里程碑", hint: "累计点赞每满设定数量时触发一次" },
+  { kind: "chat_surge", label: "弹幕暴涨", hint: "指定窗口内弹幕数达到阈值时触发" },
+  { kind: "goal_reached", label: "充能达成", hint: "全民充能条满格或倒计时归零时触发" },
   { kind: "enter", label: "观众进场", hint: "观众进入直播间时触发" },
   { kind: "follow", label: "新增关注", hint: "有人新增关注时触发" },
   { kind: "song", label: "弹幕点歌", hint: "" },
@@ -618,6 +1128,13 @@ const BEHAVIOR_CATEGORIES: { kind: TriggerKind | "song"; label: string; hint: st
 ];
 const BEHAVIOR_STEP_KINDS: { kind: BehaviorStepKind; label: string }[] = [
   { kind: "perform", label: "表演" },
+  { kind: "sfx", label: "音效" },
+  { kind: "camera_fx", label: "镜头特效" },
+  { kind: "flame_burst", label: "火焰爆发" },
+  { kind: "throw", label: "物理投掷" },
+  { kind: "prop", label: "头饰气泡" },
+  { kind: "vitality", label: "活体状态" },
+  { kind: "plugin_fx", label: "插件联动" },
   { kind: "dance", label: "视频舞蹈" },
   { kind: "burst", label: "粒子" },
   { kind: "subtitle", label: "字幕" },
@@ -730,6 +1247,49 @@ function removeBehaviorStep(trigger: BehaviorTrigger, stepId: string): void {
 
 function simulateBehavior(trigger: BehaviorTrigger): void {
   void behaviorRuntime().simulate(trigger.id);
+}
+
+function onBehaviorStepKindChange(step: BehaviorStep): void {
+  const fresh = createBehaviorStep(step.kind);
+  Object.assign(step, fresh, { id: step.id, delayMs: step.delayMs });
+  saveLinkage();
+}
+
+function onBehaviorThrowAssetChange(step: BehaviorStep): void {
+  if (step.throwAssetId) {
+    step.throwMode = resolveThrowableAsset(step.throwAssetId).defaultMode;
+  }
+  saveLinkage();
+}
+
+function previewBehaviorSfx(step: BehaviorStep): void {
+  void playSfx(step.sfxId || "coin_combo", {
+    volume: step.sfxVolume ?? 0.85,
+    comboKey: `preview:${step.id}`,
+    comboPitchStep: step.comboPitchStep ?? 0.06,
+    customDataUrl: step.sfxCustomDataUrl,
+  });
+}
+
+function uploadBehaviorSfx(step: BehaviorStep, event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  if (file.size > 900 * 1024) {
+    ElMessage.warning("自定义音效需小于 900KB（建议 3 秒以内短音效）");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === "string" && reader.result.startsWith("data:audio/")) {
+      step.sfxCustomDataUrl = reader.result;
+      saveLinkage();
+    } else {
+      ElMessage.error("仅支持 mp3/wav/ogg 音频格式");
+    }
+  };
+  reader.readAsDataURL(file);
 }
 
 /** 主窗口的唯一数据源就是 linkageDraft，预览与推送都从这里取 */function currentStageConfig(): AvatarStageConfig {
@@ -940,6 +1500,7 @@ function moveDecoration(id: string, delta: -1 | 1): void {
 const MAX_DECORATION_VIDEO_BYTES = 30 * 1024 * 1024;
 const videoFileInput = ref<HTMLInputElement>();
 const avatarEffects = AVATAR_EFFECTS;
+const burstEffectOptions = AVATAR_EFFECTS.filter((item) => item.id !== "flame");
 
 function pickDecorationVideo(): void {
   videoFileInput.value?.click();
@@ -1255,6 +1816,12 @@ const currentRatio = computed<WindowRatioId>({
 function setRatio(id: string): void {
   const next = normalizeWindowRatio(id);
   currentRatio.value = next;
+  if (next !== "free") {
+    const matchedScene = linkageDraft.decorationScenes.find((item) => item.ratio === next);
+    if (matchedScene && matchedScene.id !== linkageDraft.activeSceneId) {
+      switchScene(matchedScene.id);
+    }
+  }
   const preset = RATIO_PRESETS.find((item) => item.id === next);
   if (!preset) {
     void applyWindowSize({ ...customSize });
@@ -1501,14 +2068,178 @@ let unlistenDanceEnded: UnlistenFn | undefined;
 let unlistenDancesUpdated: UnlistenFn | undefined;
 let unlistenAvatarReset: UnlistenFn | undefined;
 
+const aiChoreographerOpen = ref(false);
+const aiChoreographerCategories = ref<TriggerKind[]>(["gift"]);
+const aiChoreographyResources = computed(() =>
+  buildGiftChoreographyResources({
+    platform: mainFeed.platform,
+    expressions: expressionOptions.value,
+    motions: motionOptions.value,
+    dances: danceOptions.value.map((d) => ({ id: d.id, name: d.name })),
+    decorations: linkageDraft.decorations,
+  }),
+);
+const aiPersonaSummary = computed(() => {
+  const style = assistantConfig.companionStyle || "balanced";
+  const basePrompt =
+    (assistantConfig.personaPrompts?.[style] || assistantConfig.aiSystemPrompt || "").trim();
+  const custom = (assistantConfig.companionCustomPrompt || "").trim();
+  const phrases = (assistantConfig.personaCatchphrases?.[style] ?? []).slice(0, 4).join("、");
+  return [
+    basePrompt.slice(0, 260),
+    custom ? `补充要求：${custom.slice(0, 140)}` : "",
+    phrases ? `常用口癖：${phrases}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
+});
+const activeCategoryPlugins = computed(() =>
+  resolveCategoryPlugins(activeBehaviorCategory.value, linkageDraft.decorations),
+);
+const activeCategorySyncNote = computed(
+  () => CATEGORY_PLUGIN_META[activeBehaviorCategory.value]?.syncNote ?? "",
+);
+
+function ensurePluginSynced(pluginId: string): void {
+  if (pluginId === "stage") return;
+  const existing = linkageDraft.decorations.find(
+    (d) => d.kind === "plugin" && d.pluginId === pluginId,
+  );
+  if (existing) {
+    existing.enabled = true;
+    saveLinkage();
+  } else {
+    addPluginDecor(pluginId);
+  }
+  const label = PLUGIN_DISPLAY_META[pluginId]?.label ?? pluginId;
+  ElMessage.success(`已在舞台启用「${label}」插件并与直播互动同步`);
+}
+
+function openAiChoreographer(categories?: TriggerKind[] | Event): void {
+  if (Array.isArray(categories) && categories.length > 0) {
+    aiChoreographerCategories.value = [...categories];
+  } else {
+    aiChoreographerCategories.value =
+      activeBehaviorCategory.value === "song" ? ["gift"] : [activeBehaviorCategory.value];
+  }
+  aiChoreographerOpen.value = true;
+}
+
+function onOpenAiChoreographerEvent(event: Event): void {
+  const custom = event as CustomEvent<{ categories?: TriggerKind[] }>;
+  const cats = custom.detail?.categories;
+  if (Array.isArray(cats) && cats.length > 0) {
+    openAiChoreographer(cats);
+  } else {
+    openAiChoreographer(["gift"]);
+  }
+}
+
+function applyAiBehaviorChoreography(payload: {
+  categories: TriggerKind[];
+  triggers: BehaviorTrigger[];
+  mode: "replace" | "append";
+}): void {
+  const replaceSet = new Set(payload.categories);
+  const others =
+    payload.mode === "replace"
+      ? linkageDraft.behaviors.triggers.filter((item) => !replaceSet.has(item.kind))
+      : [...linkageDraft.behaviors.triggers];
+  linkageDraft.behaviors.triggers = [...others, ...payload.triggers];
+  if (!linkageDraft.behaviors.enabled) {
+    linkageDraft.behaviors.enabled = true;
+  }
+  if (payload.categories.length === 1) {
+    activeBehaviorCategory.value = payload.categories[0];
+  } else if (payload.triggers[0]) {
+    activeBehaviorCategory.value = payload.triggers[0].kind;
+  }
+  behaviorEditingId.value = payload.triggers[0]?.id ?? "";
+  saveLinkage();
+  void syncBehaviorFeed(linkageDraft.behaviors.triggers);
+
+  const pluginLabels = Array.from(
+    new Set(
+      payload.triggers.flatMap((t) =>
+        resolveTriggerPlugins(t, linkageDraft.decorations).map((b) => b.label),
+      ),
+    ),
+  );
+  ElMessage.success(
+    `已应用 ${payload.triggers.length} 条互动效果${pluginLabels.length ? `（已同步：${pluginLabels.join("、")}）` : ""}`,
+  );
+}
+
+function previewBehaviorTrigger(trigger: BehaviorTrigger): void {
+  void behaviorRuntime().simulateTrigger(trigger);
+}
+
+function onOpenBehaviorEditor(event: Event): void {
+  const custom = event as CustomEvent<{ kind?: TriggerKind | "song" }>;
+  const kind = custom.detail?.kind ?? "gift";
+  activeTab.value = "live2d";
+  live2dSection.value = "interaction";
+  activeBehaviorCategory.value = kind;
+  if (kind !== "song") {
+    const existingSelected = linkageDraft.behaviors.triggers.find(
+      (item) => item.id === behaviorEditingId.value && item.kind === kind,
+    );
+    if (!existingSelected) {
+      const first = linkageDraft.behaviors.triggers.find((item) => item.kind === kind);
+      behaviorEditingId.value = first?.id ?? "";
+    }
+  }
+  void nextTick(() => {
+    document
+      .querySelector(".behavior-workspace")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+watch(
+  () => linkageDraft.behaviors.triggers,
+  (list) => {
+    if (!linkageReady) return;
+    void syncBehaviorFeed(list);
+  },
+  { deep: true },
+);
+
 onMounted(async () => {
+  window.addEventListener("open-behavior-editor", onOpenBehaviorEditor);
+  window.addEventListener("open-ai-choreographer", onOpenAiChoreographerEvent);
+  window.addEventListener("open-ai-gift-choreographer", onOpenAiChoreographerEvent);
   try {
     const savedSettings = await api.getSettings();
     Object.assign(settings.value, savedSettings);
+    if (settings.value.rehearsal) {
+      settings.value.rehearsal = false;
+      void persistSettings();
+    }
     addLog("event", "本地核心已启动", "系统设置已加载，等待事件");
   } catch (error) {
     addLog("error", "初始化失败", String(error));
   }
+  void ensureDouyinGiftCatalog();
+  void Promise.all([
+    api.getAssistantConfig().catch(() => null),
+    api.getPlatformStatus().catch(() => null),
+  ]).then(([assistantCfg, platformStat]) => {
+    let savedSelected = "";
+    try {
+      savedSelected = localStorage.getItem("liveagentlink.selectedPlatform") ?? "";
+    } catch {
+      /* 忽略 */
+    }
+    const platform = detectLivePlatform({
+      roomUrl: (assistantCfg as { roomUrl?: string } | null)?.roomUrl,
+      selectedPlatform: savedSelected,
+      connectedPlatform: platformStat?.platform,
+      connectedState: platformStat?.state,
+    });
+    void syncLivePlatform(platform);
+    void ensureGiftCatalog(platform);
+  });
   await refreshLive2d();
   applyStartupWindow();
   const avatar = await Window.getByLabel("avatar");
@@ -1531,6 +2262,13 @@ onMounted(async () => {
       channels: { ...linkageDraft.acting.channels },
     });
     void emit("avatar-acting-emotions", linkageDraft.customEmotions);
+    void syncLivePlatform(mainFeed.platform);
+    void syncBehaviorFeed(linkageDraft.behaviors.triggers);
+    void pushGoalState(mainFeed.goalState);
+    void pushDanceQueueState(mainFeed.danceQueue);
+    void pushPollBattleState(mainFeed.pollBattle);
+    void pushVipSpotlightState(mainFeed.vipSpotlight);
+    void emit("avatar-vitality-state", vitalityManager.snapshot());
   });
   // 皮套窗口加载模型后回报参数清单，绑定面板据此列出可选项
   unlistenActingCatalog = await listen<{ modelId: string; ids: string[] }>(
@@ -1541,30 +2279,72 @@ onMounted(async () => {
   );
   unlistenDancePlay = await listen("avatar-dance-play", () => {
     dancePlaying.value = true;
+    vitalityManager.setDancing(true);
     void api.setInteractionOutputBlocked(true, "dance");
   });
   unlistenDanceStop = await listen("avatar-dance-stop", () => {
     dancePlaying.value = false;
+    vitalityManager.setDancing(false);
     void api.setInteractionOutputBlocked(false, "dance");
   });
   unlistenAvatarReset = await listen("avatar-reset", () => {
     dancePlaying.value = false;
+    vitalityManager.setDancing(false);
+    danceQueueManager.clear();
     void api.setInteractionOutputBlocked(false, "dance");
   });
-  unlistenDanceEnded = await listen<{ source?: string }>("avatar-dance-ended", (event) => {
-    const expected = avatarWindowVisible.value ? "avatar" : "preview";
-    if (!event.payload?.source || event.payload.source === expected) {
-      dancePlaying.value = false;
-      void api.setInteractionOutputBlocked(false, "dance");
-    }
-  });
+  unlistenDanceEnded = await listen<{ source?: string; danceId?: string; taskId?: string }>(
+    "avatar-dance-ended",
+    (event) => {
+      danceQueueManager.onDanceEnded(event.payload ?? {});
+      const expected = avatarWindowVisible.value ? "avatar" : "preview";
+      if (!event.payload?.source || event.payload.source === expected) {
+        const idleAfter = !danceQueueManager.isActive() || !danceQueueManager.snapshot().current;
+        if (idleAfter) {
+          const goalCfg = goalBarManager.getConfig();
+          if (
+            goalBarManager.isFeverActive() &&
+            goalBarManager.feverRemainingMs() > 4000 &&
+            goalCfg?.autoPlayDance &&
+            danceOptions.value.length > 0 &&
+            (!danceQueueManager.isActive() || danceQueueManager.snapshot().queue.length === 0)
+          ) {
+            enqueueNextFeverDance();
+            return;
+          }
+          dancePlaying.value = false;
+          vitalityManager.setDancing(false);
+          void api.setInteractionOutputBlocked(false, "dance");
+        }
+      }
+    },
+  );
   unlistenDancesUpdated = await listen("avatar-dances-updated", () => {
     void loadLive2dState(true);
+  });
+  releaseSongFeed = acquireSongFeed();
+  unlistenSystemBeat = await listen<{ energy?: number }>("system-beat-energy", (event) => {
+    audioBeatEngine.sampleExternalEnergy(Number(event.payload?.energy ?? 0));
   });
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("open-behavior-editor", onOpenBehaviorEditor);
+  window.removeEventListener("open-ai-choreographer", onOpenAiChoreographerEvent);
+  window.removeEventListener("open-ai-gift-choreographer", onOpenAiChoreographerEvent);
   speechQueue.stop();
+  clearFeverEffects();
+  unsubBgmState();
+  audioBeatEngine.stopBgm();
+  if (systemBeatActive && hasTauriIpc) {
+    systemBeatActive = false;
+    void api.setSystemBeatCapture(false).catch(() => undefined);
+  }
+  releaseSongFeed?.();
+  releaseSongFeed = null;
+  vitalityManager.stop();
+  pollBattleManager.dispose();
+  vipSpotlightManager.dispose();
   window.clearTimeout(applySizeTimer);
   window.clearTimeout(linkageSaveTimer);
   unlistenAvatarVisibility?.();
@@ -1575,6 +2355,7 @@ onBeforeUnmount(() => {
   unlistenDanceStop?.();
   unlistenDanceEnded?.();
   unlistenDancesUpdated?.();
+  unlistenSystemBeat?.();
   unlistenAvatarReset?.();
 });
 </script>
@@ -1612,17 +2393,6 @@ onBeforeUnmount(() => {
           <div><small>本地核心</small><strong>运行中</strong></div>
         </div>
       </div>
-      <div class="global-control">
-        <div>
-          <span>全局总开关</span
-          ><small>{{ settings.enabled ? "自动化运行中" : "仅记录事件" }}</small>
-        </div>
-        <el-switch
-          v-model="settings.enabled"
-          :loading="savingSettings"
-          @change="persistSettings()"
-        />
-      </div>
     </header>
 
     <div class="workspace-body">
@@ -1638,14 +2408,6 @@ onBeforeUnmount(() => {
         <span class="tab-icon">{{ tab.short }}</span
         >{{ tab.label }}
       </button>
-      <div class="tab-environment" style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-        <span style="display: inline-flex; align-items: center;"><span />{{ settings.rehearsal ? "安全演练模式" : "正常模式" }}</span>
-        <el-switch
-          :model-value="settings.rehearsal"
-          size="small"
-          @update:model-value="updateRehearsal(Boolean($event))"
-        />
-      </div>
     </nav>
 
     <main class="content-body">
@@ -1781,6 +2543,15 @@ onBeforeUnmount(() => {
                 <h2 class="panel-title">直播互动预设</h2>
               </div>
               <div class="panel-head-switches">
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  @click="openAiChoreographer(ALL_CHOREOGRAPHABLE_KINDS)"
+                >
+                  <UiIcon name="sparkles" :size="12" style="margin-right: 4px" />
+                  AI 一键编排全场
+                </el-button>
                 <label class="head-switch"
                   >说话时同步口型<el-switch
                     v-model="linkageDraft.mouthSync"
@@ -1806,7 +2577,10 @@ onBeforeUnmount(() => {
                     :class="{ active: activeBehaviorCategory === cat.kind }"
                     @click="selectBehaviorCategory(cat.kind)"
                   >
-                    <span class="behavior-cat-label">{{ cat.label }}</span>
+                    <div class="behavior-cat-main">
+                      <span class="behavior-cat-label">{{ cat.label }}</span>
+                      <span class="behavior-cat-plugin">{{ CATEGORY_PLUGIN_META[cat.kind].shortPluginLabel }}</span>
+                    </div>
                     <span v-if="cat.kind !== 'song'" class="behavior-cat-count">{{ behaviorCountOf(cat.kind) }}</span>
                   </button>
                 </aside>
@@ -1816,6 +2590,15 @@ onBeforeUnmount(() => {
                       <strong>{{ activeBehaviorLabel }}</strong>
                       <span v-if="activeBehaviorHint" class="behavior-title-hint">{{ activeBehaviorHint }}</span>
                     </div>
+                    <el-button
+                      v-if="activeBehaviorCategory !== 'song'"
+                      size="small"
+                      type="primary"
+                      @click="openAiChoreographer([activeBehaviorCategory])"
+                    >
+                      <UiIcon name="sparkles" :size="12" style="margin-right: 4px" />
+                      AI 智能编排
+                    </el-button>
                     <el-button
                       v-if="activeBehaviorCategory !== 'song'"
                       size="small"
@@ -1836,11 +2619,34 @@ onBeforeUnmount(() => {
                     </div>
                     <div id="song-enable-slot" v-show="activeBehaviorCategory === 'song'" class="song-enable-slot"></div>
                   </div>
+                  <div class="behavior-plugin-sync-bar">
+                    <span class="behavior-sync-title">服务插件：</span>
+                    <template v-for="badge in activeCategoryPlugins" :key="badge.id">
+                      <button
+                        v-if="!badge.enabled"
+                        type="button"
+                        class="behavior-plugin-pill disabled clickable"
+                        :style="{ '--p-color': badge.color }"
+                        title="点击一键添加到舞台并同步"
+                        @click="ensurePluginSynced(badge.id)"
+                      >
+                        ○ {{ badge.label }}（点击启用）
+                      </button>
+                      <span
+                        v-else
+                        class="behavior-plugin-pill"
+                        :style="{ '--p-color': badge.color }"
+                      >
+                        ● {{ badge.label }}
+                      </span>
+                    </template>
+                    <span v-if="activeCategorySyncNote" class="behavior-sync-note">{{ activeCategorySyncNote }}</span>
+                  </div>
                   <!-- 弹幕点歌：配置与队列由 LiveAssistant Teleport 进来 -->
                   <div v-show="activeBehaviorCategory === 'song'" id="song-request-slot" class="song-request-slot"></div>
                   <template v-if="activeBehaviorCategory !== 'song'">
                     <p v-if="!activeTriggers.length" class="behavior-empty">
-                      还没有{{ activeBehaviorLabel }}触发器，点右上角新建一个。
+                      还没有{{ activeBehaviorLabel }}触发器，点右上角「AI 智能编排」或新建一个。
                     </p>
                     <div
                       v-for="trigger in activeTriggers"
@@ -1852,6 +2658,16 @@ onBeforeUnmount(() => {
                         <div class="behavior-head">
                           <div class="behavior-title">
                             <strong>{{ trigger.label || trigger.match || TRIGGER_LABELS[trigger.kind] }}</strong>
+                            <span
+                              v-for="badge in resolveTriggerPlugins(trigger, linkageDraft.decorations).slice(0, 3)"
+                              :key="`${trigger.id}-${badge.id}`"
+                              class="behavior-row-plugin"
+                              :class="{ disabled: !badge.enabled }"
+                              :style="{ '--p-color': badge.color }"
+                              :title="badge.enabled ? `已同步到 ${badge.label}` : `${badge.label} 尚未在舞台开启`"
+                            >
+                              → {{ badge.label }}
+                            </span>
                           </div>
                         </div>
                         <div class="behavior-actions" @click.stop>
@@ -1870,14 +2686,20 @@ onBeforeUnmount(() => {
                       <div v-if="editingTrigger && editingTrigger.id === trigger.id" class="behavior-editor">
                       <div class="behavior-grid">
                         <label>名称<el-input v-model="editingTrigger.label" size="small" @change="saveLinkage" /></label>
-                        <label v-if="editingTrigger.kind !== 'timer'"
+                        <label v-if="editingTrigger.kind === 'gift' || editingTrigger.kind === 'keyword' || editingTrigger.kind === 'goal_reached'"
                           >匹配<el-input
                             v-model="editingTrigger.match"
                             size="small"
-                            :placeholder="editingTrigger.kind === 'gift' ? '火箭,火箭筒*' : '关键词，逗号分隔'"
+                            :placeholder="
+                              editingTrigger.kind === 'gift'
+                                ? '火箭,火箭筒*（支持 *）'
+                                : editingTrigger.kind === 'goal_reached'
+                                  ? '留空匹配所有目标'
+                                  : '关键词，逗号分隔'
+                            "
                             @change="saveLinkage"
                         /></label>
-                        <label v-else
+                        <label v-else-if="editingTrigger.kind === 'timer'"
                           >间隔（秒）<el-input-number
                             v-model="editingTrigger.intervalSec"
                             :min="1"
@@ -1885,6 +2707,33 @@ onBeforeUnmount(() => {
                             size="small"
                             @change="saveLinkage"
                         /></label>
+                        <label v-else-if="editingTrigger.kind === 'like_milestone'"
+                          >每满（赞）<el-input-number
+                            v-model="editingTrigger.threshold"
+                            :min="1"
+                            :max="1000000"
+                            :step="50"
+                            size="small"
+                            @change="saveLinkage"
+                        /></label>
+                        <template v-else-if="editingTrigger.kind === 'chat_surge'">
+                          <label
+                            >弹幕阈值（条）<el-input-number
+                              v-model="editingTrigger.threshold"
+                              :min="2"
+                              :max="200"
+                              size="small"
+                              @change="saveLinkage"
+                          /></label>
+                          <label
+                            >窗口（秒）<el-input-number
+                              v-model="editingTrigger.windowSec"
+                              :min="3"
+                              :max="120"
+                              size="small"
+                              @change="saveLinkage"
+                          /></label>
+                        </template>
                         <label
                           >冷却（秒）<el-input-number
                             v-model="editingTrigger.cooldownSec"
@@ -1893,11 +2742,27 @@ onBeforeUnmount(() => {
                             size="small"
                             @change="saveLinkage"
                         /></label>
+                        <template v-if="editingTrigger.kind === 'gift'">
+                          <label
+                            >连击阶梯（>=N 次）<el-input-number
+                              v-model="editingTrigger.minCombo"
+                              :min="1"
+                              :max="9999"
+                              size="small"
+                              @change="saveLinkage"
+                          /></label>
+                          <label class="head-switch"
+                            >连击结束汇总播报<el-switch
+                              v-model="editingTrigger.deferSpeechOnCombo"
+                              size="small"
+                              @change="saveLinkage"
+                          /></label>
+                        </template>
                       </div>
                       <div class="behavior-steps">
                         <div v-for="step in editingTrigger.steps" :key="step.id" class="behavior-step">
                           <div class="behavior-step-head">
-                            <el-select v-model="step.kind" size="small" style="width: 96px" @change="saveLinkage">
+                            <el-select v-model="step.kind" size="small" style="width: 108px" @change="onBehaviorStepKindChange(step)">
                               <el-option
                                 v-for="item in BEHAVIOR_STEP_KINDS"
                                 :key="item.kind"
@@ -1998,7 +2863,7 @@ onBeforeUnmount(() => {
                               <label
                                 >粒子<el-select v-model="step.effect" size="small" @change="saveLinkage">
                                   <el-option
-                                    v-for="effect in AVATAR_EFFECTS"
+                                    v-for="effect in burstEffectOptions"
                                     :key="effect.id"
                                     :label="effect.label"
                                     :value="effect.id"
@@ -2031,12 +2896,282 @@ onBeforeUnmount(() => {
                                 @change="saveLinkage"
                             /></label>
                           </template>
+                          <template v-else-if="step.kind === 'sfx'">
+                            <div class="behavior-grid">
+                              <label>
+                                音效
+                                <el-select v-model="step.sfxId" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="sfx in BUILTIN_SFX_LIST"
+                                    :key="sfx.id"
+                                    :label="sfx.label"
+                                    :value="sfx.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label>
+                                音量
+                                <el-slider
+                                  v-model="step.sfxVolume"
+                                  :min="0"
+                                  :max="1.5"
+                                  :step="0.05"
+                                  style="width: 110px"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <label>
+                                连击升调
+                                <el-slider
+                                  v-model="step.comboPitchStep"
+                                  :min="0"
+                                  :max="0.2"
+                                  :step="0.02"
+                                  style="width: 110px"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <div class="demo-chips">
+                                <el-button size="small" plain @click="previewBehaviorSfx(step)">试听</el-button>
+                                <label class="action-chip" style="cursor: pointer">
+                                  {{ step.sfxCustomDataUrl ? "换自定义音频" : "传 mp3/wav" }}
+                                  <input
+                                    type="file"
+                                    accept="audio/*"
+                                    style="display: none"
+                                    @change="uploadBehaviorSfx(step, $event)"
+                                  />
+                                </label>
+                                <el-button
+                                  v-if="step.sfxCustomDataUrl"
+                                  size="small"
+                                  text
+                                  type="danger"
+                                  @click="step.sfxCustomDataUrl = ''; saveLinkage()"
+                                >清除音频</el-button>
+                              </div>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'camera_fx'">
+                            <div class="behavior-grid">
+                              <label>
+                                镜头效果
+                                <el-select v-model="step.cameraAction" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="fx in CAMERA_FX_ACTIONS"
+                                    :key="fx.id"
+                                    :label="fx.label"
+                                    :value="fx.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label>
+                                强度
+                                <el-slider
+                                  v-model="step.cameraStrength"
+                                  :min="0.2"
+                                  :max="1.5"
+                                  :step="0.1"
+                                  style="width: 110px"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <label>
+                                时长（毫秒）
+                                <el-input-number
+                                  v-model="step.durationMs"
+                                  :min="200"
+                                  :max="8000"
+                                  :step="100"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'flame_burst'">
+                            <div class="behavior-grid">
+                              <label>
+                                火焰配色
+                                <el-select v-model="step.flamePreset" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="preset in FLAME_PRESETS"
+                                    :key="preset.id"
+                                    :label="preset.label"
+                                    :value="preset.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label>
+                                强度
+                                <el-slider
+                                  v-model="step.flameIntensity"
+                                  :min="0.4"
+                                  :max="2.0"
+                                  :step="0.05"
+                                  style="width: 110px"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <label>
+                                锐度
+                                <el-slider
+                                  v-model="step.flameSharpness"
+                                  :min="0.2"
+                                  :max="1.0"
+                                  :step="0.02"
+                                  style="width: 110px"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <label>
+                                持续（毫秒）
+                                <el-input-number
+                                  v-model="step.durationMs"
+                                  :min="500"
+                                  :max="30000"
+                                  :step="500"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'throw'">
+                            <div class="behavior-grid">
+                              <label>
+                                投掷物品
+                                <el-select v-model="step.throwAssetId" size="small" @change="onBehaviorThrowAssetChange(step)">
+                                  <el-option
+                                    v-for="asset in THROWABLE_ASSETS"
+                                    :key="asset.id"
+                                    :label="`${asset.emoji} ${asset.label}`"
+                                    :value="asset.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label>
+                                交互方式
+                                <el-select v-model="step.throwMode" size="small" @change="saveLinkage">
+                                  <el-option label="砸中弹开" value="hit" />
+                                  <el-option label="投喂吃掉" value="feed" />
+                                  <el-option label="飞吻融入" value="kiss" />
+                                </el-select>
+                              </label>
+                              <label>
+                                连丢数量
+                                <el-input-number
+                                  v-model="step.throwCount"
+                                  :min="1"
+                                  :max="6"
+                                  :step="1"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'prop'">
+                            <div class="behavior-grid">
+                              <label>
+                                头饰/气泡
+                                <el-select v-model="step.propId" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="preset in PROP_PRESETS"
+                                    :key="preset.id"
+                                    :label="preset.label"
+                                    :value="preset.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label>
+                                持续（毫秒）
+                                <el-input-number
+                                  v-model="step.durationMs"
+                                  :min="1500"
+                                  :max="60000"
+                                  :step="500"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'vitality'">
+                            <div class="behavior-grid">
+                              <label>
+                                活体动作
+                                <el-select v-model="step.vitalityAction" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="opt in VITALITY_STEP_OPTIONS"
+                                    :key="opt.id"
+                                    :label="opt.label"
+                                    :value="opt.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label v-if="step.vitalityAction === 'boost'">
+                                活力增量
+                                <el-input-number
+                                  v-model="step.vitalityAmount"
+                                  :min="5"
+                                  :max="100"
+                                  :step="5"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                            </div>
+                          </template>
+                          <template v-else-if="step.kind === 'plugin_fx'">
+                            <div class="behavior-grid">
+                              <label>
+                                联动插件
+                                <el-select v-model="step.pluginFxAction" size="small" @change="saveLinkage">
+                                  <el-option
+                                    v-for="opt in PLUGIN_FX_OPTIONS"
+                                    :key="opt.id"
+                                    :label="opt.label"
+                                    :value="opt.id"
+                                  />
+                                </el-select>
+                              </label>
+                              <label v-if="step.pluginFxAction === 'goal_charge'">
+                                充能比例（%）
+                                <el-input-number
+                                  v-model="step.pluginFxAmount"
+                                  :min="5"
+                                  :max="100"
+                                  :step="5"
+                                  size="small"
+                                  @change="saveLinkage"
+                                />
+                              </label>
+                              <label v-else-if="step.pluginFxAction === 'dance_vip'">
+                                指定舞蹈
+                                <el-select
+                                  v-model="step.danceId"
+                                  size="small"
+                                  clearable
+                                  placeholder="自动挑首支舞"
+                                  @change="saveLinkage"
+                                >
+                                  <el-option
+                                    v-for="dance in danceOptions"
+                                    :key="dance.id"
+                                    :label="dance.name"
+                                    :value="dance.id"
+                                  />
+                                </el-select>
+                              </label>
+                            </div>
+                          </template>
                           <template v-else>
                             <label class="behavior-text"
                               >字幕文本<el-input
                                 v-model="step.text"
                                 size="small"
-                                placeholder="例如：感谢老板的礼物！"
+                                placeholder="例如：感谢 {user} 的 {gift} ×{count}！"
                                 @change="saveLinkage"
                             /></label>
                           </template>
@@ -2053,6 +3188,27 @@ onBeforeUnmount(() => {
                         <div class="demo-chips">
                           <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'perform')">
                             + 表演
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'sfx')">
+                            + 音效
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'camera_fx')">
+                            + 镜头
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'flame_burst')">
+                            + 火焰
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'throw')">
+                            + 投掷
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'prop')">
+                            + 贴纸
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'vitality')">
+                            + 活体
+                          </button>
+                          <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'plugin_fx')">
+                            + 插件
                           </button>
                           <button type="button" class="action-chip" @click="addBehaviorStep(editingTrigger, 'dance')">
                             + 舞蹈
@@ -2162,7 +3318,7 @@ onBeforeUnmount(() => {
                     :class="{ active: scene.id === linkageDraft.activeSceneId }"
                     @click="switchScene(scene.id)"
                   >
-                    {{ scene.name }}
+                    {{ scene.name }}<span v-if="scene.ratio" style="opacity: 0.65; margin-left: 3px; font-size: 10px">[{{ scene.ratio }}]</span>
                     <span
                       v-if="linkageDraft.decorationScenes.length > 1"
                       class="decor-scene-del"
@@ -2175,9 +3331,18 @@ onBeforeUnmount(() => {
                     type="button"
                     class="decor-scene-add"
                     :disabled="linkageDraft.decorationScenes.length >= 10"
-                    @click="addScene"
+                    @click="addScene(false)"
                   >
                     ＋ 新增场景
+                  </button>
+                  <button
+                    v-if="currentRatio !== 'free'"
+                    type="button"
+                    class="decor-scene-add"
+                    :disabled="linkageDraft.decorationScenes.length >= 10"
+                    @click="addScene(true)"
+                  >
+                    ＋ 按{{ currentRatio }}新建
                   </button>
                 </div>
               </div>
@@ -2409,6 +3574,17 @@ onBeforeUnmount(() => {
                       >
                         特效
                       </button>
+                      <el-select
+                        v-model="safeZoneMode"
+                        size="small"
+                        style="width: 132px; margin-left: auto"
+                        title="直播安全区参考线"
+                      >
+                        <el-option label="安全区：关闭" value="off" />
+                        <el-option label="TikTok 9:16" value="tiktok_9_16" />
+                        <el-option label="抖音 9:16" value="douyin_9_16" />
+                        <el-option label="B站 16:9" value="bilibili_16_9" />
+                      </el-select>
                     </div>
                     <div
                       class="decor-preview-box"
@@ -2430,11 +3606,164 @@ onBeforeUnmount(() => {
                           :model-selected="modelSelected"
                           :filter="previewFilter"
                           :dance-muted="avatarWindowVisible"
+                          :safe-zone-mode="safeZoneMode"
                           @select="selectDecor"
                           @select-model="selectModel"
                           @init-model="onInitModelView"
                           @changed="saveLinkage"
                         />
+                      </div>
+                    </div>
+                    <!-- Phase 2：律动 BGM & 活体状态快捷条 -->
+                    <div
+                      class="phase2-stage-bar"
+                      style="
+                        margin-top: 8px;
+                        padding: 8px 10px;
+                        border-radius: 10px;
+                        border: 1px solid rgba(148, 163, 184, 0.25);
+                        background: rgba(15, 23, 42, 0.04);
+                        display: flex;
+                        flex-direction: column;
+                        gap: 6px;
+                        font-size: 12px;
+                      "
+                    >
+                      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+                        <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #35415d">
+                          <span class="decor-thumb-effect" style="width: 22px; height: 22px; border-radius: 6px; background: #eef1ff; color: #5b6ee8">
+                            <UiIcon name="music" :size="13" />
+                          </span>
+                          律动 BGM
+                        </span>
+                        <label style="display: inline-flex; align-items: center; gap: 4px">
+                          音画律动
+                          <el-switch
+                            :model-value="beatEnabled"
+                            size="small"
+                            @update:model-value="toggleBeatReactive(Boolean($event))"
+                          />
+                        </label>
+                        <label class="action-chip" style="cursor: pointer">
+                          上传本地 BGM
+                          <input
+                            type="file"
+                            accept="audio/*"
+                            style="display: none"
+                            @change="onBgmFileSelected"
+                          />
+                        </label>
+                        <template v-if="bgmState.loaded">
+                          <el-button size="small" plain @click="toggleBgmPlay">
+                            {{ bgmState.playing ? "暂停 BGM" : "播放 BGM" }}
+                          </el-button>
+                          <el-button size="small" text type="danger" @click="stopBgmTrack">移除</el-button>
+                          <span style="max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                            {{ bgmState.fileName }}
+                          </span>
+                          <el-slider
+                            :model-value="bgmState.volume"
+                            :min="0"
+                            :max="1"
+                            :step="0.05"
+                            style="width: 90px"
+                            @update:model-value="onBgmVolumeChange"
+                          />
+                        </template>
+                        <template v-else-if="beatEnabled && songlistBeatTitle">
+                          <span
+                            style="
+                              display: inline-flex;
+                              align-items: center;
+                              gap: 4px;
+                              padding: 2px 8px;
+                              border-radius: 999px;
+                              background: #eef1ff;
+                              color: #4f5fe3;
+                              font-weight: 600;
+                              max-width: 240px;
+                              overflow: hidden;
+                              text-overflow: ellipsis;
+                              white-space: nowrap;
+                            "
+                            :title="`音画律动正在跟随点歌台：${songlistBeatTitle}`"
+                          >
+                            跟随点歌台：《{{ songlistBeatTitle }}》
+                          </span>
+                          <el-slider
+                            v-if="bgmState.inAppSongActive"
+                            :model-value="bgmState.volume"
+                            :min="0"
+                            :max="1"
+                            :step="0.05"
+                            style="width: 82px"
+                            @update:model-value="onBgmVolumeChange"
+                          />
+                        </template>
+                      </div>
+                      <div style="display: flex; flex-direction: column; gap: 7px">
+                        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+                          <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #35415d">
+                            <span class="decor-thumb-effect" style="width: 22px; height: 22px; border-radius: 6px; background: #fff3e6; color: #e8893a">
+                              <UiIcon name="bolt" :size="13" />
+                            </span>
+                            活体状态
+                          </span>
+                          <label
+                            style="display: inline-flex; align-items: center; gap: 4px"
+                            title="开启后会在多种活体状态间自动自然转换，仅长时间无互动后才缓慢犯困"
+                          >
+                            自动轮换
+                            <el-switch
+                              :model-value="vitalityState.enabled"
+                              size="small"
+                              @update:model-value="toggleVitalityEnabled(Boolean($event))"
+                            />
+                          </label>
+                          <span style="font-weight: 600; color: #4b5563">
+                            活力 {{ Math.round(vitalityState.energy) }}% · {{ vitalityState.statusLabel }}
+                            <template v-if="vitalityState.moodRemainingMs > 0">
+                              （{{ Math.ceil(vitalityState.moodRemainingMs / 1000) }}s）
+                            </template>
+                          </span>
+                        </div>
+                        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px">
+                          <span style="font-size: 11px; color: #7c8798">切换状态：</span>
+                          <button
+                            v-for="item in VITALITY_STATE_CATALOG"
+                            :key="item.id"
+                            type="button"
+                            class="action-chip"
+                            style="outline: none; box-shadow: none"
+                            :style="
+                              vitalityState.status === item.id
+                                ? {
+                                    borderColor: item.accentColor,
+                                    color: item.accentColor,
+                                    background: '#f3f6ff',
+                                    fontWeight: 600,
+                                  }
+                                : undefined
+                            "
+                            :title="item.desc"
+                            @click="triggerVitalityState(item.id, $event)"
+                          >
+                            {{ item.label }}
+                          </button>
+                        </div>
+                        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px">
+                          <span style="font-size: 11px; color: #7c8798">快捷互动：</span>
+                          <button
+                            v-for="act in QUICK_INTERACTION_ACTIONS"
+                            :key="act.id"
+                            type="button"
+                            class="action-chip"
+                            style="outline: none"
+                            @click="triggerQuickInteraction(act)"
+                          >
+                            {{ act.label }}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2908,5 +4237,21 @@ onBeforeUnmount(() => {
       />
     </main>
     </div>
+    <DirectorDock
+      :global-enabled="settings.enabled"
+      :saving-global="savingSettings"
+      @update:global-enabled="onToggleGlobalEnabled"
+    />
+    <BehaviorChoreographyModal
+      v-model="aiChoreographerOpen"
+      :initial-categories="aiChoreographerCategories"
+      :platform="mainFeed.platform"
+      :resources="aiChoreographyResources"
+      :decorations="linkageDraft.decorations"
+      :existing-triggers="linkageDraft.behaviors.triggers"
+      :persona-summary="aiPersonaSummary"
+      @apply="applyAiBehaviorChoreography"
+      @preview-trigger="previewBehaviorTrigger"
+    />
   </div>
 </template>

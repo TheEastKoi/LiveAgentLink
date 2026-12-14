@@ -5,35 +5,40 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LiveAgentLink 桥接设置</title>
     <style>
-      body { width: 320px; margin: 0; padding: 18px; color: #27334d; background: #f8faff; font: 13px "Microsoft YaHei", sans-serif; }
-      h1 { margin: 0 0 6px; font-size: 16px; }
-      p { margin: 0 0 16px; color: #8993a8; font-size: 11px; line-height: 1.6; }
-      label { display: block; margin: 12px 0 6px; color: #68758e; font-size: 11px; }
-      input { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #dce2ef; border-radius: 7px; background: white; }
-      button { width: 100%; margin-top: 8px; padding: 9px; border: 0; border-radius: 7px; background: #5b6ee8; color: white; cursor: pointer; }
-      button.secondary { background: #e9eefb; color: #5c6d9e; }
-      #status { min-height: 18px; margin-top: 10px; color: #73809a; font-size: 11px; }
-      hr { border: 0; border-top: 1px solid #e3e8f4; margin: 16px 0 4px; }
+      body { width: 320px; margin: 0; padding: 16px; color: #27334d; background: #f8faff; font: 13px "Microsoft YaHei", sans-serif; }
+      h1 { margin: 0 0 4px; font-size: 16px; }
+      p { margin: 0 0 10px; color: #7b869c; font-size: 11px; line-height: 1.5; }
+      label { display: block; margin: 10px 0 5px; color: #68758e; font-size: 11px; }
+      input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #dce2ef; border-radius: 7px; background: white; font-size: 12px; }
+      button { width: 100%; margin-top: 8px; padding: 9px; border: 0; border-radius: 7px; background: #5b6ee8; color: white; cursor: pointer; font-weight: 600; }
+      button.secondary { background: #e9eefb; color: #5c6d9e; font-weight: 500; }
+      #status { min-height: 18px; margin: 8px 0 10px; padding: 8px 10px; border-radius: 7px; background: #eef2ff; color: #475569; font-size: 11px; line-height: 1.45; }
+      hr { border: 0; border-top: 1px solid #e3e8f4; margin: 14px 0 8px; }
+      details { margin-top: 8px; border: 1px solid #e3e8f4; border-radius: 8px; padding: 8px 10px; background: #fff; }
+      summary { cursor: pointer; font-size: 12px; color: #4b5875; font-weight: 600; }
       #roomResult { display: none; margin-top: 8px; padding: 8px 10px; border-radius: 7px; background: #eef2ff; font-size: 12px; word-break: break-all; }
       #roomResult .rid { color: #3347c8; font-weight: bold; font-size: 14px; letter-spacing: 0.5px; }
     </style>
   </head>
   <body>
     <h1>LiveAgentLink 桥接</h1>
-    <p>在应用“直播弹幕助手 → 连接”中复制地址和令牌。只连接本机服务，不读取浏览器 Cookie。</p>
-    <label for="address">本机地址</label>
-    <input id="address" type="text" value="http://127.0.0.1:8765" />
-    <label for="token">访问令牌</label>
-    <input id="token" type="password" placeholder="粘贴应用生成的令牌" />
-    <button id="save">保存设置</button>
-    <button id="test" class="secondary" type="button">测试连接</button>
-    <div id="status"></div>
-    <hr />
-    <label for="roomQuery">链接直播间</label>
+    <div id="status">正在检测与软件的连接状态…</div>
+    <label for="roomQuery">直播间地址（已自动识别当前标签页）</label>
     <input id="roomQuery" type="text" placeholder="已自动带出当前直播间；也可粘贴其他链接" />
-    <button id="bind" type="button">链接直播间</button>
+    <button id="bind" type="button">一键连接当前直播间</button>
     <button id="resolve" class="secondary" type="button">仅获取真实房间号</button>
     <div id="roomResult"></div>
+    <details id="bridgeConfig">
+      <summary>桥接地址与访问令牌设置（粘贴即自动保存）</summary>
+      <p style="margin-top:8px">在应用「复制地址与令牌」后，直接粘贴到下方任意框内会自动拆分并校验连接。</p>
+      <label for="address">本机地址</label>
+      <input id="address" type="text" value="http://127.0.0.1:8765" />
+      <label for="token">访问令牌</label>
+      <input id="token" type="password" placeholder="粘贴应用生成的令牌或整段地址+令牌" />
+      <button id="save" type="button">保存设置</button>
+      <button id="test" class="secondary" type="button">测试连接</button>
+    </details>
+    <p style="margin:10px 0 0;color:#8993a8;font-size:11px">提示：请将 <code>live.douyin.com</code> 加入浏览器「节能/休眠标签页」例外列表，避免切后台断流。</p>
     <script type="module" src="options.js"></script>
   </body>
 </html>

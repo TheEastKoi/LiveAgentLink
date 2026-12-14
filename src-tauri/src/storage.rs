@@ -40,6 +40,20 @@ impl Repository {
              );
              CREATE INDEX IF NOT EXISTS idx_audience_updated ON audience_records(updated_at DESC);",
         )?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversion_events (
+                 id TEXT PRIMARY KEY,
+                 action_kind TEXT NOT NULL,
+                 action_label TEXT NOT NULL,
+                 triggered_at INTEGER NOT NULL,
+                 window_end_at INTEGER NOT NULL,
+                 likes_delta INTEGER NOT NULL DEFAULT 0,
+                 chats_delta INTEGER NOT NULL DEFAULT 0,
+                 follows_delta INTEGER NOT NULL DEFAULT 0,
+                 diamonds_delta INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_conversion_ts ON conversion_events(triggered_at DESC);",
+        )?;
         let repository = Self {
             connection: Mutex::new(connection),
         };
@@ -271,6 +285,65 @@ impl Repository {
         Ok(())
     }
 
+    pub fn insert_conversion_event(
+        &self,
+        rec: &crate::analytics::ConversionRecord,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.lock()?.execute(
+            "INSERT OR REPLACE INTO conversion_events (
+                 id, action_kind, action_label, triggered_at, window_end_at,
+                 likes_delta, chats_delta, follows_delta, diamonds_delta
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rec.id,
+                rec.action_kind,
+                rec.action_label,
+                rec.triggered_at,
+                rec.window_end_at,
+                rec.likes_delta,
+                rec.chats_delta,
+                rec.follows_delta,
+                rec.diamonds_delta
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_conversion_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::analytics::ConversionRecord>, Box<dyn Error + Send + Sync>> {
+        let connection = self.lock()?;
+        let mut stmt = connection.prepare(
+            "SELECT id, action_kind, action_label, triggered_at, window_end_at,
+                    likes_delta, chats_delta, follows_delta, diamonds_delta
+             FROM conversion_events
+             ORDER BY triggered_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit as i64], |row| {
+                Ok(crate::analytics::ConversionRecord {
+                    id: row.get(0)?,
+                    action_kind: row.get(1)?,
+                    action_label: row.get(2)?,
+                    triggered_at: row.get(3)?,
+                    window_end_at: row.get(4)?,
+                    likes_delta: row.get(5)?,
+                    chats_delta: row.get(6)?,
+                    follows_delta: row.get(7)?,
+                    diamonds_delta: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn clear_conversion_events(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.lock()?.execute("DELETE FROM conversion_events", [])?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, Box<dyn Error + Send + Sync>> {
         self.connection
             .lock()
@@ -334,6 +407,31 @@ mod tests {
             .expect("load after clear")
             .is_empty());
 
+        drop(repo);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn conversion_events_round_trip() {
+        let path = temp_db("conv");
+        let repo = Repository::open(&path).expect("open repo");
+        let rec = crate::analytics::ConversionRecord {
+            id: "c1".to_owned(),
+            action_kind: "flame_burst".to_owned(),
+            action_label: "紫焰觉醒".to_owned(),
+            triggered_at: 1000,
+            window_end_at: 61000,
+            likes_delta: 8,
+            chats_delta: 3,
+            follows_delta: 1,
+            diamonds_delta: 120,
+        };
+        repo.insert_conversion_event(&rec).unwrap();
+        let rows = repo.list_conversion_events(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].diamonds_delta, 120);
+        repo.clear_conversion_events().unwrap();
+        assert!(repo.list_conversion_events(10).unwrap().is_empty());
         drop(repo);
         let _ = std::fs::remove_file(&path);
     }

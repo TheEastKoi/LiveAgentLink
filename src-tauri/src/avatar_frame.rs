@@ -9,13 +9,53 @@
 
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MINMAXINFO, WMSZ_BOTTOM, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_GETMINMAXINFO,
-    WM_NCLBUTTONDBLCLK, WM_SIZING,
+    GetCursorPos, GetWindowRect, MINMAXINFO, WMSZ_BOTTOM, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    WM_GETMINMAXINFO, WM_NCLBUTTONDBLCLK, WM_SIZING,
 };
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorRelative {
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub win_left: i32,
+    pub win_top: i32,
+    pub win_width: i32,
+    pub win_height: i32,
+}
+
+/// 读取当前全局鼠标坐标与皮套窗口位置（供「眼神跟随」插件做全屏光标追踪）
+pub fn cursor_relative_to_avatar() -> Option<CursorRelative> {
+    let hwnd_raw = MAIN.load(Ordering::Relaxed);
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let mut pt = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+    }
+    let win_width = rect.right - rect.left;
+    let win_height = rect.bottom - rect.top;
+    if win_width <= 0 || win_height <= 0 {
+        return None;
+    }
+    Some(CursorRelative {
+        cursor_x: pt.x,
+        cursor_y: pt.y,
+        win_left: rect.left,
+        win_top: rect.top,
+        win_width,
+        win_height,
+    })
+}
 
 /// 锁定比例（宽 / 高）* 1000；0 表示自定义（自由缩放）
 static ASPECT: AtomicI32 = AtomicI32::new(0);

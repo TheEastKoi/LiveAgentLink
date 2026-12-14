@@ -207,7 +207,7 @@ async function loadLyrics(songmid: string): Promise<void> {
   }
 }
 
-const POLL_MS = 3000;
+const POLL_MS = 1500;
 let users = 0;
 let pollTimer = 0;
 let tickTimer = 0;

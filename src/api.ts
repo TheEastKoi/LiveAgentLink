@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 import type {
   AppSettings,
+  BreezeLocalStatus,
   BreezeVoiceInfo,
   SpeechAudioChunk,
   Live2dUiState,
@@ -12,22 +13,33 @@ import type {
   TriggerRule,
 } from "./types";
 import type {
+  ActionAttributionStat,
+  AdapterStatus,
   AiPerformanceAllow,
+  AnalyticsSummary,
   AssistantDispatch,
   AssistantEvent,
   AssistantProcessResult,
   AudiencePage,
   AudienceRecord,
   BridgeInfo,
+  DanmakuStatus,
   HostEnqueueResult,
   LocalSourceInfo,
+  MiniGameKind,
+  MiniGameSnapshot,
   NewsTopicSnapshot,
   OutputKind,
   OutputPolicy,
   OutputStatus,
   Performance,
+  PersonaModifier,
+  PersonaModifierSnapshot,
+  PlatformKind,
   ReplyQueueSettings,
   ReplyQueueSnapshot,
+  SafetyConfig,
+  SafetyVerdict,
   SongSnapshot,
 } from "./live-assistant/types";
 
@@ -35,6 +47,15 @@ import type {
 export interface LyricLine {
   timeMs: number;
   text: string;
+}
+
+export interface AvatarCursorRelative {
+  cursorX: number;
+  cursorY: number;
+  winLeft: number;
+  winTop: number;
+  winWidth: number;
+  winHeight: number;
 }
 
 const activeOutputBlockReasons = new Set<string>();
@@ -73,6 +94,7 @@ export const api = {
   saveAssistantConfig: (config: unknown) =>
     invoke<void>("save_assistant_config", { config }),
   getBridgeInfo: () => invoke<BridgeInfo>("get_bridge_info"),
+  getDanmakuStatus: () => invoke<DanmakuStatus>("get_danmaku_status"),
   processAssistantEvent: (event: AssistantEvent, tabId: number, simulated: boolean) =>
     invoke<AssistantProcessResult>("process_assistant_event", { event, tabId, simulated }),
   testAssistantAi: () => invoke<AssistantProcessResult>("test_assistant_ai"),
@@ -81,6 +103,7 @@ export const api = {
   setAssistantApiKey: (key: string) =>
     invoke<void>("set_assistant_api_key", { key }),
   getAssistantApiKey: () => invoke<string>("get_assistant_api_key"),
+  getAvatarCursorRelative: () => invoke<AvatarCursorRelative | null>("get_avatar_cursor_relative"),
   tickAssistant: (online: number, tabId: number) =>
     invoke<AssistantProcessResult>("tick_assistant", { online, tabId }),
   /** 统一回复队列快照（等待/当前/历史，顺序以后端为准） */
@@ -194,7 +217,9 @@ export const api = {
   playSongPlaylist: () => invoke<boolean>("song_playlist_play"),
   stopSongPlaylist: () => invoke<boolean>("song_playlist_stop"),
   songPlaylistPlaying: () => invoke<boolean>("song_playlist_playing"),
-  skipSong: () => invoke<SongSnapshot>("skip_song"),
+  setSystemBeatCapture: (enabled: boolean) =>
+    invoke<boolean>("set_system_beat_capture", { enabled }),
+  skipSong: (expectedId?: string) => invoke<SongSnapshot>("skip_song", { expectedId }),
   markSongStarted: () => invoke<void>("mark_song_started"),
   songSnapshot: () => invoke<SongSnapshot>("song_snapshot"),
   songLyrics: (songmid: string) => invoke<LyricLine[]>("song_lyrics", { songmid }),
@@ -272,7 +297,102 @@ export const api = {
   mockState: () => invoke<MockState>("mock_state"),
   mockStart: (port?: number) => invoke<MockState>("mock_start", { port: port ?? null }),
   mockStop: () => invoke<MockState>("mock_stop"),
+  /** Phase 3：限时 AI 人格 Buff */
+  listPersonaModifiers: () => invoke<PersonaModifierSnapshot>("list_persona_modifiers"),
+  activatePersonaModifier: (presetId: string, durationSec?: number) =>
+    invoke<PersonaModifier>("activate_persona_modifier", {
+      presetId,
+      durationSec: durationSec ?? null,
+    }),
+  clearPersonaModifiers: () => invoke<void>("clear_persona_modifiers"),
+  /** Phase 3：AI 轻互动小游戏引擎 */
+  getMinigameState: () => invoke<MiniGameSnapshot>("get_minigame_state"),
+  startMinigame: (kind: MiniGameKind, durationSec?: number) =>
+    invoke<MiniGameSnapshot>("start_minigame", {
+      kind,
+      durationSec: durationSec ?? null,
+    }),
+  stopMinigame: () => invoke<MiniGameSnapshot>("stop_minigame"),
+  nextMinigameHint: () => invoke<MiniGameSnapshot>("next_minigame_hint"),
+  /** Phase 4：多语种安全护栏 */
+  getSafetyConfig: () => invoke<SafetyConfig>("get_safety_config"),
+  saveSafetyConfig: (config: SafetyConfig) =>
+    invoke<void>("save_safety_config", { config }),
+  checkTextSafety: (text: string) => invoke<SafetyVerdict>("check_text_safety", { text }),
+  /** Phase 4：单场 60 秒转化归因分析 */
+  recordConversionTrigger: (actionKind: string, actionLabel: string) =>
+    invoke<void>("record_conversion_trigger", { actionKind, actionLabel }),
+  getAnalyticsSummary: () => invoke<AnalyticsSummary>("get_analytics_summary"),
+  clearAnalytics: () => invoke<void>("clear_analytics"),
+  /** Phase 5：多平台统一接入适配器 */
+  getPlatformStatus: () => invoke<AdapterStatus>("get_platform_status"),
+  connectPlatformRoom: (platform: PlatformKind, roomInput: string) =>
+    invoke<AdapterStatus>("connect_platform_room", { platform, roomInput }),
+  disconnectPlatformRoom: () => invoke<AdapterStatus>("disconnect_platform_room"),
+  /** 模拟服务输出的一行日志（事件名 mock-log） */
+  pushPlatformEvent: (event: AssistantEvent) =>
+    invoke<void>("push_platform_event", { event }),
+  /** 拉取抖音官方礼物清单与图标 URL（后端带缓存） */
+  fetchDouyinGiftCatalog: (forceRefresh = false) =>
+    invoke<DouyinGiftCatalogItem[]>("fetch_douyin_gift_catalog", { forceRefresh }),
+  /** 按直播平台拉取官方礼物清单与图标 URL（目前支持 Douyin 与 TikTok，后端带缓存） */
+  fetchPlatformGiftCatalog: (platform: PlatformKind, forceRefresh = false) =>
+    invoke<DouyinGiftCatalogItem[]>("fetch_platform_gift_catalog", { platform, forceRefresh }),
+  /** 通用 AI 礼物智能编排：复用全局 AI 配置按平台礼物价值与可用资源自动生成触发器 JSON */
+  generateGiftChoreographyAi: (params: {
+    prompt: string;
+    platform: PlatformKind;
+    resourceCatalog: string;
+    giftCatalog: string;
+    tierCount: number;
+    currentTriggers?: string;
+  }) => invoke<string>("generate_gift_choreography_ai", params),
+  /** 全场景通用 AI 互动导演：支持单分类精细编排或 8 大分类联动编排 */
+  generateBehaviorChoreographyAi: (params: {
+    categories: string[];
+    prompt: string;
+    platform: PlatformKind;
+    resourceCatalog: string;
+    giftCatalog?: string;
+    counts?: Record<string, number>;
+    currentTriggers?: string;
+    personaSummary?: string;
+  }) => invoke<string>("generate_behavior_choreography_ai", params),
+  /** 检测本地 Breeze TTS 2 代码/模型目录与服务健康状态 */
+  breezeLocalStatus: (params?: { repoDir?: string; modelDir?: string; baseUrl?: string }) =>
+    invoke<BreezeLocalStatus>("breeze_local_status", {
+      repoDir: params?.repoDir ?? null,
+      modelDir: params?.modelDir ?? null,
+      baseUrl: params?.baseUrl ?? null,
+    }),
+  /** 一键启动本地 Breeze TTS 2 服务 */
+  breezeLocalStart: (params?: {
+    repoDir?: string;
+    modelDir?: string;
+    baseUrl?: string;
+    fastMode?: boolean;
+  }) =>
+    invoke<BreezeLocalStatus>("breeze_local_start", {
+      repoDir: params?.repoDir ?? null,
+      modelDir: params?.modelDir ?? null,
+      baseUrl: params?.baseUrl ?? null,
+      fastMode: params?.fastMode ?? null,
+    }),
+  /** 停止由本软件托管启动的本地 Breeze TTS 2 服务 */
+  breezeLocalStop: () => invoke<BreezeLocalStatus>("breeze_local_stop"),
+  /** 打开系统目录选择器并返回选中的本地路径 */
+  pickLocalFolder: (title?: string) =>
+    invoke<string | null>("pick_local_folder", { title: title ?? null }),
+  /** 使用系统默认浏览器打开外部链接 */
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
+
+export interface DouyinGiftCatalogItem {
+  id: string;
+  name: string;
+  diamondCount: number;
+  iconUrl: string;
+}
 
 /** 模拟弹幕服务的运行状态 */
 export interface MockState {

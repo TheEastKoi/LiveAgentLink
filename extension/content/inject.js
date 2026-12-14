@@ -45,11 +45,23 @@
     }
   }
 
+  function postState(state, url) {
+    try {
+      window.postMessage({ __dybot: true, kind: 'ws-state', state, url }, '*');
+    } catch {
+      /* ignore */
+    }
+  }
+
   function WrappedWebSocket(url, protocols) {
     const socket = protocols === undefined ? new NativeWebSocket(url) : new NativeWebSocket(url, protocols);
     if (isDanmakuSocket(String(url))) {
+      const targetUrl = () => socket.url || String(url);
       try {
-        socket.addEventListener('message', (event) => handleData(event.data, socket.url || String(url)));
+        socket.addEventListener('open', () => postState('open', targetUrl()));
+        socket.addEventListener('close', () => postState('close', targetUrl()));
+        socket.addEventListener('error', () => postState('error', targetUrl()));
+        socket.addEventListener('message', (event) => handleData(event.data, targetUrl()));
       } catch {
         /* ignore */
       }

@@ -58,6 +58,28 @@ export interface AppSettings {
   breezeRefText: string;
   breezeRefAudio: string;
   breezeCfgScale: number;
+  breezeRepoDir?: string;
+  breezeModelDir?: string;
+  breezeFastMode?: boolean;
+}
+
+/** 本地 Breeze TTS 2 服务检测与运行状态 */
+export interface BreezeLocalStatus {
+  repoDir: string;
+  modelDir: string;
+  repoFound: boolean;
+  pythonFound: boolean;
+  modelFound: boolean;
+  readyToStart: boolean;
+  running: boolean;
+  managedByApp: boolean;
+  starting: boolean;
+  healthy: boolean;
+  pid: number | null;
+  baseUrl: string;
+  lastLogs: string[];
+  error: string | null;
+  autoDetected: boolean;
 }
 
 export interface SpeechAudio {

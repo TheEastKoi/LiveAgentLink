@@ -24,6 +24,8 @@ test("AVATAR_EFFECTS 已注册人物火焰预设，且默认配置为全身紫�
   assert.equal(def.preset, "purple");
   assert.equal(def.primaryColor, FLAME_PRESETS[0].primaryColor);
   assert.equal(def.flameHeight, 1.0);
+  assert.equal(def.sharpness, 0.78);
+  assert.equal(def.detail, 1.0);
   assert.equal(def.zoneTop, 1.0);
   assert.equal(def.zoneMid, 1.0);
   assert.equal(def.zoneBottom, 1.0);
@@ -46,6 +48,8 @@ test("normalizeFlameConfig 校验边界值、局部权重与旧配置字段兼�
     intensity: 99,
     spread: -1,
     flameHeight: 8,
+    sharpness: 5,
+    detail: 0.01,
     speed: 10,
     rimGlow: -2,
     embers: 5,
@@ -62,6 +66,8 @@ test("normalizeFlameConfig 校验边界值、局部权重与旧配置字段兼�
   assert.equal(normalized.intensity, 2.0);
   assert.equal(normalized.spread, 0.3);
   assert.equal(normalized.flameHeight, 2.0);
+  assert.equal(normalized.sharpness, 1.0);
+  assert.equal(normalized.detail, 0.3);
   assert.equal(normalized.speed, 2.5);
   assert.equal(normalized.rimGlow, 0);
   assert.equal(normalized.embers, 1.5);
@@ -70,6 +76,14 @@ test("normalizeFlameConfig 校验边界值、局部权重与旧配置字段兼�
   assert.equal(normalized.zoneBottom, 1.8);
   assert.equal("mode" in normalized, false);
   assert.equal("pins" in normalized, false);
+
+  // 缺省 sharpness/detail 的旧配置回退默认值
+  const legacyDefaults = normalizeFlameConfig({ preset: "fire" });
+  assert.equal(legacyDefaults.sharpness, 0.78);
+  assert.equal(legacyDefaults.detail, 1.0);
+  const clampedLowSharp = normalizeFlameConfig({ sharpness: 0.05, detail: 9.9 });
+  assert.equal(clampedLowSharp.sharpness, 0.2);
+  assert.equal(clampedLowSharp.detail, 1.5);
 
   const [r, g, b] = hexToRgb01("#ff8000");
   assert.ok(Math.abs(r - 1) < 1e-3);

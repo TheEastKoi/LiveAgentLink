@@ -68,6 +68,12 @@ export const AVATAR_EFFECTS: AvatarEffectPreset[] = [
     icon: '<path d="M7 4l1.8 2.8M14.5 3l-.8 3M19.5 6.5 17 8.5" /><rect x="7.8" y="11.5" width="3" height="3" rx=".5" transform="rotate(22 9.3 13)" /><circle cx="15.8" cy="13.8" r="1.4" /><path d="m10.8 19 2.8 1M17 17.5l1.6 2.4" />',
   },
   {
+    id: "fireworks",
+    label: "放烟花",
+    color: "#ff7a45",
+    icon: '<circle cx="12" cy="12" r="2" /><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8" />',
+  },
+  {
     id: "flame",
     label: "人物火焰",
     color: "#a855f7",
@@ -414,17 +420,17 @@ const EFFECT_DEFS: Record<string, EffectDef> = {
     },
   },
   confetti: {
-    count: (w, h) => densityCount(w, h, 26000, 130),
+    count: (w, h) => densityCount(w, h, 20000, 140),
     init: (w, h) => ({
       x: rand(0, w),
       y: rand(-h, 0),
       vx: rand(-24, 24),
-      vy: rand(42, 115),
-      size: rand(2.5, 5),
+      vy: rand(48, 125),
+      size: rand(5, 10),
       rot: rand(0, Math.PI * 2),
       vr: rand(-5, 5),
       phase: rand(0, Math.PI * 2),
-      alpha: rand(0.75, 1),
+      alpha: rand(0.8, 1),
       color: ["#ff6b6b", "#ffd93d", "#6bcb77", "#4d96ff", "#c780fa", "#ff9f45"][
         Math.floor(rand(0, 6))
       ],
@@ -445,6 +451,41 @@ const EFFECT_DEFS: Record<string, EffectDef> = {
       ctx.globalAlpha = p.alpha;
       ctx.fillStyle = p.color ?? "#ffd93d";
       ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+      ctx.restore();
+    },
+  },
+  fireworks: {
+    count: (w, h) => densityCount(w, h, 24000, 90),
+    init: (w, h) => ({
+      x: rand(w * 0.08, w * 0.92),
+      y: rand(0, h * 0.78),
+      vx: rand(-26, 26),
+      vy: rand(-18, 28),
+      size: rand(2.2, 4.6),
+      rot: 0,
+      vr: rand(-3, 3),
+      phase: rand(0, Math.PI * 2),
+      alpha: rand(0.65, 1),
+      color: ["#ffd93d", "#ff6b9d", "#5ce1e6", "#c084fc", "#ff9f43"][Math.floor(rand(0, 5))],
+    }),
+    step: (p, w, h, dt) => {
+      p.phase += dt * 6;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt + 14 * dt;
+      if (p.phase > Math.PI * 4 || p.y > h + 8) {
+        p.x = rand(w * 0.08, w * 0.92);
+        p.y = rand(h * 0.08, h * 0.7);
+        p.phase = 0;
+      }
+    },
+    draw: (ctx, p) => {
+      const twinkle = 0.4 + 0.6 * Math.abs(Math.sin(p.phase));
+      ctx.save();
+      ctx.globalAlpha = p.alpha * twinkle;
+      ctx.fillStyle = p.color ?? "#ffd93d";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     },
   },
@@ -484,12 +525,18 @@ const EFFECT_DEFS: Record<string, EffectDef> = {
   },
 };
 
+export interface StartAvatarEffectOptions {
+  /** 一次性爆发时把初始粒子直接铺满当前画布可见区，避免从上方幕外缓慢落入 */
+  spawnInView?: boolean;
+}
+
 /** 在画布上启动动效循环；返回停止函数（cancel 动画帧）。
  * `getScale` 可选：粒子大小倍率（0.4-2.5，1=原始），每次绘制时读取，改动即时生效。 */
 export function startAvatarEffect(
   canvas: HTMLCanvasElement,
   effectId: string,
   getScale?: () => number,
+  options?: StartAvatarEffectOptions,
 ): () => void {
   const def = EFFECT_DEFS[effectId] ?? EFFECT_DEFS.snow;
   const ctx = canvas.getContext("2d");
@@ -522,7 +569,13 @@ export function startAvatarEffect(
       ctx.clearRect(0, 0, w, h);
       if (particles.length === 0) {
         const total = def.count(w, h);
-        for (let i = 0; i < total; i += 1) particles.push(def.init(w, h));
+        for (let i = 0; i < total; i += 1) {
+          const p = def.init(w, h);
+          if (options?.spawnInView) {
+            p.y = rand(0, h);
+          }
+          particles.push(p);
+        }
       }
       for (const p of particles) {
         def.step(p, w, h, dt);
@@ -538,10 +591,365 @@ export function startAvatarEffect(
   return () => cancelAnimationFrame(raf);
 }
 
+interface ConfettiPiece {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  rot: number;
+  vr: number;
+  flip: number;
+  vflip: number;
+  color: string;
+  shape: "ribbon" | "diamond" | "star";
+  alpha: number;
+}
+
+const CONFETTI_PALETTE = [
+  "#ff5c8a",
+  "#ffd93d",
+  "#5ce1e6",
+  "#70e075",
+  "#c084fc",
+  "#ff9f43",
+  "#ffffff",
+];
+
+function createConfettiBurstPieces(w: number, h: number): ConfettiPiece[] {
+  const pieces: ConfettiPiece[] = [];
+  const total = 110;
+  for (let i = 0; i < total; i += 1) {
+    const lane = i % 3;
+    let x = w * 0.5;
+    let y = h * 0.04;
+    let speed = rand(h * 0.75, h * 1.45);
+    let angle = Math.PI * 0.5;
+    if (lane === 0) {
+      // 左下礼花炮斜向上喷射
+      x = w * rand(0.04, 0.14);
+      y = h * rand(0.84, 0.94);
+      angle = -rand(0.55, 1.18);
+      speed = rand(Math.max(w, h) * 0.85, Math.max(w, h) * 1.55);
+    } else if (lane === 1) {
+      // 右下礼花炮斜向上喷射
+      x = w * rand(0.86, 0.96);
+      y = h * rand(0.84, 0.94);
+      angle = -Math.PI + rand(0.55, 1.18);
+      speed = rand(Math.max(w, h) * 0.85, Math.max(w, h) * 1.55);
+    } else {
+      // 顶部中央伞状散开
+      x = w * rand(0.32, 0.68);
+      y = h * rand(0.02, 0.1);
+      angle = rand(0.28 * Math.PI, 0.72 * Math.PI);
+      speed = rand(h * 0.25, h * 0.65);
+    }
+    const shapeRoll = i % 7;
+    const shape: ConfettiPiece["shape"] =
+      shapeRoll === 0 ? "star" : shapeRoll === 1 || shapeRoll === 2 ? "diamond" : "ribbon";
+    pieces.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      w: rand(7, 14),
+      h: rand(4, 8),
+      rot: rand(0, Math.PI * 2),
+      vr: rand(-8, 8),
+      flip: rand(0, Math.PI * 2),
+      vflip: rand(6, 14),
+      color: CONFETTI_PALETTE[i % CONFETTI_PALETTE.length],
+      shape,
+      alpha: rand(0.88, 1),
+    });
+  }
+  return pieces;
+}
+
+function startConfettiBurst(
+  canvas: HTMLCanvasElement,
+  getScale?: () => number,
+): () => void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return () => undefined;
+  let pieces: ConfettiPiece[] = [];
+  let raf = 0;
+  let last = performance.now();
+  const tick = (now: number) => {
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      if (pieces.length === 0) {
+        pieces = createConfettiBurstPieces(w, h);
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+      last = now;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const scale = getScale ? Math.max(0.4, getScale()) : 1;
+      const gravity = Math.max(260, h * 0.72);
+      const drag = Math.exp(-1.55 * dt);
+      for (const p of pieces) {
+        p.vx *= drag;
+        p.vy = p.vy * drag + gravity * dt;
+        p.x += p.vx * dt + Math.sin(p.flip * 0.6) * 28 * dt;
+        p.y += p.vy * dt;
+        p.rot += p.vr * dt;
+        p.flip += p.vflip * dt;
+        if (p.y > h + 24) continue;
+        const flipScale = 0.25 + 0.75 * Math.abs(Math.cos(p.flip));
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.scale(scale, scale * flipScale);
+        ctx.globalAlpha = p.alpha;
+        ctx.fillStyle = p.color;
+        if (p.shape === "star") {
+          const r = p.w * 0.58;
+          ctx.beginPath();
+          ctx.moveTo(0, -r);
+          ctx.lineTo(r * 0.3, -r * 0.3);
+          ctx.lineTo(r, 0);
+          ctx.lineTo(r * 0.3, r * 0.3);
+          ctx.lineTo(0, r);
+          ctx.lineTo(-r * 0.3, r * 0.3);
+          ctx.lineTo(-r, 0);
+          ctx.lineTo(-r * 0.3, -r * 0.3);
+          ctx.closePath();
+          ctx.fill();
+        } else if (p.shape === "diamond") {
+          ctx.beginPath();
+          ctx.moveTo(0, -p.w * 0.5);
+          ctx.lineTo(p.w * 0.45, 0);
+          ctx.lineTo(0, p.w * 0.5);
+          ctx.lineTo(-p.w * 0.45, 0);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+        }
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => cancelAnimationFrame(raf);
+}
+
+interface FireworkRocket {
+  x: number;
+  y: number;
+  targetY: number;
+  vx: number;
+  vy: number;
+  color: string;
+  secondaryColor: string;
+  trail: Array<{ x: number; y: number }>;
+}
+
+interface FireworkSpark {
+  x: number;
+  y: number;
+  prevX: number;
+  prevY: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: string;
+  age: number;
+  ttl: number;
+  twinklePhase: number;
+}
+
+const FIREWORK_PALETTES: Array<[string, string]> = [
+  ["#ffe066", "#ff922b"],
+  ["#ff6b9d", "#ffd6e8"],
+  ["#38bdf8", "#a5f3fc"],
+  ["#c084fc", "#fef08a"],
+  ["#4ade80", "#fde047"],
+];
+
+function startFireworksBurst(
+  canvas: HTMLCanvasElement,
+  durationMs: number,
+  getScale?: () => number,
+): () => void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return () => undefined;
+
+  const rockets: FireworkRocket[] = [];
+  const sparks: FireworkSpark[] = [];
+  let raf = 0;
+  const startedAt = performance.now();
+  let last = startedAt;
+  let launchedSalvos = 0;
+
+  const spawnRocket = (w: number, h: number, laneIdx: number) => {
+    const [primary, secondary] = FIREWORK_PALETTES[(launchedSalvos + laneIdx) % FIREWORK_PALETTES.length];
+    const xBase = laneIdx === 0 ? rand(0.18, 0.34) : laneIdx === 1 ? rand(0.42, 0.58) : rand(0.66, 0.84);
+    const startX = w * xBase;
+    const startY = h * rand(0.82, 0.94);
+    const targetY = h * rand(0.16, 0.44);
+    const vy = -(startY - targetY) / rand(0.22, 0.3);
+    rockets.push({
+      x: startX,
+      y: startY,
+      targetY,
+      vx: rand(-35, 35),
+      vy,
+      color: primary,
+      secondaryColor: secondary,
+      trail: [],
+    });
+  };
+
+  const explodeRocket = (r: FireworkRocket, w: number, h: number) => {
+    const radiusScale = Math.max(0.75, Math.min(1.6, Math.min(w, h) / 420));
+    const count = 42;
+    for (let i = 0; i < count; i += 1) {
+      const angle = (i / count) * Math.PI * 2 + rand(-0.08, 0.08);
+      const isInner = i % 3 === 0;
+      const speed = (isInner ? rand(70, 145) : rand(155, 290)) * radiusScale;
+      sparks.push({
+        x: r.x,
+        y: r.y,
+        prevX: r.x,
+        prevY: r.y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        size: isInner ? rand(2.2, 3.6) : rand(2.6, 4.4),
+        color: isInner ? r.secondaryColor : r.color,
+        age: 0,
+        ttl: rand(0.95, 1.45),
+        twinklePhase: rand(0, Math.PI * 2),
+      });
+    }
+  };
+
+  const tick = (now: number) => {
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const elapsedMs = now - startedAt;
+      const remainingMs = durationMs - elapsedMs;
+      const targetSalvos = 1 + Math.floor(elapsedMs / 520);
+      if (launchedSalvos === 0) {
+        spawnRocket(w, h, 0);
+        spawnRocket(w, h, 1);
+        spawnRocket(w, h, 2);
+        launchedSalvos = 1;
+      } else if (launchedSalvos < targetSalvos && remainingMs > 650) {
+        spawnRocket(w, h, launchedSalvos % 3);
+        if (launchedSalvos % 2 === 1) {
+          spawnRocket(w, h, (launchedSalvos + 1) % 3);
+        }
+        launchedSalvos += 1;
+      }
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+      last = now;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      const scale = getScale ? Math.max(0.5, getScale()) : 1;
+
+      for (let i = rockets.length - 1; i >= 0; i -= 1) {
+        const r = rockets[i];
+        r.trail.push({ x: r.x, y: r.y });
+        if (r.trail.length > 6) r.trail.shift();
+        r.x += r.vx * dt;
+        r.y += r.vy * dt;
+
+        // 升空拖尾
+        for (let t = 0; t < r.trail.length - 1; t += 1) {
+          const frac = (t + 1) / r.trail.length;
+          ctx.save();
+          ctx.globalAlpha = frac * 0.85;
+          ctx.strokeStyle = r.color;
+          ctx.lineWidth = Math.max(2, 3.8 * scale * frac);
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(r.trail[t].x, r.trail[t].y);
+          ctx.lineTo(r.trail[t + 1].x, r.trail[t + 1].y);
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, 3.2 * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        if (r.y <= r.targetY) {
+          explodeRocket(r, w, h);
+          rockets.splice(i, 1);
+        }
+      }
+
+      const gravity = Math.max(115, h * 0.28);
+      const drag = Math.exp(-2.35 * dt);
+      for (let i = sparks.length - 1; i >= 0; i -= 1) {
+        const s = sparks[i];
+        s.age += dt;
+        if (s.age >= s.ttl) {
+          sparks.splice(i, 1);
+          continue;
+        }
+        s.prevX = s.x;
+        s.prevY = s.y;
+        s.vx *= drag;
+        s.vy = s.vy * drag + gravity * dt;
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+
+        const lifeFrac = s.age / s.ttl;
+        const fade = lifeFrac > 0.55 ? 1 - (lifeFrac - 0.55) / 0.45 : 1;
+        const twinkle = lifeFrac > 0.45 ? 0.55 + 0.45 * Math.sin(s.age * 24 + s.twinklePhase) : 1;
+        const alpha = Math.max(0, fade * twinkle);
+
+        ctx.save();
+        ctx.globalAlpha = alpha * 0.85;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = Math.max(1.5, s.size * 0.72 * scale);
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(s.prevX, s.prevY);
+        ctx.lineTo(s.x, s.y);
+        ctx.stroke();
+
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = lifeFrac < 0.25 ? "#ffffff" : s.color;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.size * scale * 0.68, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+  return () => cancelAnimationFrame(raf);
+}
+
 /**
  * 一次性粒子爆发：行为插件的 burst 步骤使用。
- * 复用常规动效循环，持续 durationMs 后停止并淡出画布；返回提前终止函数。
- * 调用方负责在停止后销毁 canvas 或清空引用，避免长期占用。
+ * - fireworks 使用多轮升空+散花焰火；
+ * - confetti 使用双侧礼花炮+伞状喷射粒子，点击瞬间满屏绽放；
+ * - 其余特效复用常规粒子并在可见区内直接生成，持续 durationMs 后淡出清空。
  */
 export function startAvatarBurst(
   canvas: HTMLCanvasElement,
@@ -549,7 +957,12 @@ export function startAvatarBurst(
   durationMs: number,
   getScale?: () => number,
 ): () => void {
-  const stop = startAvatarEffect(canvas, effectId, getScale);
+  const stop =
+    effectId === "fireworks"
+      ? startFireworksBurst(canvas, durationMs, getScale)
+      : effectId === "confetti"
+        ? startConfettiBurst(canvas, getScale)
+        : startAvatarEffect(canvas, effectId, getScale, { spawnInView: true });
   canvas.style.transition = "";
   canvas.style.opacity = "1";
   let finished = false;

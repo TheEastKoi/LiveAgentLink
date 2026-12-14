@@ -29,6 +29,8 @@ const ACTING_CHANNEL_LABELS: { channel: ActingChannel; label: string }[] = [
   { channel: "headRoll", label: "头部倾斜" },
   { channel: "bodyYaw", label: "身体左右" },
   { channel: "bodyRoll", label: "身体倾斜" },
+  { channel: "earL", label: "左耳" },
+  { channel: "earR", label: "右耳" },
   { channel: "breath", label: "呼吸" },
 ];
 
@@ -354,6 +356,9 @@ const bindingsOpen = ref(false);
           >
           <el-checkbox v-model="linkageDraft.acting.channels.body" @change="emit('save-linkage')"
             >身体</el-checkbox
+          >
+          <el-checkbox v-model="linkageDraft.acting.channels.ears" @change="emit('save-linkage')"
+            >耳朵</el-checkbox
           >
           <el-checkbox v-model="linkageDraft.acting.channels.breath" @change="emit('save-linkage')"
             >呼吸</el-checkbox

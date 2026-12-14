@@ -44,8 +44,9 @@ const active = computed(() => {
   return now.value - Number(line.ts ?? 0) < holdMs.value;
 });
 
-/** 打字机：新回复逐字显现 */
+/** 打字机：新回复逐字显现；双语字幕：主行下展示译文 */
 const typewriter = computed(() => props.config.typewriter !== false);
+const showBilingual = computed(() => props.config.showBilingual !== false);
 const typed = ref(0);
 let typeTimer = 0;
 
@@ -110,20 +111,36 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="plugin-subtitle-wrap" :class="{ 'is-active': active }">
-    <PluginShell :appearance="appearance" :font-scale="2.4">
-      <div class="plugin-subtitle" :class="{ 'is-active': active }">
-        <div v-for="line in lines" :key="line.id" class="ps-line">
-          <span class="ps-text">
-            {{ shownText(line) }}<span v-if="typing && line.id === newest?.id" class="ps-caret" />
-          </span>
+  <!-- 外层根节点专门承接皮套窗口内联的装扮样式（位置/用户不透明度），
+       显隐淡入淡出放在内层 wrap 上，避免内联 opacity 覆盖 class 的 opacity:0
+       导致直播窗口里空字幕框常驻不消失 -->
+  <div class="plugin-subtitle-outer">
+    <div class="plugin-subtitle-wrap" :class="{ 'is-active': active }">
+      <PluginShell :appearance="appearance" :font-scale="2.4">
+        <div class="plugin-subtitle" :class="{ 'is-active': active }">
+          <div v-for="line in lines" :key="line.id" class="ps-line">
+            <div class="ps-col">
+              <span class="ps-text">
+                {{ shownText(line) }}<span v-if="typing && line.id === newest?.id" class="ps-caret" />
+              </span>
+              <span v-if="showBilingual && line.translation" class="ps-subline">
+                {{ line.translation }}
+              </span>
+            </div>
+          </div>
         </div>
-      </div>
-    </PluginShell>
+      </PluginShell>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.plugin-subtitle-outer {
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .plugin-subtitle-wrap {
   width: 100%;
   height: 100%;
@@ -185,9 +202,24 @@ onBeforeUnmount(() => {
   }
 }
 
+.ps-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.14em;
+  min-width: 0;
+}
+
 .ps-text {
   min-width: 0;
   overflow: hidden;
+  text-align: center;
+  word-break: break-word;
+}
+
+.ps-subline {
+  font-size: 0.74em;
+  opacity: 0.82;
   text-align: center;
   word-break: break-word;
 }

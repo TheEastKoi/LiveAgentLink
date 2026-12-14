@@ -19,10 +19,24 @@ const STANDARD_BINDINGS: Partial<Record<ActingChannel, string[]>> = {
   headRoll: ["ParamAngleZ"],
   bodyYaw: ["ParamBodyAngleX"],
   bodyRoll: ["ParamBodyAngleZ"],
+  earL: ["LEar1", "ParamEarL", "ParamEarLeft", "EarL", "LControl"],
+  earR: ["REar1", "ParamEarR", "ParamEarRight", "EarR", "RControl"],
   breath: ["ParamBreath"],
 };
 
-/** 默认通道模式：头部/眼部叠加，嘴形/眉毛覆盖 */
+/** 多节兽耳物理联动链：主参数摆动时带起二、三节耳尖柔和浮动 */
+const EAR_FOLLOW_CHAINS: Record<string, Array<{ id: string; weight: number }>> = {
+  LEar1: [
+    { id: "LEar2", weight: 0.85 },
+    { id: "LEar3", weight: 0.65 },
+  ],
+  REar1: [
+    { id: "REar2", weight: 0.85 },
+    { id: "REar3", weight: 0.65 },
+  ],
+};
+
+/** 默认通道模式：头部/眼部/耳朵叠加，嘴形/眉毛覆盖 */
 const DEFAULT_MODE: Partial<Record<ActingChannel, "override" | "additive">> = {
   mouthForm: "override",
   gazeX: "additive",
@@ -40,6 +54,8 @@ const DEFAULT_MODE: Partial<Record<ActingChannel, "override" | "additive">> = {
   headRoll: "additive",
   bodyYaw: "additive",
   bodyRoll: "additive",
+  earL: "additive",
+  earR: "additive",
   breath: "override",
 };
 
@@ -96,6 +112,21 @@ export function buildActingProfile(
     for (const id of candidateIds) {
       const p = byId.get(id);
       if (!p) continue;
+      const chain = EAR_FOLLOW_CHAINS[p.id];
+      const extraBindings = chain
+        ?.map((entry) => {
+          const seg = byId.get(entry.id);
+          return seg
+            ? {
+                parameterId: seg.id,
+                min: seg.min,
+                max: seg.max,
+                defaultValue: seg.defaultValue,
+                weight: entry.weight,
+              }
+            : null;
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
       bindings[channel] = {
         parameterId: p.id,
         min: p.min,
@@ -103,6 +134,7 @@ export function buildActingProfile(
         defaultValue: p.defaultValue,
         scale: 1,
         mode: DEFAULT_MODE[channel] ?? "override",
+        ...(extraBindings && extraBindings.length ? { extraBindings } : {}),
       };
       break;
     }

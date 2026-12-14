@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,12 +7,40 @@ import type { Live2DModelOptions } from "live2d-renderer/build/renderer/types";
 
 import { api } from "../api";
 import { modelFileUrl, normalizeLinkage, normalizeWindowRatio, ratioAspect, stemOf } from "./link";
+import { ensureDouyinGiftCatalog } from "./plugins/douyinGifts";
 import { pluginStageComponent } from "./plugins/registry";
 import { providePluginContext } from "./plugins/context";
-import { applyRemoteItem, createFeed, pluginFeedKey, type FeedChannel } from "./plugins/feed";
+import {
+  applyGiftComboToFeed,
+  applyRemoteBehaviors,
+  applyRemoteDanceQueueState,
+  applyRemoteGoalState,
+  applyRemoteItem,
+  applyRemotePlatform,
+  applyRemotePollBattleState,
+  applyRemoteVipSpotlightState,
+  createFeed,
+  pluginFeedKey,
+  type FeedChannel,
+} from "./plugins/feed";
+import PropsOverlay from "./props/PropsOverlay.vue";
+import { PropsController } from "./props/controller";
+import type { PropActivatePayload } from "./props/types";
+import {
+  deriveHeadAndMouthAnchor,
+  ThrowablePhysicsEngine,
+  type StageHeadAnchor,
+  type ThrowableSpawnPayload,
+} from "./physics/throwable";
+import type { BeatFrame } from "./audio/beat";
+import type { VitalityState, VitalityStatus } from "./vitality";
+import VitalityAuraOverlay from "./VitalityAuraOverlay.vue";
+import "./vitalityStage.css";
 import { AvatarLive2DModel, enableHighPrecisionMask, installLive2dFrameHooks, limitFrameRate, modelAspect, prepareModelSource, preserveHiDpiBacking, resetHotkeyParams, setAnimating } from "./live2d";
 import { AvatarPlayback } from "./playback";
 import { startAvatarBurst, startAvatarEffect } from "./effects";
+import { CameraFxController, type CameraFxPayload } from "./camera/fx";
+import { FlameOverrideController, type FlameBurstPayload, type FlameStatePayload } from "./flame/override";
 import { startFlameAura, type FlameAuraHandle } from "./flame/renderer";
 import { defaultFlameConfig } from "./flame/types";
 import type { Live2dModelInfo, Live2dUiState, Live3dModelInfo, Live3dUiState } from "../types";
@@ -33,7 +61,16 @@ import type {
 import type { MouthFrame } from "../speech";
 import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
 import { setCustomEmotions } from "./acting/emotions";
-import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings, CustomEmotionPreset } from "./acting/types";
+import type {
+  ActingCueKind,
+  ActingFrameInput,
+  ActingImpulseInput,
+  ActingPlan,
+  ActingSettings,
+  CustomEmotionPreset,
+  GazeFollowInput,
+} from "./acting/types";
+import { computeGazeTarget, normalizeGazeFollowConfig } from "./plugins/gazeFollow";
 
 type LoadStatus = "idle" | "loading" | "ready" | "error";
 type BackdropMode = "transparent" | "chroma-green" | "chroma-blue" | "dark-studio";
@@ -81,6 +118,10 @@ const loadStatus = ref<LoadStatus>("idle");
 const errorMessage = ref("");
 const modelName = ref("");
 const stageHost = ref<HTMLElement>();
+const cameraRigHost = ref<HTMLElement>();
+const burstFlameBehindCanvas = ref<HTMLCanvasElement>();
+const burstFlameFrontCanvas = ref<HTMLCanvasElement>();
+const burstFlameVisible = ref(false);
 /** 直播间装扮图层（来自主窗口推送或初始读取的联动配置） */
 const decorations = ref<AvatarDecoration[]>([]);
 /** 角色手动视图：null = 自动适配窗口 */
@@ -93,6 +134,93 @@ const ratioMode = ref<WindowRatioId>("16:9");
 const actingSettings = ref<ActingSettings>(defaultActingSettings());
 const actingController = new AvatarActingController(actingSettings.value);
 
+const activeGazeFollowConfig = computed(() => {
+  const found = decorations.value.find(
+    (item) => item.kind === "plugin" && item.pluginId === "gaze-follow" && item.enabled,
+  );
+  return found ? normalizeGazeFollowConfig(found.pluginConfig) : null;
+});
+const gazePointer = { x: 0, y: 0, active: false };
+let gazePollTimer = 0;
+let gazePollBusy = false;
+
+function currentGazeFollowInput(): GazeFollowInput | null {
+  const cfg = activeGazeFollowConfig.value;
+  if (!cfg || !gazePointer.active) return null;
+  return {
+    x: gazePointer.x,
+    y: gazePointer.y,
+    eyeStrength: cfg.eyeStrength,
+    headStrength: cfg.headFollow ? cfg.headStrength : 0,
+    earStrength: cfg.earFollow ? (cfg.headFollow ? Math.max(0.45, cfg.headStrength) : 0.45) : 0,
+  };
+}
+
+function onAvatarPointerMove(event: PointerEvent): void {
+  const cfg = activeGazeFollowConfig.value;
+  const host = stageHost.value;
+  if (!cfg || !host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+  const rect = host.getBoundingClientRect();
+  const view = modelView.value;
+  const originX = rect.left + rect.width * ((view?.x ?? 50) / 100);
+  const originY = rect.top + rect.height * (0.34 + (view?.y ?? 0) / 100);
+  const radius = Math.max(rect.width, rect.height) * 0.55;
+  const pt = computeGazeTarget(event.clientX, event.clientY, originX, originY, radius, cfg.invertX);
+  gazePointer.x = pt.x;
+  gazePointer.y = pt.y;
+  gazePointer.active = true;
+}
+
+function stopGazePoll(): void {
+  if (gazePollTimer) {
+    window.clearInterval(gazePollTimer);
+    gazePollTimer = 0;
+  }
+}
+
+watch(
+  activeGazeFollowConfig,
+  (cfg) => {
+    stopGazePoll();
+    if (!cfg) {
+      gazePointer.active = false;
+      return;
+    }
+    if (cfg.mode === "global" && isTauri) {
+      gazePollTimer = window.setInterval(() => {
+        if (gazePollBusy || document.hidden || !activeGazeFollowConfig.value) return;
+        gazePollBusy = true;
+        void api
+          .getAvatarCursorRelative()
+          .then((info) => {
+            const currentCfg = activeGazeFollowConfig.value;
+            if (!info || !currentCfg || currentCfg.mode !== "global") return;
+            const view = modelView.value;
+            const originX = info.winLeft + info.winWidth * ((view?.x ?? 50) / 100);
+            const originY = info.winTop + info.winHeight * (0.34 + (view?.y ?? 0) / 100);
+            const radius = Math.max(info.winWidth, info.winHeight) * 0.85;
+            const pt = computeGazeTarget(
+              info.cursorX,
+              info.cursorY,
+              originX,
+              originY,
+              radius,
+              currentCfg.invertX,
+            );
+            gazePointer.x = pt.x;
+            gazePointer.y = pt.y;
+            gazePointer.active = true;
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            gazePollBusy = false;
+          });
+      }, 50);
+    }
+  },
+  { immediate: true },
+);
+
 // 插件与行为触发器共用同一个出口（perform / burst / subtitle）
 providePluginContext();
 let actingSpeechState: ActingFrameInput["speech"] = "idle";
@@ -104,6 +232,235 @@ const flameRuns = new Map<string, FlameAuraHandle>();
 /** 行为插件的一次性粒子爆发：独立临时画布，播完即停，不占装扮图层 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
+/** Phase 1：镜头弹簧特效与临时火焰爆发控制器 */
+const cameraFxController = new CameraFxController();
+const flameOverrideController = new FlameOverrideController();
+const cameraRigStyle = ref<Record<string, string>>({});
+const cameraFlashOpacity = ref(0);
+const cameraVignetteOpacity = ref(0);
+let cameraFxRaf = 0;
+let burstFlameHandle: FlameAuraHandle | null = null;
+let burstFlameTimer = 0;
+/** Phase 2：2D 物理投掷、漫画头饰气泡、音画律动与活体困倦度 */
+const throwCanvas = ref<HTMLCanvasElement>();
+const throwEngine = new ThrowablePhysicsEngine();
+const propsController = new PropsController();
+const activeProps = ref(propsController.sample(performance.now()));
+const headPose = ref({ yaw: 0, pitch: 0, roll: 0 });
+const activeVitalityStatus = ref<VitalityStatus>("normal");
+const activeVitalityIntensity = ref(0);
+let beatLevel = 0;
+let beatPulse = 0;
+let sleepyFactor = 0;
+let vitalityStatus: VitalityStatus = "normal";
+let vitalityIntensity = 0;
+
+function syncVitalityCanvasClass(): void {
+  if (!canvasEl) return;
+  for (const cls of Array.from(canvasEl.classList)) {
+    if (cls.startsWith("vit-")) canvasEl.classList.remove(cls);
+  }
+  canvasEl.classList.add("vitality-char-wrap", `vit-${activeVitalityStatus.value}`);
+}
+let throwRaf = 0;
+let throwLastTs = 0;
+let propTimer = 0;
+
+function clearThrowCanvas(): void {
+  const canvas = throwCanvas.value;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function stepThrowPhysics(): void {
+  throwRaf = 0;
+  const canvas = throwCanvas.value;
+  const host = stageHost.value;
+  if (!canvas || !host || !throwEngine.isActive()) {
+    clearThrowCanvas();
+    return;
+  }
+  const now = performance.now();
+  const dtSec = throwLastTs > 0 ? Math.min(0.05, Math.max(0.001, (now - throwLastTs) / 1000)) : 1 / 60;
+  throwLastTs = now;
+  const w = Math.max(1, host.clientWidth);
+  const h = Math.max(1, host.clientHeight);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  if (renderMode.value === "live3d") updateLive2dAnchor();
+  const impacts = throwEngine.step(dtSec, w, h, live2dAnchor.value, now);
+  for (const impact of impacts) {
+    actingController.applyImpulse(impact.impulse);
+    if (renderMode.value === "live3d") {
+      live3dStage.value?.applyImpulse(impact.impulse);
+    }
+  }
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    throwEngine.draw(ctx, w, h);
+  }
+  if (throwEngine.isActive()) {
+    throwRaf = window.requestAnimationFrame(stepThrowPhysics);
+  } else {
+    clearThrowCanvas();
+    throwLastTs = 0;
+  }
+}
+
+function ensureThrowLoop(): void {
+  if (throwRaf || !throwEngine.isActive()) return;
+  throwLastTs = performance.now();
+  throwRaf = window.requestAnimationFrame(stepThrowPhysics);
+}
+
+function refreshProps(now = performance.now()): void {
+  const items = propsController.sample(now);
+  activeProps.value = items;
+  if (items.length > 0 && !propTimer) {
+    propTimer = window.setInterval(() => refreshProps(performance.now()), 100);
+  } else if (items.length === 0 && propTimer) {
+    window.clearInterval(propTimer);
+    propTimer = 0;
+  }
+}
+
+function triggerThrowSpawn(payload: ThrowableSpawnPayload): void {
+  const host = stageHost.value;
+  const w = Math.max(320, host?.clientWidth ?? 768);
+  const h = Math.max(240, host?.clientHeight ?? 576);
+  updateLive2dAnchor();
+  throwEngine.spawn(payload, w, h, live2dAnchor.value, performance.now());
+  ensureThrowLoop();
+}
+
+function triggerPropActivate(payload: PropActivatePayload): void {
+  updateLive2dAnchor();
+  propsController.activate(payload, performance.now());
+  refreshProps(performance.now());
+}
+
+function stopBurstFlame(): void {
+  window.clearTimeout(burstFlameTimer);
+  burstFlameTimer = 0;
+  burstFlameHandle?.stop();
+  burstFlameHandle = null;
+  burstFlameVisible.value = false;
+}
+
+function stepCameraFx(): void {
+  cameraFxRaf = 0;
+  const frame = cameraFxController.sample(performance.now());
+  if (!frame.active) {
+    cameraRigStyle.value = {};
+    cameraFlashOpacity.value = 0;
+    cameraVignetteOpacity.value = 0;
+    return;
+  }
+  const style: Record<string, string> = {};
+  if (renderMode.value === "live2d" && frame.transform !== "none") {
+    style.transform = frame.transform;
+    const host = stageHost.value;
+    if (host && host.clientWidth > 0 && host.clientHeight > 0) {
+      const ox = Math.min(90, Math.max(10, (headAnchor.value.headX / host.clientWidth) * 100));
+      const oy = Math.min(70, Math.max(8, (headAnchor.value.headY / host.clientHeight) * 100));
+      style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
+    } else {
+      style.transformOrigin = frame.transformOrigin;
+    }
+  }
+  if (frame.filter !== "none") {
+    style.filter = frame.filter;
+  }
+  cameraRigStyle.value = style;
+  cameraFlashOpacity.value = frame.flashOpacity;
+  cameraVignetteOpacity.value = frame.vignetteOpacity;
+  cameraFxRaf = window.requestAnimationFrame(stepCameraFx);
+}
+
+function triggerCameraFxEffect(payload: CameraFxPayload): void {
+  cameraFxController.trigger(payload, performance.now());
+  if (!cameraFxRaf) {
+    stepCameraFx();
+  }
+}
+
+function ensureBurstFlameHandle(): boolean {
+  if (renderMode.value !== "live2d" || flameRuns.size > 0) return false;
+  const behindCanvas = burstFlameBehindCanvas.value;
+  const frontCanvas = burstFlameFrontCanvas.value;
+  if (!behindCanvas || !frontCanvas) return false;
+  if (!burstFlameHandle) {
+    burstFlameHandle = startFlameAura({
+      behindCanvas,
+      frontCanvas,
+      getModel: () => (renderMode.value === "live2d" ? l2d : null),
+      getDanceSource: () =>
+        danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
+      getConfig: () =>
+        flameOverrideController.resolveConfig(
+          flameOverrideController.getCoupledBaseConfig(defaultFlameConfig()),
+          performance.now(),
+        ),
+      getOpacity: () => {
+        const now = performance.now();
+        return Math.max(
+          flameOverrideController.resolveOpacity(0, false, now),
+          flameOverrideController.resolveCoupledAmbientOpacity(),
+        );
+      },
+    });
+  }
+  burstFlameVisible.value = true;
+  return true;
+}
+
+function syncAmbientCoupledFlame(): void {
+  if (renderMode.value !== "live2d") return;
+  if (flameRuns.size > 0) {
+    stopBurstFlame();
+    return;
+  }
+  if (flameOverrideController.isBurstActive(performance.now())) return;
+  if (flameOverrideController.resolveCoupledAmbientOpacity() > 0) {
+    ensureBurstFlameHandle();
+  } else {
+    stopBurstFlame();
+  }
+}
+
+function triggerFlameBurstEffect(payload: FlameBurstPayload): void {
+  if (payload.clear) {
+    flameOverrideController.clearBurst();
+    window.clearTimeout(burstFlameTimer);
+    syncAmbientCoupledFlame();
+    return;
+  }
+  const durationMs = Math.min(180000, Math.max(500, Number(payload.durationMs ?? 5000) || 5000));
+  flameOverrideController.triggerBurst({ ...payload, durationMs }, performance.now());
+  if (renderMode.value !== "live2d") return;
+  if (flameRuns.size > 0) {
+    stopBurstFlame();
+    return;
+  }
+  if (!ensureBurstFlameHandle()) return;
+  window.clearTimeout(burstFlameTimer);
+  burstFlameTimer = window.setTimeout(() => {
+    if (
+      !flameOverrideController.isBurstActive(performance.now()) &&
+      flameOverrideController.resolveCoupledAmbientOpacity() <= 0
+    ) {
+      stopBurstFlame();
+    }
+  }, durationMs + 120);
+}
+
 /** 插件数据源本地副本：主窗口经 "avatar-plugin-data" 事件同步，与预览共用同一 inject key */
 const feed = createFeed();
 provide(pluginFeedKey, feed);
@@ -120,20 +477,22 @@ function stopAllEffects(): void {
   effectRuns.clear();
   for (const run of flameRuns.values()) run.stop();
   flameRuns.clear();
+  stopBurstFlame();
 }
 
 function rebindFlameControllers(): void {
   for (const run of flameRuns.values()) {
     run.rebindModel();
   }
+  burstFlameHandle?.rebindModel();
 }
 
 /** 播放一次性粒子爆发：同一时刻只保留一个，新的爆发直接替换旧的 */
-function playBurst(effect: string, durationMs: number): void {
+function playBurst(effect: string, durationMs: number, scale = 1): void {
   const canvas = burstCanvas.value;
   if (!canvas) return;
   stopBurst?.();
-  stopBurst = startAvatarBurst(canvas, effect, durationMs);
+  stopBurst = startAvatarBurst(canvas, effect, durationMs, () => scale);
 }
 
 /** 更新图层并同步动效生命周期：新动效在 canvas 挂载后启动，消失/停用或预设切换时重启 */
@@ -169,6 +528,7 @@ async function resyncStage(): Promise<void> {
     cachedState = await api.getLive2dState();
     const linkage = normalizeLinkage(cachedState?.linkage, { preserveScene: true });
     setCustomEmotions(linkage.customEmotions);
+    applyRemoteBehaviors(feed, linkage.behaviors.triggers);
     await syncStage({ decorations: linkage.decorations, modelView: linkage.modelView });
   } catch {
     // 拉取失败保持现状，等下一次脏标记再补
@@ -199,14 +559,17 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
           getDanceSource: () =>
             danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
           getConfig: () =>
-            decorations.value.find((item) => item.id === decorId)?.flameConfig ??
-            decor.flameConfig ??
-            defaultFlameConfig(),
+            flameOverrideController.resolveConfig(
+              decorations.value.find((item) => item.id === decorId)?.flameConfig ??
+                decor.flameConfig ??
+                defaultFlameConfig(),
+              performance.now(),
+            ),
           getOpacity: () => {
             if (renderMode.value !== "live2d") return 0;
             const current = decorations.value.find((item) => item.id === decorId);
-            if (!current || !current.enabled) return 0;
-            return (current.opacity ?? 100) / 100;
+            const baseOpacity = current && current.enabled ? (current.opacity ?? 100) / 100 : 0;
+            return flameOverrideController.resolveOpacity(baseOpacity, Boolean(current && current.enabled), performance.now());
           },
         });
         flameRuns.set(decor.id, handle);
@@ -224,7 +587,9 @@ function startPendingEffects(list: AvatarDecoration[], retried = false): void {
       const stop = startAvatarEffect(
         canvas,
         decor.effect,
-        () => decorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1,
+        () =>
+          (decorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1) *
+          (1 + beatPulse * 0.22),
       );
       effectRuns.set(decor.id, { effect: decor.effect, stop });
     } else {
@@ -256,6 +621,7 @@ let sizeReportTimer = 0;
 let cachedState: Live2dUiState | null = null;
 
 const live2dAnchor = ref<DanceAnchorBox>({ centerX: 384, footY: 400, height: 340 });
+const headAnchor = computed<StageHeadAnchor>(() => deriveHeadAndMouthAnchor(live2dAnchor.value));
 const danceOverlayRef = ref<InstanceType<typeof DanceOverlay>>();
 const activeDance = ref<DanceAsset | null>(null);
 const activeDanceUrl = ref("");
@@ -495,6 +861,14 @@ function driveMouth(model: AvatarLive2DModel): void {
   } else if (now - ttsMouthAt < 250 && (speaking.value || ttsMouthValue > 0)) {
     // 新鲜的真实音频能量可直接驱动口型，避免 speaking 状态事件漏发时全程闭嘴
     target = ttsMouthValue;
+  } else {
+    const chew = actingController.currentChewMouth(now);
+    if (chew > 0.005) {
+      target = chew;
+    } else {
+      const moodMouth = actingController.currentVitalityMouth(now, vitalityStatus, vitalityIntensity);
+      if (moodMouth > 0.005) target = moodMouth;
+    }
   }
   // 快开慢合：开口跟能量迅速到位，收尾缓慢回落，接近真实发音的松弛感
   const ease = target > mouthValue ? 0.55 : 0.22;
@@ -610,7 +984,8 @@ function sharedAudioContext(): AudioContext {
 
 async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<void> {
   const host = stageHost.value;
-  if (!host) return;
+  const rig = cameraRigHost.value ?? host;
+  if (!host || !rig) return;
   const token = ++loadToken;
   loadStatus.value = "loading";
   errorMessage.value = "";
@@ -619,8 +994,9 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
   try {
     const source = await prepareModelSource(state, info);
     canvas = document.createElement("canvas");
-    host.appendChild(canvas);
+    rig.appendChild(canvas);
     canvasEl = canvas;
+    syncVitalityCanvasClass();
     const options: Live2DModelOptions = {
       autoAnimate: true,
       autoInteraction: false,
@@ -677,7 +1053,20 @@ async function loadModel(state: Live2dUiState, info: Live2dModelInfo): Promise<v
           speech: actingSpeechState,
           mouthOpen: actingSpeechState === "singing" ? singMouthValue : hasFreshMouth ? ttsMouthValue : 0,
           mouthForm: hasFreshMouth ? ttsMouthForm : undefined,
+          gazeFollow: currentGazeFollowInput(),
+          beatLevel,
+          sleepyFactor,
+          vitalityStatus,
+          vitalityIntensity,
         });
+        const pose = actingController.currentHeadPose();
+        if (
+          Math.abs(headPose.value.yaw - pose.yaw) > 0.01 ||
+          Math.abs(headPose.value.pitch - pose.pitch) > 0.01 ||
+          Math.abs(headPose.value.roll - pose.roll) > 0.01
+        ) {
+          headPose.value = pose;
+        }
         driveMouth(next);
       } finally {
         injecting = false;
@@ -808,6 +1197,28 @@ function resetPose(): void {
   mouthValue = 0;
   ttsMouthValue = 0;
   singMouthValue = 0;
+  cameraFxController.reset();
+  flameOverrideController.reset();
+  stopBurstFlame();
+  stepCameraFx();
+  window.cancelAnimationFrame(throwRaf);
+  throwRaf = 0;
+  throwLastTs = 0;
+  throwEngine.reset();
+  clearThrowCanvas();
+  window.clearInterval(propTimer);
+  propTimer = 0;
+  propsController.reset();
+  activeProps.value = [];
+  beatLevel = 0;
+  beatPulse = 0;
+  sleepyFactor = 0;
+  vitalityStatus = "normal";
+  vitalityIntensity = 0;
+  activeVitalityStatus.value = "normal";
+  activeVitalityIntensity.value = 0;
+  syncVitalityCanvasClass();
+  headPose.value = { yaw: 0, pitch: 0, roll: 0 };
   if (renderMode.value === "live3d") {
     stopLive3d();
     live3dStage.value?.resetCamera();
@@ -828,6 +1239,7 @@ function onVisibilityChange(): void {
 }
 
 onMounted(async () => {
+  void ensureDouyinGiftCatalog();
   await loadInitial();
   if (disposed) return;
   // 初始舞台配置：主窗口修改过后重新打开皮套窗口时，以持久化的配置为准（保留当前选中的场景）
@@ -835,11 +1247,13 @@ onMounted(async () => {
   ratioMode.value = initial.windowRatio;
   actingSettings.value = initial.acting;
   setCustomEmotions(initial.customEmotions);
+  applyRemoteBehaviors(feed, initial.behaviors.triggers);
   actingController.updateSettings(initial.acting);
   syncBuiltinIdle(l2d, initial.acting);
   await syncStage({ decorations: initial.decorations, modelView: initial.modelView });
   if (disposed) return;
   window.addEventListener("resize", onWindowResize);
+  window.addEventListener("pointermove", onAvatarPointerMove);
   document.addEventListener("visibilitychange", onVisibilityChange);
   if (!currentWindow) return;
   const fns = await Promise.all([
@@ -942,10 +1356,14 @@ onMounted(async () => {
     listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
       const { plan, emotion, intensity } = event.payload;
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
+      propsController.notifyEmotion(emotion || "neutral", intensity ?? 0.6, performance.now());
+      refreshProps();
     }),
     listen<{ taskId: string; acting: ActingPlan; emotion?: string; intensity?: number }>("avatar-acting-plan", (event) => {
       const { taskId, acting, emotion, intensity } = event.payload;
       actingController.applyPlan(taskId, acting, emotion || "neutral", intensity ?? 0.6);
+      propsController.notifyEmotion(emotion || "neutral", intensity ?? 0.6, performance.now());
+      refreshProps();
     }),
     listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
       actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
@@ -953,8 +1371,66 @@ onMounted(async () => {
     listen<{ taskId: string; progress: number }>("avatar-speech-progress", (event) => {
       actingController.setSpeechProgress(event.payload.taskId, event.payload.progress);
     }),
-    listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
-      playBurst(event.payload.effect, event.payload.durationMs);
+    listen<{ effect: string; durationMs: number; scale?: number }>("avatar-effect-burst", (event) => {
+      playBurst(event.payload.effect, event.payload.durationMs, event.payload.scale ?? 1);
+    }),
+    listen<CameraFxPayload>("avatar-camera-fx", (event) => {
+      if (event.payload?.action) triggerCameraFxEffect(event.payload);
+    }),
+    listen<FlameBurstPayload>("avatar-flame-burst", (event) => {
+      if (event.payload) triggerFlameBurstEffect(event.payload);
+    }),
+    listen<FlameStatePayload>("avatar-flame-state", (event) => {
+      if (event.payload) {
+        flameOverrideController.updateState(event.payload);
+        syncAmbientCoupledFlame();
+      }
+    }),
+    listen<unknown>("avatar-platform-sync", (event) => {
+      applyRemotePlatform(feed, event.payload);
+    }),
+    listen<unknown>("avatar-behaviors-sync", (event) => {
+      applyRemoteBehaviors(feed, event.payload);
+    }),
+    listen<unknown>("avatar-gift-combo", (event) => {
+      applyGiftComboToFeed(feed, event.payload);
+    }),
+    listen<unknown>("avatar-goal-state", (event) => {
+      applyRemoteGoalState(feed, event.payload);
+    }),
+    listen<unknown>("avatar-dance-queue", (event) => {
+      applyRemoteDanceQueueState(feed, event.payload);
+    }),
+    listen<unknown>("avatar-poll-battle", (event) => {
+      applyRemotePollBattleState(feed, event.payload);
+    }),
+    listen<unknown>("avatar-vip-spotlight", (event) => {
+      applyRemoteVipSpotlightState(feed, event.payload);
+    }),
+    listen<ThrowableSpawnPayload>("avatar-throw", (event) => {
+      if (event.payload?.assetId) triggerThrowSpawn(event.payload);
+    }),
+    listen<PropActivatePayload>("avatar-prop", (event) => {
+      if (event.payload?.propId) triggerPropActivate(event.payload);
+    }),
+    listen<BeatFrame>("avatar-beat-frame", (event) => {
+      beatLevel = Math.min(1, Math.max(0, Number(event.payload?.beatLevel ?? 0) || 0));
+      beatPulse = Math.min(1, Math.max(0, Number(event.payload?.beatPulse ?? 0) || 0));
+      flameOverrideController.updateState({ beatPulse });
+    }),
+    listen<VitalityState>("avatar-vitality-state", (event) => {
+      updateLive2dAnchor();
+      sleepyFactor = Math.min(1, Math.max(0, Number(event.payload?.sleepyFactor ?? 0) || 0));
+      vitalityStatus = event.payload?.status ?? (sleepyFactor > 0.02 ? "sleepy" : "normal");
+      vitalityIntensity = Math.min(1, Math.max(0, Number(event.payload?.stateIntensity ?? sleepyFactor) || 0));
+      activeVitalityStatus.value = vitalityStatus;
+      activeVitalityIntensity.value = vitalityIntensity;
+      syncVitalityCanvasClass();
+      propsController.setVitalityStatus(vitalityStatus, performance.now());
+      refreshProps();
+    }),
+    listen<ActingImpulseInput>("avatar-acting-impulse", (event) => {
+      if (event.payload) actingController.applyImpulse(event.payload);
     }),
     currentWindow.onCloseRequested(async () => {
       // 不再拦截关闭：只同步可见状态（Alt+F4/系统关闭菜单等入口也走这条）
@@ -999,11 +1475,21 @@ watch(ratioMode, () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  window.cancelAnimationFrame(cameraFxRaf);
+  cameraFxRaf = 0;
+  window.cancelAnimationFrame(throwRaf);
+  throwRaf = 0;
+  window.clearInterval(propTimer);
+  propTimer = 0;
+  throwEngine.reset();
+  propsController.reset();
   window.clearTimeout(aspectSyncTimer);
   window.clearTimeout(sizeReportTimer);
   window.clearTimeout(danceIntroTimer);
   window.clearTimeout(danceClearIntroTimer);
+  stopGazePoll();
   window.removeEventListener("resize", onWindowResize);
+  window.removeEventListener("pointermove", onAvatarPointerMove);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   unlistenFns.forEach((unlisten) => unlisten());
   unlistenFns = [];
@@ -1027,27 +1513,101 @@ onBeforeUnmount(() => {
       title="按住拖动移动窗口"
       @pointerdown="startDragging"
     >
-      <Live3DStage
-        v-if="renderMode === 'live3d'"
-        ref="live3dStage"
-        class="avatar-live3d-renderer"
-        :state="live3dState"
-        :model="live3dModel"
-        :chrome="false"
-        :live-mode="true"
-        @status="onLive3dStatus"
-      />
-      <DanceOverlay
-        v-if="renderMode === 'live2d' && activeDance && activeDanceUrl"
-        ref="danceOverlayRef"
-        :dance="activeDance"
-        :video-url="activeDanceUrl"
-        :anchor="live2dAnchor"
-        :z-index="10"
-        @started="onAvatarDanceStarted"
-        @ended="finishAvatarDance(true)"
-        @error="finishAvatarDance(true)"
-      />
+      <div ref="cameraRigHost" class="avatar-camera-rig" :style="cameraRigStyle">
+        <VitalityAuraOverlay
+          v-if="renderMode === 'live2d' && !danceVisible"
+          :status="activeVitalityStatus"
+          :anchor="live2dAnchor"
+          :intensity="activeVitalityIntensity"
+        />
+        <Live3DStage
+          v-if="renderMode === 'live3d'"
+          ref="live3dStage"
+          class="avatar-live3d-renderer"
+          :state="live3dState"
+          :model="live3dModel"
+          :chrome="false"
+          :live-mode="true"
+          @status="onLive3dStatus"
+        />
+        <DanceOverlay
+          v-if="renderMode === 'live2d' && activeDance && activeDanceUrl"
+          ref="danceOverlayRef"
+          :dance="activeDance"
+          :video-url="activeDanceUrl"
+          :anchor="live2dAnchor"
+          :z-index="2"
+          @started="onAvatarDanceStarted"
+          @ended="finishAvatarDance(true)"
+          @error="finishAvatarDance(true)"
+        />
+        <template v-if="renderMode === 'live2d'">
+          <template v-for="decor in decorations" :key="`flame-${decor.id}`">
+            <canvas
+              v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
+              :data-flame-id="decor.id"
+              data-flame-layer="behind"
+              :style="{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                pointerEvents: 'none',
+                zIndex: 1,
+              }"
+            />
+            <canvas
+              v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
+              :data-flame-id="decor.id"
+              data-flame-layer="front"
+              :style="{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                pointerEvents: 'none',
+                zIndex: 3,
+              }"
+            />
+          </template>
+          <canvas
+            v-show="burstFlameVisible"
+            ref="burstFlameBehindCanvas"
+            :style="{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: 'none',
+              zIndex: 1,
+            }"
+          />
+          <canvas
+            v-show="burstFlameVisible"
+            ref="burstFlameFrontCanvas"
+            :style="{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: 'none',
+              zIndex: 3,
+            }"
+          />
+        </template>
+        <PropsOverlay v-if="!danceVisible" :anchor="headAnchor" :head-pose="headPose" :items="activeProps" :style="{ zIndex: 4 }" />
+        <canvas
+          ref="throwCanvas"
+          :style="{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            pointerEvents: 'none',
+            zIndex: 5,
+          }"
+        />
+      </div>
       <template v-for="decor in decorations" :key="decor.id">
         <img
           v-if="decor.kind === 'image'"
@@ -1113,36 +1673,18 @@ onBeforeUnmount(() => {
           >
         </div>
       </template>
-      <template v-if="renderMode === 'live2d'">
-        <template v-for="decor in decorations" :key="`flame-${decor.id}`">
-          <canvas
-            v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
-            :data-flame-id="decor.id"
-            data-flame-layer="behind"
-            :style="{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              pointerEvents: 'none',
-              zIndex: 9,
-            }"
-          />
-          <canvas
-            v-if="decor.kind === 'effect' && decor.effect === 'flame' && decor.enabled"
-            :data-flame-id="decor.id"
-            data-flame-layer="front"
-            :style="{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              pointerEvents: 'none',
-              zIndex: 11,
-            }"
-          />
-        </template>
-      </template>
+      <div
+        v-if="cameraFlashOpacity > 0"
+        class="avatar-camera-overlay"
+        :style="{ background: `rgba(255, 255, 255, ${cameraFlashOpacity.toFixed(3)})` }"
+      />
+      <div
+        v-if="cameraVignetteOpacity > 0"
+        class="avatar-camera-overlay"
+        :style="{
+          background: `radial-gradient(circle, rgba(0,0,0,0) 46%, rgba(0,0,0,${cameraVignetteOpacity.toFixed(3)}) 100%)`,
+        }"
+      />
       <canvas ref="burstCanvas" class="avatar-burst" />
     </div>
 

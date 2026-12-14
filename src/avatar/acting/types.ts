@@ -1,4 +1,5 @@
 import type { AvatarLive2DModel } from "../live2d";
+import type { VitalityStatus } from "../vitality";
 
 /** 语义通道：每个通道独立仲裁 */
 export type ActingChannel =
@@ -18,6 +19,8 @@ export type ActingChannel =
   | "headRoll"
   | "bodyYaw"
   | "bodyRoll"
+  | "earL"
+  | "earR"
   | "breath";
 
 /** 注视方向 */
@@ -81,6 +84,14 @@ export interface ActingParameterBinding {
   scale: number;
   /** override = 直接写目标值；additive = 在模型当前值上叠加 */
   mode: "override" | "additive";
+  /** 联动附带参数（例如兽耳多节物理链 LEar1 -> LEar2/LEar3） */
+  extraBindings?: Array<{
+    parameterId: string;
+    min: number;
+    max: number;
+    defaultValue: number;
+    weight: number;
+  }>;
 }
 
 /** 每个皮肤的参数映射表 */
@@ -102,6 +113,7 @@ export interface ActingSettings {
     mouthForm: boolean;
     head: boolean;
     body: boolean;
+    ears: boolean;
     breath: boolean;
   };
 }
@@ -109,7 +121,7 @@ export interface ActingSettings {
 export const DEFAULT_ACTING_SETTINGS: ActingSettings = {
   enabled: false,
   idleLifeEnabled: true,
-  intensity: 0.5,
+  intensity: 0.78,
   channels: {
     blink: true,
     gaze: true,
@@ -117,9 +129,37 @@ export const DEFAULT_ACTING_SETTINGS: ActingSettings = {
     mouthForm: true,
     head: true,
     body: true,
+    ears: true,
     breath: true,
   },
 };
+
+/** 眼神跟随鼠标输入（由「眼神跟随」插件在每帧注入） */
+export interface GazeFollowInput {
+  /** -1~1，右为正 */
+  x: number;
+  /** -1~1，上为正 */
+  y: number;
+  eyeStrength: number;
+  headStrength: number;
+  earStrength: number;
+}
+
+/** 瞬时物理受击/投喂冲击（砸脸后仰、惊吓闭眼、投喂咀嚼） */
+export interface ActingImpulseInput {
+  /** 头部左右偏转（-1~1） */
+  angleX?: number;
+  /** 头部俯仰（-1~1，正向上仰） */
+  angleY?: number;
+  /** 身体侧倾（-1~1） */
+  bodyX?: number;
+  /** 受击短暂闭眼毫秒 */
+  eyeCloseMs?: number;
+  /** 投喂咀嚼毫秒 */
+  chewMs?: number;
+  /** 冲击阻尼持续毫秒 */
+  durationMs?: number;
+}
 
 /** 控制器每帧输入 */
 export interface ActingFrameInput {
@@ -131,6 +171,16 @@ export interface ActingFrameInput {
   mouthOpen?: number;
   /** 实时多频段元音嘴型 -1~1 */
   mouthForm?: number;
+  /** 眼神跟随输入（开启「眼神跟随」插件时每帧传入） */
+  gazeFollow?: GazeFollowInput | null;
+  /** 音频节拍能量（0~1），驱动待机踩点微点头 */
+  beatLevel?: number;
+  /** 困倦系数（0~1），活力不足时触发垂眼打瞌睡 */
+  sleepyFactor?: number;
+  /** 当前活体状态（含 8 种表现态与 3 种基础态） */
+  vitalityStatus?: VitalityStatus;
+  /** 当前活体状态强度（0~1） */
+  vitalityIntensity?: number;
 }
 
 /** 通道目标值（归一化 -1~1 或 0~1，由参数层换算） */

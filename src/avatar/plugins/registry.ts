@@ -333,6 +333,10 @@ export interface PluginPanelEmits {
 class PluginRegistry {
   private readonly plugins = new Map<string, AvatarPlugin>();
 
+  private canonicalId(id: string): string {
+    return id === "gift-menu" ? "gift" : id;
+  }
+
   register(plugin: AvatarPlugin): void {
     if (!plugin.id) throw new Error("插件注册失败：id 不能为空");
     if (this.plugins.has(plugin.id)) {
@@ -342,11 +346,11 @@ class PluginRegistry {
   }
 
   has(id: string): boolean {
-    return this.plugins.has(id);
+    return this.plugins.has(this.canonicalId(id));
   }
 
   get(id: string): AvatarPlugin | undefined {
-    return this.plugins.get(id);
+    return this.plugins.get(this.canonicalId(id));
   }
 
   /** 全部已注册插件（按注册顺序） */

@@ -22,6 +22,26 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
+fn breeze_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn breeze_request_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn clean_tts_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') || trimmed.starts_with("```") {
@@ -34,6 +54,27 @@ fn clean_tts_text(raw: &str) -> String {
 #[derive(Clone)]
 pub struct TtsService {
     client: EdgeTtsClient,
+}
+
+pub fn resolve_edge_voice_for_text(
+    text: &str,
+    settings: &AppSettings,
+    voice_override: Option<String>,
+) -> String {
+    if let Some(explicit) = voice_override
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return explicit;
+    }
+    if settings.auto_lang_voice {
+        return crate::language::resolve_voice_for_lang(
+            text,
+            &settings.voice,
+            &settings.voice_by_lang,
+        );
+    }
+    settings.voice.clone()
 }
 
 #[derive(Debug, Serialize)]
@@ -76,10 +117,7 @@ impl TtsService {
             }
             return breeze_synthesize(text, &settings, voice_override).await;
         }
-        let voice = voice_override
-            .map(|voice| voice.trim().to_owned())
-            .filter(|voice| !voice.is_empty())
-            .unwrap_or_else(|| settings.voice.clone());
+        let voice = resolve_edge_voice_for_text(&text, &settings, voice_override);
         let options = SpeakOptions {
             voice,
             rate: format!("{:+}%", settings.rate),
@@ -129,8 +167,7 @@ async fn breeze_response(
         .map(|voice| voice.trim().to_owned())
         .filter(|voice| !voice.is_empty())
         .unwrap_or_else(|| settings.breeze_instruction.trim().to_owned());
-    let mut form = reqwest::multipart::Form::new().text("text", text);
-    match mode {
+    let ref_audio_bytes = match mode {
         "clone" | "direction" => {
             let path = settings.breeze_ref_audio.trim();
             if path.is_empty() {
@@ -139,10 +176,29 @@ async fn breeze_response(
             if settings.breeze_ref_text.trim().is_empty() {
                 return Err("该音色模式需要参考音频的文字稿".to_owned());
             }
-            let audio = tokio::fs::read(path)
-                .await
-                .map_err(|error| format!("读取参考音频失败：{error}"))?;
-            let part = reqwest::multipart::Part::bytes(audio)
+            Some(
+                tokio::fs::read(path)
+                    .await
+                    .map_err(|error| format!("读取参考音频失败：{error}"))?,
+            )
+        }
+        _ => None,
+    };
+    if mode != "clone" && instruction.is_empty() {
+        return Err("请在语音设置中填写音色描述（或改用克隆模式）".to_owned());
+    }
+
+    let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+    let client = if is_local {
+        breeze_http_client()?
+    } else {
+        shared_http_client()?
+    };
+
+    for attempt in 0..6 {
+        let mut form = reqwest::multipart::Form::new().text("text", text.clone());
+        if let Some(audio) = &ref_audio_bytes {
+            let part = reqwest::multipart::Part::bytes(audio.clone())
                 .file_name("reference.wav")
                 .mime_str("audio/wav")
                 .map_err(|error| error.to_string())?;
@@ -150,43 +206,44 @@ async fn breeze_response(
                 .part("ref_audio", part)
                 .text("ref_text", settings.breeze_ref_text.trim().to_owned());
         }
-        _ => {}
-    }
-    if mode != "clone" && instruction.is_empty() {
-        return Err("请在语音设置中填写音色描述（或改用克隆模式）".to_owned());
-    }
-    if !instruction.is_empty() {
-        form = form
-            .text("instruction", instruction)
-            .text("cfg_scale", settings.breeze_cfg_scale.to_string());
-    }
-    let client = shared_http_client()?;
-    let mut request = client
-        .post(format!("{base}/v1/audio/speech"))
-        .timeout(Duration::from_secs(120))
-        .multipart(form);
-    if !settings.breeze_api_key.trim().is_empty() {
-        request = request.bearer_auth(settings.breeze_api_key.trim());
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("Breeze 请求失败：{error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response
-            .bytes()
+        if !instruction.is_empty() {
+            form = form
+                .text("instruction", instruction.clone())
+                .text("cfg_scale", settings.breeze_cfg_scale.to_string());
+        }
+        let mut request = client
+            .post(format!("{base}/v1/audio/speech"))
+            .timeout(Duration::from_secs(120))
+            .multipart(form);
+        if !settings.breeze_api_key.trim().is_empty() {
+            request = request.bearer_auth(settings.breeze_api_key.trim());
+        }
+        let response = request
+            .send()
             .await
-            .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
-        return Err(format!(
-            "Breeze 返回 {status}:{}",
-            String::from_utf8_lossy(&body)
-                .chars()
-                .take(180)
-                .collect::<String>()
-        ));
+            .map_err(|error| format!("Breeze 请求失败：{error}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT && attempt < 5 {
+            drop(response);
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            continue;
+        }
+        if !status.is_success() {
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| format!("读取 Breeze 响应失败：{error}"))?;
+            return Err(format!(
+                "Breeze 返回 {status}:{}",
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(180)
+                    .collect::<String>()
+            ));
+        }
+        return Ok(response);
     }
-    Ok(response)
+    Err("Breeze 合成繁忙（409 Conflict），请稍后重试".to_owned())
 }
 
 /// Breeze TTS 2（本地或托管 API）合成：
@@ -197,6 +254,7 @@ async fn breeze_synthesize(
     settings: &AppSettings,
     voice_override: Option<String>,
 ) -> Result<SpeechAudio, String> {
+    let _guard = breeze_request_lock().lock().await;
     let response = breeze_response(text.clone(), settings, voice_override).await?;
     let body = response
         .bytes()
@@ -229,6 +287,7 @@ where
     if text.chars().count() > 500 {
         return Err("单次播报内容不能超过 500 个字符".to_owned());
     }
+    let _guard = breeze_request_lock().lock().await;
     let response = breeze_response(text, settings, voice_override).await?;
     let mut stream = response.bytes_stream();
     let mut pending = Vec::new();
@@ -460,5 +519,30 @@ mod tests {
         assert_eq!(breeze_playback_rate(50), 1.5);
         assert_eq!(breeze_playback_rate(-50), 0.5);
         assert_eq!(breeze_playback_rate(100), 1.5);
+    }
+
+    #[test]
+    fn 多语种开启后自动按文本语种切换音色() {
+        let mut settings = AppSettings {
+            auto_lang_voice: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_edge_voice_for_text("Hello friend", &settings, None),
+            "zh-CN-XiaoxiaoNeural"
+        );
+        settings.auto_lang_voice = true;
+        assert_eq!(
+            resolve_edge_voice_for_text("Hello friend", &settings, None),
+            "en-US-AvaNeural"
+        );
+        assert_eq!(
+            resolve_edge_voice_for_text(
+                "Hello friend",
+                &settings,
+                Some("zh-CN-YunxiNeural".to_owned())
+            ),
+            "zh-CN-YunxiNeural"
+        );
     }
 }

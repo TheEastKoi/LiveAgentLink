@@ -202,18 +202,21 @@ pub fn parse_generation_with_emotions(
             text: raw.to_owned(),
             tokens,
             performance: None,
+            translation: None,
         };
     }
     match parse_json_contract(raw, extra_emotions) {
-        Some((text, performance)) => GenerationOutput {
+        Some((text, translation, performance)) => GenerationOutput {
             text,
             tokens,
             performance: Some(performance),
+            translation,
         },
         None => GenerationOutput {
             text: salvage_generation_text(raw).unwrap_or_else(|| raw.trim().to_owned()),
             tokens,
             performance: None,
+            translation: None,
         },
     }
 }
@@ -256,7 +259,10 @@ fn salvage_generation_text(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_json_contract(raw: &str, extra_emotions: &[String]) -> Option<(String, Performance)> {
+fn parse_json_contract(
+    raw: &str,
+    extra_emotions: &[String],
+) -> Option<(String, Option<String>, Performance)> {
     let trimmed = raw.trim();
     let body = trimmed
         .strip_prefix("```")
@@ -301,8 +307,10 @@ fn parse_json_contract(raw: &str, extra_emotions: &[String]) -> Option<(String, 
         .unwrap_or(0.6)
         .clamp(0.0, 1.0);
     let acting = value.get("acting").and_then(parse_acting_plan);
+    let translation = name_of("translation");
     Some((
         text,
+        translation,
         Performance {
             emotion,
             expression: name_of("expression"),
@@ -607,7 +615,7 @@ impl Interaction {
             let Some(task) = picked else {
                 tokio::select! {
                     _ = self.generation_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
                 }
                 continue;
             };
@@ -706,14 +714,14 @@ impl Interaction {
             if self.is_output_blocked() || !self.io.assistant_enabled() {
                 tokio::select! {
                     _ = self.dispatch_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
                 }
                 continue;
             }
             let Some(task) = self.queue.claim_next_ready(now) else {
                 tokio::select! {
                     _ = self.dispatch_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
                 }
                 continue;
             };
@@ -731,10 +739,10 @@ impl Interaction {
             while self.queue.current_task_id().as_deref() == Some(task.task_id.as_str()) {
                 tokio::select! {
                     _ = self.dispatch_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
                 }
                 let tick_now = now_ms();
-                // 兜底释放延迟的表演：若 TTS 超过 1.5s 未回调 started，不阻塞表情与口型表现
+                // 兜底释放延迟的表演：适配本地 Breeze TTS 首包与长句缓冲耗时，若超过 10s 未回调 started，不阻塞表情与口型表现
                 let expired = {
                     let mut deferred = self
                         .deferred_performances
@@ -742,7 +750,7 @@ impl Interaction {
                         .expect("deferred performances lock poisoned");
                     if deferred
                         .get(&task.task_id)
-                        .is_some_and(|(_, at)| tick_now - *at >= 1500)
+                        .is_some_and(|(_, at)| tick_now - *at >= 10_000)
                     {
                         deferred.remove(&task.task_id).map(|(payload, _)| payload)
                     } else {
@@ -855,9 +863,22 @@ impl Interaction {
                     }
                 }
                 OutputKind::Subtitle if record.status == OutputStatus::Pending => {
+                    let tts_pending = self.queue.snapshot(now_ms()).current.is_some_and(|current| {
+                        current.task_id == task.task_id
+                            && current.outputs.iter().any(|item| {
+                                item.output == OutputKind::Tts
+                                    && item.status == OutputStatus::Pending
+                            })
+                    });
                     self.io.emit(
                         "assistant-subtitle",
-                        json!({ "taskId": task.task_id, "text": text, "source": task.source }),
+                        json!({
+                            "taskId": task.task_id,
+                            "text": text,
+                            "translation": task.translation,
+                            "source": task.source,
+                            "waitForTts": tts_pending
+                        }),
                     );
                 }
                 OutputKind::Tts if record.status == OutputStatus::Pending => {
@@ -1201,6 +1222,7 @@ mod tests {
                     text,
                     tokens: 7,
                     performance: None,
+                    translation: None,
                 })
             })
         }

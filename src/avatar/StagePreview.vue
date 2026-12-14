@@ -3,11 +3,26 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import { startAvatarBurst, startAvatarEffect } from "./effects";
+import { CameraFxController, type CameraFxPayload } from "./camera/fx";
+import { FlameOverrideController, type FlameBurstPayload, type FlameStatePayload } from "./flame/override";
 import { startFlameAura, type FlameAuraHandle } from "./flame/renderer";
 import { defaultFlameConfig } from "./flame/types";
 import { pluginStageComponent } from "./plugins/registry";
 import { providePluginContext } from "./plugins/context";
 import { pushSubtitle } from "./plugins/feed";
+import PropsOverlay from "./props/PropsOverlay.vue";
+import { PropsController } from "./props/controller";
+import type { PropActivatePayload } from "./props/types";
+import {
+  deriveHeadAndMouthAnchor,
+  ThrowablePhysicsEngine,
+  type StageHeadAnchor,
+  type ThrowableSpawnPayload,
+} from "./physics/throwable";
+import type { BeatFrame } from "./audio/beat";
+import type { VitalityState, VitalityStatus } from "./vitality";
+import VitalityAuraOverlay from "./VitalityAuraOverlay.vue";
+import "./vitalityStage.css";
 import { modelFileUrl, normalizeLinkage, stemOf } from "./link";
 import DanceOverlay from "./dance/DanceOverlay.vue";
 import { measureLive2dAnchorFromCanvas } from "./dance/alignment";
@@ -20,7 +35,16 @@ import { AvatarPlayback } from "./playback";
 import type { MouthFrame } from "../speech";
 import { AvatarActingController, defaultSettings as defaultActingSettings } from "./acting/AvatarActingController";
 import { setCustomEmotions } from "./acting/emotions";
-import type { ActingCueKind, ActingFrameInput, ActingPlan, ActingSettings, CustomEmotionPreset } from "./acting/types";
+import type {
+  ActingCueKind,
+  ActingFrameInput,
+  ActingImpulseInput,
+  ActingPlan,
+  ActingSettings,
+  CustomEmotionPreset,
+  GazeFollowInput,
+} from "./acting/types";
+import { computeGazeTarget, normalizeGazeFollowConfig } from "./plugins/gazeFollow";
 
 /**
  * 装扮预览画布：按皮套窗口相同的图层栈等比渲染（含真实 Live2D 角色），并支持拖拽编辑。
@@ -39,6 +63,8 @@ const props = defineProps<{
   filter: { background: boolean; overlay: boolean; effect: boolean };
   /** 皮套直播窗口打开时预览端静音，避免双端同时出声 */
   danceMuted?: boolean;
+  /** Phase 3：直播安全区遮罩 */
+  safeZoneMode?: "off" | "tiktok_9_16" | "douyin_9_16" | "bilibili_16_9";
 }>();
 
 const emit = defineEmits<{
@@ -56,6 +82,223 @@ const flameRuns = new Map<string, FlameAuraHandle>();
 /** 行为插件的一次性粒子爆发：临时画布，播完即停 */
 const burstCanvas = ref<HTMLCanvasElement>();
 let stopBurst: (() => void) | null = null;
+/** Phase 1：镜头弹簧特效与临时火焰爆发控制器 */
+const burstFlameBehindCanvas = ref<HTMLCanvasElement>();
+const burstFlameFrontCanvas = ref<HTMLCanvasElement>();
+const burstFlameVisible = ref(false);
+const cameraFxController = new CameraFxController();
+const flameOverrideController = new FlameOverrideController();
+const cameraRigStyle = ref<Record<string, string>>({});
+const cameraFlashOpacity = ref(0);
+const cameraVignetteOpacity = ref(0);
+let cameraFxRaf = 0;
+let burstFlameHandle: FlameAuraHandle | null = null;
+let burstFlameTimer = 0;
+/** Phase 2：2D 物理投掷、漫画头饰气泡、音画律动与活体困倦度 */
+const throwCanvas = ref<HTMLCanvasElement>();
+const throwEngine = new ThrowablePhysicsEngine();
+const propsController = new PropsController();
+const activeProps = ref(propsController.sample(performance.now()));
+const headPose = ref({ yaw: 0, pitch: 0, roll: 0 });
+const activeVitalityStatus = ref<VitalityStatus>("normal");
+const activeVitalityIntensity = ref(0);
+let beatLevel = 0;
+let beatPulse = 0;
+let sleepyFactor = 0;
+let vitalityStatus: VitalityStatus = "normal";
+let vitalityIntensity = 0;
+let throwRaf = 0;
+let throwLastTs = 0;
+let propTimer = 0;
+
+function clearThrowCanvas(): void {
+  const canvas = throwCanvas.value;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function stepThrowPhysics(): void {
+  throwRaf = 0;
+  const canvas = throwCanvas.value;
+  const el = host.value;
+  if (!canvas || !el || !throwEngine.isActive()) {
+    clearThrowCanvas();
+    return;
+  }
+  const now = performance.now();
+  const dtSec = throwLastTs > 0 ? Math.min(0.05, Math.max(0.001, (now - throwLastTs) / 1000)) : 1 / 60;
+  throwLastTs = now;
+  const w = Math.max(1, el.clientWidth);
+  const h = Math.max(1, el.clientHeight);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const impacts = throwEngine.step(dtSec, w, h, live2dAnchor.value, now);
+  for (const impact of impacts) {
+    actingController.applyImpulse(impact.impulse);
+  }
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    throwEngine.draw(ctx, w, h);
+  }
+  if (throwEngine.isActive()) {
+    throwRaf = window.requestAnimationFrame(stepThrowPhysics);
+  } else {
+    clearThrowCanvas();
+    throwLastTs = 0;
+  }
+}
+
+function ensureThrowLoop(): void {
+  if (throwRaf || !throwEngine.isActive()) return;
+  throwLastTs = performance.now();
+  throwRaf = window.requestAnimationFrame(stepThrowPhysics);
+}
+
+function refreshProps(now = performance.now()): void {
+  const items = propsController.sample(now);
+  activeProps.value = items;
+  if (items.length > 0 && !propTimer) {
+    propTimer = window.setInterval(() => refreshProps(performance.now()), 100);
+  } else if (items.length === 0 && propTimer) {
+    window.clearInterval(propTimer);
+    propTimer = 0;
+  }
+}
+
+function triggerThrowSpawn(payload: ThrowableSpawnPayload): void {
+  const el = host.value;
+  const w = Math.max(240, el?.clientWidth ?? 360);
+  const h = Math.max(180, el?.clientHeight ?? 480);
+  updateLive2dAnchor();
+  throwEngine.spawn(payload, w, h, live2dAnchor.value, performance.now());
+  ensureThrowLoop();
+}
+
+function triggerPropActivate(payload: PropActivatePayload): void {
+  updateLive2dAnchor();
+  propsController.activate(payload, performance.now());
+  refreshProps(performance.now());
+}
+
+function stopBurstFlame(): void {
+  window.clearTimeout(burstFlameTimer);
+  burstFlameTimer = 0;
+  burstFlameHandle?.stop();
+  burstFlameHandle = null;
+  burstFlameVisible.value = false;
+}
+
+function stepCameraFx(): void {
+  cameraFxRaf = 0;
+  const frame = cameraFxController.sample(performance.now());
+  if (!frame.active) {
+    cameraRigStyle.value = {};
+    cameraFlashOpacity.value = 0;
+    cameraVignetteOpacity.value = 0;
+    return;
+  }
+  const style: Record<string, string> = {};
+  if (frame.transform !== "none") {
+    style.transform = frame.transform;
+    const el = host.value;
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      const ox = Math.min(90, Math.max(10, (headAnchor.value.headX / el.clientWidth) * 100));
+      const oy = Math.min(70, Math.max(8, (headAnchor.value.headY / el.clientHeight) * 100));
+      style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
+    } else {
+      style.transformOrigin = frame.transformOrigin;
+    }
+  }
+  if (frame.filter !== "none") {
+    style.filter = frame.filter;
+  }
+  cameraRigStyle.value = style;
+  cameraFlashOpacity.value = frame.flashOpacity;
+  cameraVignetteOpacity.value = frame.vignetteOpacity;
+  cameraFxRaf = window.requestAnimationFrame(stepCameraFx);
+}
+
+function triggerCameraFxEffect(payload: CameraFxPayload): void {
+  cameraFxController.trigger(payload, performance.now());
+  if (!cameraFxRaf) {
+    stepCameraFx();
+  }
+}
+
+function ensureBurstFlameHandle(): boolean {
+  if (flameRuns.size > 0) return false;
+  const behindCanvas = burstFlameBehindCanvas.value;
+  const frontCanvas = burstFlameFrontCanvas.value;
+  if (!behindCanvas || !frontCanvas) return false;
+  if (!burstFlameHandle) {
+    burstFlameHandle = startFlameAura({
+      behindCanvas,
+      frontCanvas,
+      getModel: () => l2d,
+      getDanceSource: () =>
+        danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
+      getConfig: () =>
+        flameOverrideController.resolveConfig(
+          flameOverrideController.getCoupledBaseConfig(defaultFlameConfig()),
+          performance.now(),
+        ),
+      getOpacity: () => {
+        const now = performance.now();
+        return Math.max(
+          flameOverrideController.resolveOpacity(0, false, now),
+          flameOverrideController.resolveCoupledAmbientOpacity(),
+        );
+      },
+    });
+  }
+  burstFlameVisible.value = true;
+  return true;
+}
+
+function syncAmbientCoupledFlame(): void {
+  if (flameRuns.size > 0) {
+    stopBurstFlame();
+    return;
+  }
+  if (flameOverrideController.isBurstActive(performance.now())) return;
+  if (flameOverrideController.resolveCoupledAmbientOpacity() > 0) {
+    ensureBurstFlameHandle();
+  } else {
+    stopBurstFlame();
+  }
+}
+
+function triggerFlameBurstEffect(payload: FlameBurstPayload): void {
+  if (payload.clear) {
+    flameOverrideController.clearBurst();
+    window.clearTimeout(burstFlameTimer);
+    syncAmbientCoupledFlame();
+    return;
+  }
+  const durationMs = Math.min(180000, Math.max(500, Number(payload.durationMs ?? 5000) || 5000));
+  flameOverrideController.triggerBurst({ ...payload, durationMs }, performance.now());
+  if (flameRuns.size > 0) {
+    stopBurstFlame();
+    return;
+  }
+  if (!ensureBurstFlameHandle()) return;
+  window.clearTimeout(burstFlameTimer);
+  burstFlameTimer = window.setTimeout(() => {
+    if (
+      !flameOverrideController.isBurstActive(performance.now()) &&
+      flameOverrideController.resolveCoupledAmbientOpacity() <= 0
+    ) {
+      stopBurstFlame();
+    }
+  }, durationMs + 120);
+}
 /** 预览是否可见（切到其它 tab 时 v-show 隐藏）：不可见就停掉 Live2D 渲染循环 */
 let stageVisible = true;
 let visibilityObserver: IntersectionObserver | null = null;
@@ -69,7 +312,47 @@ let actingSpeechState: ActingFrameInput["speech"] = "idle";
 let singingAt = 0;
 let liveActingSettingsReceived = false;
 
+const activeGazeFollowConfig = computed(() => {
+  const found = props.decorations.find(
+    (item) => item.kind === "plugin" && item.pluginId === "gaze-follow" && item.enabled,
+  );
+  return found ? normalizeGazeFollowConfig(found.pluginConfig) : null;
+});
+const previewGazePointer = { x: 0, y: 0, active: false };
+
+function currentPreviewGazeFollow(): GazeFollowInput | null {
+  const cfg = activeGazeFollowConfig.value;
+  if (!cfg || !previewGazePointer.active) return null;
+  return {
+    x: previewGazePointer.x,
+    y: previewGazePointer.y,
+    eyeStrength: cfg.eyeStrength,
+    headStrength: cfg.headFollow ? cfg.headStrength : 0,
+    earStrength: cfg.earFollow ? (cfg.headFollow ? Math.max(0.45, cfg.headStrength) : 0.45) : 0,
+  };
+}
+
+function onPreviewPointerMove(event: PointerEvent): void {
+  const cfg = activeGazeFollowConfig.value;
+  const el = host.value;
+  if (!cfg || !stageVisible || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+  const rect = el.getBoundingClientRect();
+  const view = props.modelView;
+  const originX = rect.left + rect.width * ((view?.x ?? 50) / 100);
+  const originY = rect.top + rect.height * (0.34 + (view?.y ?? 0) / 100);
+  const radius = Math.max(rect.width, rect.height) * 0.65;
+  const pt = computeGazeTarget(event.clientX, event.clientY, originX, originY, radius, cfg.invertX);
+  previewGazePointer.x = pt.x;
+  previewGazePointer.y = pt.y;
+  previewGazePointer.active = true;
+}
+
+watch(activeGazeFollowConfig, (cfg) => {
+  if (!cfg) previewGazePointer.active = false;
+});
+
 const live2dAnchor = ref<DanceAnchorBox>({ centerX: 160, footY: 300, height: 240 });
+const headAnchor = computed<StageHeadAnchor>(() => deriveHeadAndMouthAnchor(live2dAnchor.value));
 const danceOverlayRef = ref<InstanceType<typeof DanceOverlay>>();
 const activeDance = ref<DanceAsset | null>(null);
 const activeDanceUrl = ref("");
@@ -236,14 +519,15 @@ function rebindFlameControllers(): void {
   for (const run of flameRuns.values()) {
     run.rebindModel();
   }
+  burstFlameHandle?.rebindModel();
 }
 
 /** 播放一次性粒子爆发：新爆发替换旧爆发，避免多张临时画布叠加 */
-function playBurst(effect: string, durationMs: number): void {
+function playBurst(effect: string, durationMs: number, scale = 1): void {
   const canvas = burstCanvas.value;
   if (!canvas) return;
   stopBurst?.();
-  stopBurst = startAvatarBurst(canvas, effect, durationMs);
+  stopBurst = startAvatarBurst(canvas, effect, durationMs, () => scale);
 }
 
 function visibleDecor(decor: AvatarDecoration): boolean {
@@ -363,10 +647,14 @@ async function bindPreviewEvents(): Promise<void> {
     listen<{ plan: ActingPlan; emotion: string; intensity: number }>("avatar-acting-demo", (event) => {
       const { plan, emotion, intensity } = event.payload;
       actingController.applyPlan(`demo-${performance.now()}`, plan, emotion, intensity);
+      propsController.notifyEmotion(emotion || "neutral", intensity ?? 0.6, performance.now());
+      refreshProps();
     }),
     listen<{ taskId: string; acting: ActingPlan; emotion?: string; intensity?: number }>("avatar-acting-plan", (event) => {
       const { taskId, acting, emotion, intensity } = event.payload;
       actingController.applyPlan(taskId, acting, emotion || "neutral", intensity ?? 0.6);
+      propsController.notifyEmotion(emotion || "neutral", intensity ?? 0.6, performance.now());
+      refreshProps();
     }),
     listen<{ taskId: string; durationMs: number }>("avatar-speech-duration", (event) => {
       actingController.setSpeechDuration(event.payload.taskId, event.payload.durationMs);
@@ -402,14 +690,71 @@ async function bindPreviewEvents(): Promise<void> {
         actingController.boostMood(event.payload.energy, event.payload.valence ?? 0);
       }
     }),
-    listen<{ effect: string; durationMs: number }>("avatar-effect-burst", (event) => {
-      playBurst(event.payload.effect, event.payload.durationMs);
+    listen<{ effect: string; durationMs: number; scale?: number }>("avatar-effect-burst", (event) => {
+      playBurst(event.payload.effect, event.payload.durationMs, event.payload.scale ?? 1);
+    }),
+    listen<CameraFxPayload>("avatar-camera-fx", (event) => {
+      if (event.payload?.action) triggerCameraFxEffect(event.payload);
+    }),
+    listen<FlameBurstPayload>("avatar-flame-burst", (event) => {
+      if (event.payload) triggerFlameBurstEffect(event.payload);
+    }),
+    listen<FlameStatePayload>("avatar-flame-state", (event) => {
+      if (event.payload) {
+        flameOverrideController.updateState(event.payload);
+        syncAmbientCoupledFlame();
+      }
+    }),
+    listen<ThrowableSpawnPayload>("avatar-throw", (event) => {
+      if (event.payload?.assetId) triggerThrowSpawn(event.payload);
+    }),
+    listen<PropActivatePayload>("avatar-prop", (event) => {
+      if (event.payload?.propId) triggerPropActivate(event.payload);
+    }),
+    listen<BeatFrame>("avatar-beat-frame", (event) => {
+      beatLevel = Math.min(1, Math.max(0, Number(event.payload?.beatLevel ?? 0) || 0));
+      beatPulse = Math.min(1, Math.max(0, Number(event.payload?.beatPulse ?? 0) || 0));
+      flameOverrideController.updateState({ beatPulse });
+    }),
+    listen<VitalityState>("avatar-vitality-state", (event) => {
+      updateLive2dAnchor();
+      sleepyFactor = Math.min(1, Math.max(0, Number(event.payload?.sleepyFactor ?? 0) || 0));
+      vitalityStatus = event.payload?.status ?? (sleepyFactor > 0.02 ? "sleepy" : "normal");
+      vitalityIntensity = Math.min(1, Math.max(0, Number(event.payload?.stateIntensity ?? sleepyFactor) || 0));
+      activeVitalityStatus.value = vitalityStatus;
+      activeVitalityIntensity.value = vitalityIntensity;
+      propsController.setVitalityStatus(vitalityStatus, performance.now());
+      refreshProps();
+    }),
+    listen<ActingImpulseInput>("avatar-acting-impulse", (event) => {
+      if (event.payload) actingController.applyImpulse(event.payload);
     }),
     listen("avatar-reset", () => {
       finishPreviewDance(false);
       mouthValue = 0;
       ttsMouthValue = 0;
       singMouthValue = 0;
+      cameraFxController.reset();
+      flameOverrideController.reset();
+      stopBurstFlame();
+      stepCameraFx();
+      window.cancelAnimationFrame(throwRaf);
+      throwRaf = 0;
+      throwLastTs = 0;
+      throwEngine.reset();
+      clearThrowCanvas();
+      window.clearInterval(propTimer);
+      propTimer = 0;
+      propsController.reset();
+      activeProps.value = [];
+      beatLevel = 0;
+      beatPulse = 0;
+      sleepyFactor = 0;
+      vitalityStatus = "normal";
+      vitalityIntensity = 0;
+      activeVitalityStatus.value = "normal";
+      activeVitalityIntensity.value = 0;
+      headPose.value = { yaw: 0, pitch: 0, roll: 0 };
       actingController.reset();
       void playback.resetAll(idleMotionGroup);
     }),
@@ -517,6 +862,14 @@ function driveMouth(model: AvatarLive2DModel): void {
     target = singMouthValue;
   } else if (now - ttsMouthAt < 250 && (speakingNow || ttsMouthValue > 0)) {
     target = ttsMouthValue;
+  } else {
+    const chew = actingController.currentChewMouth(now);
+    if (chew > 0.005) {
+      target = chew;
+    } else {
+      const moodMouth = actingController.currentVitalityMouth(now, vitalityStatus, vitalityIntensity);
+      if (moodMouth > 0.005) target = moodMouth;
+    }
   }
   const ease = target > mouthValue ? 0.55 : 0.22;
   mouthValue += (target - mouthValue) * ease;
@@ -602,7 +955,20 @@ async function loadModel(): Promise<void> {
           speech: actingSpeechState,
           mouthOpen: actingSpeechState === "singing" ? singMouthValue : hasFreshMouth ? ttsMouthValue : 0,
           mouthForm: hasFreshMouth ? ttsMouthForm : undefined,
+          gazeFollow: currentPreviewGazeFollow(),
+          beatLevel,
+          sleepyFactor,
+          vitalityStatus,
+          vitalityIntensity,
         });
+        const pose = actingController.currentHeadPose();
+        if (
+          Math.abs(headPose.value.yaw - pose.yaw) > 0.01 ||
+          Math.abs(headPose.value.pitch - pose.pitch) > 0.01 ||
+          Math.abs(headPose.value.roll - pose.roll) > 0.01
+        ) {
+          headPose.value = pose;
+        }
         driveMouth(next);
       } finally {
         injecting = false;
@@ -846,13 +1212,16 @@ async function syncEffects(): Promise<void> {
           getDanceSource: () =>
             danceVisible.value ? (danceOverlayRef.value?.getFlameSource() ?? null) : null,
           getConfig: () =>
-            shownDecorations.value.find((item) => item.id === decorId)?.flameConfig ??
-            decor.flameConfig ??
-            defaultFlameConfig(),
+            flameOverrideController.resolveConfig(
+              shownDecorations.value.find((item) => item.id === decorId)?.flameConfig ??
+                decor.flameConfig ??
+                defaultFlameConfig(),
+              performance.now(),
+            ),
           getOpacity: () => {
             const current = shownDecorations.value.find((item) => item.id === decorId);
-            if (!current || !current.enabled) return 0;
-            return (current.opacity ?? 100) / 100;
+            const baseOpacity = current && current.enabled ? (current.opacity ?? 100) / 100 : 0;
+            return flameOverrideController.resolveOpacity(baseOpacity, Boolean(current && current.enabled), performance.now());
           },
         });
         flameRuns.set(decor.id, handle);
@@ -868,7 +1237,9 @@ async function syncEffects(): Promise<void> {
       const stop = startAvatarEffect(
         canvas,
         decor.effect,
-        () => shownDecorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1,
+        () =>
+          (shownDecorations.value.find((item) => item.id === decor.id)?.effectScale ?? decor.effectScale ?? 1) *
+          (1 + beatPulse * 0.22),
       );
       effectRuns.set(decor.id, { effect: decor.effect, stop });
     }
@@ -900,6 +1271,7 @@ onMounted(() => {
   if (host.value) visibilityObserver.observe(host.value);
   void loadModel();
   void bindPreviewEvents();
+  window.addEventListener("pointermove", onPreviewPointerMove);
 });
 
 watch(
@@ -918,6 +1290,16 @@ watch(
 
 onBeforeUnmount(() => {
   disposed = true;
+  window.cancelAnimationFrame(cameraFxRaf);
+  cameraFxRaf = 0;
+  window.cancelAnimationFrame(throwRaf);
+  throwRaf = 0;
+  window.clearInterval(propTimer);
+  propTimer = 0;
+  throwEngine.reset();
+  propsController.reset();
+  stopBurstFlame();
+  window.removeEventListener("pointermove", onPreviewPointerMove);
   window.clearTimeout(danceIntroTimer);
   window.clearTimeout(danceClearIntroTimer);
   resizeObserver?.disconnect();
@@ -1016,50 +1398,115 @@ onBeforeUnmount(() => {
         />
       </div>
     </template>
-    <!-- 人物火焰后景层：紧贴 Live2D/舞蹈角色后方（z-index 9），不拦截指针 -->
-    <canvas
-      v-for="flame in shownFlameDecors"
-      :key="`flame-behind-${flame.id}`"
-      v-show="flame.enabled"
-      class="stage-flame-canvas"
-      :data-flame-id="flame.id"
-      data-flame-layer="behind"
-      :style="{ zIndex: 9 }"
-    />
-    <!-- 真实 Live2D 角色画布：z-index 10，与皮套窗口的画布同级；视频舞蹈激活时平滑淡出隐身 -->
+    <div class="stage-camera-rig" :style="cameraRigStyle">
+      <!-- 活体状态专属后台氛围光环：局部径向锚定角色中心，绝不遮挡人物主体；舞蹈期间隐藏 -->
+      <VitalityAuraOverlay
+        v-if="!danceVisible"
+        :status="activeVitalityStatus"
+        :anchor="live2dAnchor"
+        :intensity="activeVitalityIntensity"
+      />
+      <!-- 人物火焰后景层：紧贴 Live2D/舞蹈角色后方（z-index 1），不拦截指针 -->
+      <canvas
+        v-for="flame in shownFlameDecors"
+        :key="`flame-behind-${flame.id}`"
+        v-show="flame.enabled"
+        class="stage-flame-canvas"
+        :data-flame-id="flame.id"
+        data-flame-layer="behind"
+        :style="{ zIndex: 1 }"
+      />
+      <canvas
+        v-show="burstFlameVisible"
+        ref="burstFlameBehindCanvas"
+        class="stage-flame-canvas"
+        :style="{ zIndex: 1 }"
+      />
+      <!-- 真实 Live2D 角色画布：z-index 2，视频舞蹈激活时平滑淡出隐身 -->
+      <div
+        ref="modelHost"
+        class="stage-preview-live2d vitality-char-wrap"
+        :class="`vit-${activeVitalityStatus}`"
+        :style="{
+          zIndex: 2,
+          opacity: danceVisible ? 0 : 1,
+          transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease, filter 320ms ease, transform 360ms ease`,
+        }"
+      />
+      <!-- 人物火焰前景边缘光/火星层（z-index 3），不拦截指针 -->
+      <canvas
+        v-for="flame in shownFlameDecors"
+        :key="`flame-front-${flame.id}`"
+        v-show="flame.enabled"
+        class="stage-flame-canvas"
+        :data-flame-id="flame.id"
+        data-flame-layer="front"
+        :style="{ zIndex: 3 }"
+      />
+      <canvas
+        v-show="burstFlameVisible"
+        ref="burstFlameFrontCanvas"
+        class="stage-flame-canvas"
+        :style="{ zIndex: 3 }"
+      />
+      <DanceOverlay
+        v-if="activeDance && activeDanceUrl"
+        ref="danceOverlayRef"
+        :dance="activeDance"
+        :video-url="activeDanceUrl"
+        :anchor="live2dAnchor"
+        :muted="danceMuted"
+        :z-index="2"
+        @started="onPreviewDanceStarted"
+        @ended="finishPreviewDance(true)"
+        @error="finishPreviewDance(true)"
+      />
+      <PropsOverlay v-if="!danceVisible" :anchor="headAnchor" :head-pose="headPose" :items="activeProps" :style="{ zIndex: 4 }" />
+      <canvas
+        ref="throwCanvas"
+        :style="{
+          position: 'absolute',
+          inset: 0,
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+          zIndex: 5,
+        }"
+      />
+    </div>
     <div
-      ref="modelHost"
-      class="stage-preview-live2d"
+      v-if="cameraFlashOpacity > 0"
+      class="avatar-camera-overlay"
+      :style="{ background: `rgba(255, 255, 255, ${cameraFlashOpacity.toFixed(3)})` }"
+    />
+    <div
+      v-if="cameraVignetteOpacity > 0"
+      class="avatar-camera-overlay"
       :style="{
-        zIndex: 10,
-        opacity: danceVisible ? 0 : 1,
-        transition: `opacity ${activeDance?.choreography.fadeMs ?? 140}ms ease`,
+        background: `radial-gradient(circle, rgba(0,0,0,0) 46%, rgba(0,0,0,${cameraVignetteOpacity.toFixed(3)}) 100%)`,
       }"
-    />
-    <!-- 人物火焰前景边缘光/火星层（z-index 11），不拦截指针 -->
-    <canvas
-      v-for="flame in shownFlameDecors"
-      :key="`flame-front-${flame.id}`"
-      v-show="flame.enabled"
-      class="stage-flame-canvas"
-      :data-flame-id="flame.id"
-      data-flame-layer="front"
-      :style="{ zIndex: 11 }"
-    />
-    <DanceOverlay
-      v-if="activeDance && activeDanceUrl"
-      ref="danceOverlayRef"
-      :dance="activeDance"
-      :video-url="activeDanceUrl"
-      :anchor="live2dAnchor"
-      :muted="danceMuted"
-      :z-index="10"
-      @started="onPreviewDanceStarted"
-      @ended="finishPreviewDance(true)"
-      @error="finishPreviewDance(true)"
     />
     <!-- 行为插件的一次性粒子爆发层：在角色之上、编辑手柄之下，不拦截指针 -->
     <canvas ref="burstCanvas" class="stage-burst" />
+    <!-- 9:16 / 16:9 直播安全区辅助线：标记平台 UI 遮挡禁区 -->
+    <div v-if="safeZoneMode && safeZoneMode !== 'off'" class="sp-safezone-layer">
+      <template v-if="safeZoneMode === 'tiktok_9_16' || safeZoneMode === 'douyin_9_16'">
+        <div class="sp-sz-box sp-sz-top">
+          <span>顶部 12% 头像/观众榜遮挡区</span>
+        </div>
+        <div class="sp-sz-box sp-sz-right">
+          <span>右侧 15% 点赞/分享按钮区</span>
+        </div>
+        <div class="sp-sz-box sp-sz-bottom">
+          <span>底部 35% 原生弹幕与输入框遮挡区（建议关键插件上移）</span>
+        </div>
+      </template>
+      <template v-else-if="safeZoneMode === 'bilibili_16_9'">
+        <div class="sp-sz-box sp-sz-bili-right">
+          <span>右侧 22% 聊天与礼物面板区</span>
+        </div>
+      </template>
+    </div>
     <!-- 拖动时的居中对齐参考线（吸附时高亮） -->
     <template v-if="guides.show">
       <div class="sp-guide sp-guide-v" :class="{ hot: guides.v }" />
@@ -1089,5 +1536,55 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+.sp-safezone-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.sp-sz-box {
+  position: absolute;
+  border: 1.5px dashed rgba(251, 191, 36, 0.85);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fef3c7;
+  font-size: 10px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 4px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.sp-sz-top {
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 12%;
+}
+
+.sp-sz-right {
+  top: 22%;
+  right: 0;
+  width: 15%;
+  bottom: 35%;
+}
+
+.sp-sz-bottom {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 35%;
+}
+
+.sp-sz-bili-right {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 22%;
 }
 </style>

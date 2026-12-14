@@ -8,7 +8,8 @@ import type { VRM } from "@pixiv/three-vrm";
 
 import type { Live3dModelInfo, Live3dUiState } from "../../types";
 import type { MouthFrame } from "../../speech";
-import type { ActingCueKind, ActingPlan, ActingSettings } from "../acting/types";
+import type { ActingCueKind, ActingImpulseInput, ActingPlan, ActingSettings } from "../acting/types";
+import { CameraFxController, type CameraFxFrame, type CameraFxPayload } from "../camera/fx";
 import { live3dAssetUrl, live3dModelUrl } from "./link";
 import { Live3DActingBridge } from "./core/acting";
 import {
@@ -79,6 +80,26 @@ let playing = false;
 let unlistenEvents: UnlistenFn[] = [];
 const clips = new Map<string, AnimationClip>();
 const externalClips = new Map<string, Promise<AnimationClip>>();
+const cameraFxController = new CameraFxController();
+
+function triggerCameraFx(payload: CameraFxPayload): void {
+  cameraFxController.trigger(payload, performance.now());
+}
+
+function applyCameraFxToPerspective(frame: CameraFxFrame): void {
+  if (!camera || !frame.active) return;
+  if (Math.abs(frame.zoomOffset) > 0.001) {
+    camera.fov = Math.max(18, Math.min(75, camera.fov / (1 + frame.zoomOffset * 0.85)));
+  }
+  if (Math.abs(frame.shakeX) > 0.05 || Math.abs(frame.shakeY) > 0.05) {
+    camera.position.x += frame.shakeX * 0.0022;
+    camera.position.y += frame.shakeY * 0.0022;
+  }
+  if (Math.abs(frame.rollDeg) > 0.02) {
+    camera.rotateZ((frame.rollDeg * Math.PI) / 180);
+  }
+  camera.updateProjectionMatrix();
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -294,6 +315,10 @@ function tick(now: number): void {
     }
   } else if (!controlsDirty && !props.interactive) {
     resetCamera();
+  }
+  const fxFrame = cameraFxController.sample(now);
+  if (fxFrame.active) {
+    applyCameraFxToPerspective(fxFrame);
   }
   renderer.render(scene, camera);
 }
@@ -604,6 +629,26 @@ onMounted(async () => {
           }, 800);
         }
       }),
+      listen<CameraFxPayload>("avatar-camera-fx", (event) => {
+        if (props.liveMode && event.payload?.action) {
+          triggerCameraFx(event.payload);
+        }
+      }),
+      listen<ActingImpulseInput>("avatar-acting-impulse", (event) => {
+        if (props.liveMode && event.payload) {
+          actingBridge.applyImpulse(event.payload, performance.now());
+        }
+      }),
+      listen<{ beatLevel: number }>("avatar-beat-frame", (event) => {
+        if (props.liveMode && event.payload && Number.isFinite(event.payload.beatLevel)) {
+          actingBridge.setBeatLevel(event.payload.beatLevel);
+        }
+      }),
+      listen<{ sleepyFactor: number }>("avatar-vitality-state", (event) => {
+        if (props.liveMode && event.payload && Number.isFinite(event.payload.sleepyFactor)) {
+          actingBridge.setSleepyFactor(event.payload.sleepyFactor);
+        }
+      }),
     ]);
     if (disposed) {
       fns.forEach((unlisten) => unlisten());
@@ -644,7 +689,11 @@ onBeforeUnmount(() => {
   engineReady = false;
 });
 
-defineExpose({ play, stop, resetCamera, captureCameraKey, availableMotions });
+function applyImpulse(impulse: ActingImpulseInput): void {
+  actingBridge.applyImpulse(impulse, performance.now());
+}
+
+defineExpose({ play, stop, resetCamera, captureCameraKey, availableMotions, triggerCameraFx, applyImpulse });
 </script>
 
 <template>

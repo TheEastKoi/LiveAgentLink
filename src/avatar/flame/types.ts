@@ -11,6 +11,8 @@ export interface FlameEffectConfig {
   intensity: number;
   spread: number;
   flameHeight: number;
+  sharpness: number;
+  detail: number;
   speed: number;
   rimGlow: number;
   embers: number;
@@ -139,8 +141,10 @@ export function defaultFlameConfig(): FlameEffectConfig {
     intensity: 1.15,
     spread: 1.0,
     flameHeight: 1.0,
+    sharpness: 0.78,
+    detail: 1.0,
     speed: 1.0,
-    rimGlow: 0.85,
+    rimGlow: 0,
     embers: 0.8,
     zoneTop: 1.0,
     zoneMid: 1.0,
@@ -170,6 +174,8 @@ export function normalizeFlameConfig(raw: unknown): FlameEffectConfig {
     intensity: round2(clampNum(item.intensity, 0.2, 2.0, base.intensity)),
     spread: round2(clampNum(item.spread, 0.3, 2.2, base.spread)),
     flameHeight: round2(clampNum(item.flameHeight, 0.3, 2.0, base.flameHeight)),
+    sharpness: round2(clampNum(item.sharpness, 0.2, 1.0, base.sharpness)),
+    detail: round2(clampNum(item.detail, 0.3, 1.5, base.detail)),
     speed: round2(clampNum(item.speed, 0.3, 2.5, base.speed)),
     rimGlow: round2(clampNum(item.rimGlow, 0, 1.5, base.rimGlow)),
     embers: round2(clampNum(item.embers, 0, 1.5, base.embers)),

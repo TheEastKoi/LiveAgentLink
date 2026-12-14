@@ -1,46 +1,75 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, inject, onMounted, ref, watch } from "vue";
 
+import UiIcon from "../../components/UiIcon.vue";
 import AppearancePanel from "./AppearancePanel.vue";
-import type { GiftMapping } from "./feed";
-import type { PluginAppearance } from "./registry";
-import type { PluginPanelEmits, PluginPanelProps } from "./registry";
+import {
+  douyinGiftStore,
+  ensureGiftCatalog,
+  getGiftCatalogItems,
+  tiktokGiftStore,
+} from "./douyinGifts";
+import { mainFeed, pluginFeedKey, type GiftMapping, type LivePlatform } from "./feed";
+import { normalizeGiftMenuConfig } from "./giftMenu";
+import type { PluginAppearance, PluginPanelEmits, PluginPanelProps } from "./registry";
 import { appearanceOf } from "./registry";
 
-/**
- * 内置礼物图标预设：取抖音常见礼物，用 emoji 保证离线可用
- * （抖音官方礼物图走 p3-webcast CDN，桌面端无法直接取）。
- * 需要真实素材可就地点「上传图片」，压成 96px PNG 存进配置。
- */
-const GIFT_ICONS = [
-  { emoji: "❤️", name: "小心心" },
-  { emoji: "🌹", name: "玫瑰" },
-  { emoji: "🍺", name: "大啤酒" },
-  { emoji: "🍭", name: "棒棒糖" },
-  { emoji: "💐", name: "鲜花" },
-  { emoji: "🎂", name: "蛋糕" },
-  { emoji: "⭐", name: "星星" },
-  { emoji: "👑", name: "皇冠" },
-  { emoji: "💎", name: "钻石" },
-  { emoji: "🚀", name: "火箭" },
-  { emoji: "🎡", name: "嘉年华" },
-  { emoji: "🏎️", name: "跑车" },
-  { emoji: "🎈", name: "热气球" },
-  { emoji: "🍉", name: "西瓜" },
-  { emoji: "🐤", name: "小黄鸭" },
-  { emoji: "🎆", name: "礼花" },
-];
-
-/** 礼物互动编排编辑器：礼物名 + 礼物图标 → 动作/表情 映射维护 + 外观 */
+/** 礼物互动编排编辑器：礼物名 + 平台官方礼物图标 → 动作/表情 映射维护 + 外观 */
 const props = defineProps<PluginPanelProps>();
 const emit = defineEmits<PluginPanelEmits>();
 
+const feed = inject(pluginFeedKey, null);
+const activePlatform = computed<LivePlatform>(() => feed?.platform ?? mainFeed.platform);
+const catalogStore = computed(() =>
+  activePlatform.value === "tiktok" ? tiktokGiftStore : douyinGiftStore,
+);
+const platformGiftLabel = computed(() =>
+  activePlatform.value === "tiktok" ? "TikTok 官方礼物" : "抖音官方礼物",
+);
+
+const menuConfig = computed(() => normalizeGiftMenuConfig(props.config));
 const mappings = computed(() => [...((props.config.mappings ?? []) as GiftMapping[])]);
+
+function patchConfig(partial: Record<string, unknown>): void {
+  commitConfig(partial);
+}
+
+function openBehaviorEditor(): void {
+  window.dispatchEvent(new CustomEvent("open-behavior-editor", { detail: { kind: "gift" } }));
+}
+
+function openAiGiftChoreographer(): void {
+  window.dispatchEvent(new CustomEvent("open-ai-choreographer", { detail: { categories: ["gift"] } }));
+}
 
 /** 当前展开图标面板的编排下标（-1 = 全部收起） */
 const iconOpen = ref(-1);
+const searchQuery = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 let iconTarget = -1;
+
+watch(
+  activePlatform,
+  (platform) => {
+    void ensureGiftCatalog(platform);
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  void ensureGiftCatalog(activePlatform.value);
+});
+
+const filteredPlatformGifts = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  const list = getGiftCatalogItems(activePlatform.value);
+  if (!q) return list.slice(0, 60);
+  return list.filter((g) => g.name.toLowerCase().includes(q)).slice(0, 60);
+});
+
+function isImageUrl(raw: string): boolean {
+  return raw.startsWith("data:") || raw.startsWith("https://") || raw.startsWith("http://");
+}
 
 function commitConfig(patch: Record<string, unknown>): void {
   emit("update", { ...props.config, ...patch });
@@ -79,6 +108,13 @@ function iconOf(mapping: GiftMapping): string {
 
 function toggleIcons(index: number): void {
   iconOpen.value = iconOpen.value === index ? -1 : index;
+  if (iconOpen.value >= 0) {
+    void ensureGiftCatalog(activePlatform.value);
+  }
+}
+
+function refreshCatalog(): void {
+  void ensureGiftCatalog(activePlatform.value, true);
 }
 
 /**
@@ -157,7 +193,66 @@ async function onFileChange(event: Event): Promise<void> {
 
 <template>
   <div class="plugin-panel">
-    <div class="plugin-appr-title">礼物 → 动作 / 表情 编排</div>
+    <div class="pg-behavior-callout">
+      <div class="pg-behavior-meta">
+        <strong>礼物触发器编排</strong>
+        <span>配置投掷、贴纸、火焰、舞蹈、音效、活体与插件联动</span>
+      </div>
+      <div class="pg-callout-actions">
+        <el-button size="small" type="primary" @click="openAiGiftChoreographer">
+          <UiIcon name="sparkles" :size="12" style="margin-right: 3px" />
+          AI 智能编排
+        </el-button>
+        <el-button size="small" plain @click="openBehaviorEditor">
+          去手动编排
+        </el-button>
+      </div>
+    </div>
+
+    <div class="decor-prop-row">
+      <span class="decor-label">标题</span>
+      <el-input
+        :model-value="menuConfig.title"
+        size="small"
+        maxlength="24"
+        style="width: 140px"
+        @update:model-value="patchConfig({ title: $event })"
+      />
+    </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">展示条数</span>
+      <el-input-number
+        :model-value="menuConfig.maxItems"
+        :min="3"
+        :max="12"
+        size="small"
+        @update:model-value="patchConfig({ maxItems: $event })"
+      />
+    </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">同步触发器</span>
+      <el-switch
+        :model-value="menuConfig.showTriggers"
+        size="small"
+        @update:model-value="patchConfig({ showTriggers: $event })"
+      />
+      <span class="decor-label decor-label-inline">紧凑行距</span>
+      <el-switch
+        :model-value="menuConfig.compact"
+        size="small"
+        @update:model-value="patchConfig({ compact: $event })"
+      />
+    </div>
+    <div v-if="menuConfig.showTriggers" class="decor-prop-row">
+      <span class="decor-label">含弹幕/关注</span>
+      <el-switch
+        :model-value="menuConfig.showKeywords"
+        size="small"
+        @update:model-value="patchConfig({ showKeywords: $event })"
+      />
+    </div>
+
+    <div class="plugin-appr-title pg-section-title">快捷礼物 → 动作 / 表情（追加编排）</div>
     <div class="pg-name-switch">
       <el-checkbox
         :model-value="props.config.showName !== false"
@@ -172,31 +267,66 @@ async function onFileChange(event: Event): Promise<void> {
         <el-popover
           :visible="iconOpen === index"
           placement="bottom-start"
-          :width="244"
+          :width="278"
           @update:visible="(visible: boolean) => (iconOpen = visible ? index : -1)"
         >
           <template #reference>
-            <button type="button" class="pg-icon" title="礼物图标" @click="toggleIcons(index)">
-              <img v-if="iconOf(mapping).startsWith('data:')" :src="iconOf(mapping)" alt="礼物图标" />
+            <button type="button" class="pg-icon" :title="`选择${platformGiftLabel}图标`" @click="toggleIcons(index)">
+              <img
+                v-if="isImageUrl(iconOf(mapping))"
+                :src="iconOf(mapping)"
+                referrerpolicy="no-referrer"
+                alt="礼物图标"
+              />
               <span v-else-if="iconOf(mapping)" class="pg-icon-emoji">{{ iconOf(mapping) }}</span>
-              <span v-else class="pg-icon-emoji pg-icon-empty">🎁</span>
+              <UiIcon v-else name="gift" :size="14" class="pg-icon-empty" />
             </button>
           </template>
-          <div class="pg-icon-grid">
-            <button
-              v-for="item in GIFT_ICONS"
-              :key="item.name"
-              type="button"
-              class="pg-icon-cell"
-              :class="{ 'is-active': iconOf(mapping) === item.emoji }"
-              :title="item.name"
-              @click="chooseIcon(index, item.emoji, item.name)"
+          <div class="pg-catalog-bar">
+            <el-input
+              v-model="searchQuery"
+              size="small"
+              clearable
+              :placeholder="`搜索${platformGiftLabel}`"
             >
-              {{ item.emoji }}
+              <template #prefix>
+                <UiIcon name="search" :size="12" />
+              </template>
+            </el-input>
+            <button
+              type="button"
+              class="pg-refresh-btn"
+              :disabled="catalogStore.loading"
+              :title="`刷新${platformGiftLabel}列表`"
+              @click="refreshCatalog"
+            >
+              <UiIcon name="refresh" :size="13" />
             </button>
           </div>
+          <div v-if="catalogStore.loading && !filteredPlatformGifts.length" class="pg-catalog-tip">
+            正在拉取{{ platformGiftLabel }}图标…
+          </div>
+          <div v-else-if="filteredPlatformGifts.length" class="pg-icon-grid">
+            <button
+              v-for="item in filteredPlatformGifts"
+              :key="item.id"
+              type="button"
+              class="pg-icon-cell"
+              :class="{ 'is-active': iconOf(mapping) === item.iconUrl }"
+              :title="`${item.name}（${item.diamondCount} 钻）`"
+              @click="chooseIcon(index, item.iconUrl, item.name)"
+            >
+              <img :src="item.iconUrl" :alt="item.name" referrerpolicy="no-referrer" loading="lazy" />
+            </button>
+          </div>
+          <div v-else class="pg-catalog-tip">
+            {{ catalogStore.error ? `拉取失败：${catalogStore.error}` : "未找到匹配的官方礼物，可下方上传本地图片" }}
+          </div>
           <div class="pg-icon-actions">
-            <button type="button" class="pg-upload" @click="pickIcon(index)">上传图片</button>
+            <button type="button" class="pg-upload" @click="pickIcon(index)">
+              <UiIcon name="upload" :size="11" style="margin-right: 4px" />
+              上传图片
+            </button>
             <el-button size="small" text type="danger" @click="chooseIcon(index, '')">清除</el-button>
           </div>
         </el-popover>
@@ -263,6 +393,44 @@ async function onFileChange(event: Event): Promise<void> {
   margin: -2px 0 2px;
 }
 
+.pg-behavior-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #d9e0fa;
+  background: #f3f6ff;
+}
+
+.pg-behavior-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pg-behavior-meta strong {
+  font-size: 12px;
+  color: #2b3550;
+}
+
+.pg-behavior-meta span {
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.pg-callout-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pg-section-title {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border, #dfe3ee);
+}
+
 .plugin-appr-title {
   margin-bottom: 2px;
   color: #8790a5;
@@ -312,24 +480,68 @@ async function onFileChange(event: Event): Promise<void> {
 }
 
 .pg-icon-empty {
-  opacity: 0.5;
+  color: #8790a5;
+  opacity: 0.7;
+}
+
+.pg-catalog-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.pg-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border: 1px solid #dfe4f0;
+  border-radius: 6px;
+  background: #f7f8fc;
+  color: #52607b;
+  cursor: pointer;
+}
+
+.pg-refresh-btn:hover {
+  border-color: #b9c3f5;
+  color: #4a5fc4;
+}
+
+.pg-catalog-tip {
+  padding: 12px 4px;
+  text-align: center;
+  color: #8790a5;
+  font-size: 11px;
 }
 
 .pg-icon-grid {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+  max-height: 186px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .pg-icon-cell {
-  height: 26px;
-  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 3px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 8px;
   background: #f7f8fd;
   cursor: pointer;
-  font-size: 15px;
-  line-height: 1;
+}
+
+.pg-icon-cell img {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
 }
 
 .pg-icon-cell:hover {

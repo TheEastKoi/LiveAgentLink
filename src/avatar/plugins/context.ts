@@ -3,6 +3,11 @@ import { inject, provide, type InjectionKey } from "vue";
 
 import { api } from "../../api";
 import type { ActingPlan } from "../acting/types";
+import { playSfx, type PlaySfxOptions } from "../audio/sfx";
+import type { CameraFxAction } from "../camera/fx";
+import type { FlameBurstPayload } from "../flame/override";
+import { resolveThrowableAsset, type ThrowableSpawnPayload } from "../physics/throwable";
+import type { PropActivatePayload } from "../props/types";
 import { triggerExpression, triggerMotion } from "../link";
 import { pushSubtitle } from "./feed";
 
@@ -24,13 +29,38 @@ export interface PluginPerformOptions extends PluginPerformance {
   text?: string;
 }
 
+export interface PluginPreReactOptions {
+  emotion?: string;
+  expression?: string | null;
+  sfxId?: string;
+  sfxVolume?: number;
+  comboKey?: string;
+  comboPitchStep?: number;
+  intensity?: number;
+}
+
 export interface PluginContext {
   /** 一次完整表演：可带文本入队，也可只驱动表情/动作 */
   perform(options: PluginPerformOptions): Promise<void>;
   /** 一次性粒子，由两个渲染窗口各自挂临时 canvas 播放 */
-  burst(effect: string, durationMs?: number): Promise<void>;
+  burst(effect: string, durationMs?: number, scale?: number): Promise<void>;
   /** 写入插件字幕数据源 */
   subtitle(text: string, source?: "ai" | "tts"): Promise<void>;
+  /** 播放低延迟 Web Audio 音效（支持连击升调） */
+  playSfx(sfxId: string, options?: PlaySfxOptions): Promise<void>;
+  /** 触发镜头冲击 / 全屏瞬间滤镜 */
+  cameraFx(
+    action: CameraFxAction,
+    options?: { strength?: number; durationMs?: number },
+  ): Promise<void>;
+  /** 触发限时人物火焰燃爆 */
+  flameBurst(options: FlameBurstPayload): Promise<void>;
+  /** 0.1s 瞬时预反应：先播短音效 + 眼神/惊讶表情，不占播报队列 */
+  preReact(options: PluginPreReactOptions): Promise<void>;
+  /** 2D 物理投掷物砸角色或投喂 */
+  throwItem(options: ThrowableSpawnPayload): Promise<void>;
+  /** 佩戴限时头饰贴纸或弹出漫画情绪气泡 */
+  equipProp(options: PropActivatePayload): Promise<void>;
 }
 
 let taskSeed = 0;
@@ -79,11 +109,81 @@ export function createPluginContext(): PluginContext {
         await triggerMotion(performance.motion);
       }
     },
-    async burst(effect, durationMs = 2400) {
-      await emit("avatar-effect-burst", { effect: effect || "confetti", durationMs });
+    async burst(effect, durationMs = 2400, scale = 1) {
+      await emit("avatar-effect-burst", {
+        effect: effect || "confetti",
+        durationMs,
+        scale: Number.isFinite(scale) ? Math.min(2.5, Math.max(0.4, scale)) : 1,
+      });
     },
     async subtitle(text, source = "ai") {
       await pushSubtitle(text, source);
+    },
+    async playSfx(sfxId, options) {
+      await playSfx(sfxId, options);
+    },
+    async cameraFx(action, options) {
+      await emit("avatar-camera-fx", {
+        action,
+        strength: options?.strength ?? 1,
+        durationMs: options?.durationMs,
+      });
+    },
+    async flameBurst(options) {
+      await emit("avatar-flame-burst", options);
+    },
+    async preReact(options) {
+      const jobs: Promise<unknown>[] = [];
+      if (options.sfxId) {
+        jobs.push(
+          playSfx(options.sfxId, {
+            volume: options.sfxVolume ?? 0.72,
+            comboKey: options.comboKey,
+            comboPitchStep: options.comboPitchStep ?? 0.06,
+          }),
+        );
+      }
+      const taskId = `prereact-${Date.now()}-${++taskSeed}`;
+      jobs.push(
+        emit("avatar-acting-plan", {
+          taskId,
+          acting: {
+            gaze: "audience",
+            gesture: "excitedBounce",
+            beats: [{ at: 0.15, action: "emphasize", strength: 0.7 }],
+          },
+          emotion: options.emotion || "surprised",
+          intensity: clamp01(options.intensity ?? 0.78),
+        }),
+      );
+      if (options.expression) {
+        jobs.push(triggerExpression(options.expression, true, true));
+      }
+      await Promise.allSettled(jobs);
+    },
+    async throwItem(options) {
+      await emit("avatar-throw", options);
+      const asset = resolveThrowableAsset(options.assetId);
+      const mode =
+        options.mode === "hit" || options.mode === "feed" || options.mode === "kiss"
+          ? options.mode
+          : asset.defaultMode;
+      void playSfx("whoosh", { volume: 0.45 });
+      if (typeof window !== "undefined") {
+        const delayMs = mode === "kiss" ? 500 : 360;
+        const sfxId = mode === "kiss" ? "ding" : mode === "feed" ? "chew" : "bonk";
+        const volume = mode === "kiss" ? 0.65 : 0.78;
+        window.setTimeout(() => {
+          void playSfx(sfxId, {
+            volume,
+            comboKey: `throw:${options.assetId}:${mode}`,
+            comboPitchStep: 0.05,
+          });
+        }, delayMs);
+      }
+    },
+    async equipProp(options) {
+      await emit("avatar-prop", options);
     },
   };
 }

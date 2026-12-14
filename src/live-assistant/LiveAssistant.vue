@@ -6,6 +6,7 @@ import { emit as emitTauri, listen, type UnlistenFn } from "@tauri-apps/api/even
 import { api } from "../api";
 import { VOICES } from "../voices";
 import { SpeechQueue } from "../speech";
+import { PendingSubtitleSync } from "./subtitleSync";
 import {
   currentLinkage,
   handleAssistantPerformance,
@@ -16,11 +17,20 @@ import {
   type AssistantPerformancePayload,
 } from "../avatar/link";
 import {
+  detectLivePlatform,
   dispatchGiftChoreography,
   pushDanmaku,
   pushSubtitle,
+  syncLivePlatform,
 } from "../avatar/plugins/feed";
-import { dispatchBehaviorEvent, hasGiftBehavior } from "../avatar/behaviors";
+import { goalBarManager } from "../avatar/plugins/goalBar";
+import { danceQueueManager } from "../avatar/plugins/danceQueue";
+import { pollBattleManager } from "../avatar/plugins/pollBattle";
+import { vipSpotlightManager } from "../avatar/plugins/vipSpotlight";
+import { pluginContext } from "../avatar/plugins/context";
+import { audioBeatEngine } from "../avatar/audio/beat";
+import { vitalityManager } from "../avatar/vitality";
+import { dispatchBehaviorEvent, hasGiftBehavior, triggerPreReaction } from "../avatar/behaviors";
 import ReplyQueuePanel from "./ReplyQueuePanel.vue";
 import {
   createDefaultAssistantConfig,
@@ -33,6 +43,8 @@ import {
   type LocalSourceInfo,
   type NewsTopicSnapshot,
   type PageEnvelope,
+  type PlatformKind,
+  type AdapterStatus,
   type ReplyResult,
   type SongSnapshot,
   type TopicConfig,
@@ -205,6 +217,75 @@ function fmtNewsTime(ts: number): string {
   return ts ? new Date(ts).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
 }
 let unlistenNews: UnlistenFn | undefined;
+let unlistenMinigameWin: UnlistenFn | undefined;
+let unlistenDancePlaySpeech: UnlistenFn | undefined;
+let unlistenDanceEndSpeech: UnlistenFn | undefined;
+let unlistenDanceStopSpeech: UnlistenFn | undefined;
+const SELECTED_PLATFORM_KEY = "liveagentlink.selectedPlatform";
+function loadSavedPlatform(): PlatformKind {
+  try {
+    const raw = localStorage.getItem(SELECTED_PLATFORM_KEY);
+    if (raw === "douyin" || raw === "tiktok" || raw === "bilibili" || raw === "xiaohongshu") {
+      return raw;
+    }
+  } catch {
+    /* 忽略 */
+  }
+  return "douyin";
+}
+
+const selectedPlatform = ref<PlatformKind>(loadSavedPlatform());
+const platformRoomInput = ref("");
+const platformStatus = ref<AdapterStatus>({
+  platform: selectedPlatform.value,
+  connected: false,
+  state: "disconnected",
+  detail: "",
+  roomId: "",
+});
+async function connectPlatform(): Promise<void> {
+  if (selectedPlatform.value === "douyin") {
+    if (platformRoomInput.value.trim()) config.roomUrl = platformRoomInput.value.trim();
+    await bindRoom();
+    return;
+  }
+  const target = platformRoomInput.value.trim() || config.roomUrl.trim();
+  try {
+    platformStatus.value = await api.connectPlatformRoom(selectedPlatform.value, target);
+    ElMessage.success(platformStatus.value.detail || "平台适配器已连接");
+  } catch (err) {
+    ElMessage.error(`连接失败：${String(err)}`);
+  }
+}
+async function disconnectPlatform(): Promise<void> {
+  platformStatus.value = await api.disconnectPlatformRoom();
+  ElMessage.info("已断开外部平台连接");
+}
+watch(
+  [
+    () => config.roomUrl,
+    selectedPlatform,
+    platformRoomInput,
+    () => platformStatus.value.platform,
+    () => platformStatus.value.state,
+  ],
+  () => {
+    try {
+      localStorage.setItem(SELECTED_PLATFORM_KEY, selectedPlatform.value);
+    } catch {
+      /* 忽略 */
+    }
+    const nextPlatform = detectLivePlatform({
+      roomUrl: config.roomUrl,
+      platformInput: platformRoomInput.value,
+      selectedPlatform: selectedPlatform.value,
+      connectedPlatform: platformStatus.value.platform,
+      connectedState: platformStatus.value.state,
+    });
+    void syncLivePlatform(nextPlatform);
+  },
+  { immediate: true },
+);
 const bridge = ref<BridgeInfo>({ address: "", token: "" });
 const ready = ref(false);
 const events = ref<AssistantEvent[]>([]);
@@ -378,6 +459,15 @@ const FRAME_BACKLOG_LIMIT = 5;
 let saveTimer = 0;
 let clockTimer = 0;
 let warmupTimer = 0;
+let giftFlushTimer = 0;
+
+function scheduleGiftComboFlush(): void {
+  window.clearTimeout(giftFlushTimer);
+  giftFlushTimer = window.setTimeout(() => {
+    giftFlushTimer = 0;
+    void runAssistantTick();
+  }, 2650);
+}
 let unlistenFrame: UnlistenFn | undefined;
 let unlistenPage: UnlistenFn | undefined;
 let unlistenResult: UnlistenFn | undefined;
@@ -388,15 +478,27 @@ let unlistenOutputStop: UnlistenFn | undefined;
 let unlistenRoom: UnlistenFn | undefined;
 let unlistenBound: UnlistenFn | undefined;
 let unlistenSing: UnlistenFn | undefined;
+let unlistenSongUpdated: UnlistenFn | undefined;
 let unlistenDanmaku: UnlistenFn | undefined;
 
 /** 直连模式：软件直连弹幕客户端的最新状态（assistant-danmaku-status 推送） */
 const directState = ref<"connecting" | "connected" | "disconnected">("disconnected");
 const directDetail = ref("");
+const detectedRoomId = ref("");
+const lastPageAt = ref(0);
+const pageWsOpen = ref(false);
 
-const connected = computed(() => lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 15000);
+const isLegacyLongRoomUrl = computed(() =>
+  /live\.douyin\.com\/\d{15,25}(?:[/?#]|$)/.test(config.roomUrl.trim()),
+);
+const connected = computed(() => {
+  const frameFresh = lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 35000;
+  const pageFresh =
+    lastPageAt.value > 0 && clock.value - lastPageAt.value < 25000 && (pageWsOpen.value || pageHasInput.value);
+  return frameFresh || pageFresh;
+});
 const bound = computed(() => !!config.roomUrl.trim());
-/** 直连模式下以直连客户端状态为准；插件模式沿用「收到帧」判定 */
+/** 直连模式下以直连客户端状态为准；插件模式沿用「收到帧或页面心跳在线」判定 */
 const isDirect = computed(() => config.danmakuSource !== "extension");
 /** 绑定成功后的连接宽限期：这段时间没收到帧也显示「连接中…」，超时才算未连接 */
 const bindGraceUntil = ref(0);
@@ -419,22 +521,45 @@ const bindStateLabel = computed(() => {
 const bindStateHint = computed(() => {
   if (!config.roomUrl) return "在上方输入链接点绑定，或在扩展弹窗点「链接直播间」";
   if (isDirect.value) {
-    if (directState.value === "connected") return `当前绑定：${config.roomUrl}；软件直连抖音弹幕服务器，无需浏览器`;
-    if (directDetail.value) return directDetail.value;
-    return "正在连接抖音弹幕服务器…";
+    if (directState.value === "connected") {
+      return directDetail.value || `当前绑定：${config.roomUrl}；软件直连抖音弹幕服务器，无需浏览器`;
+    }
+    const base = directDetail.value || "正在连接抖音弹幕服务器…";
+    return isLegacyLongRoomUrl.value
+      ? `${base}（当前为 19 位单场号，换场后会失效，建议改填浏览器地址栏短号链接）`
+      : base;
   }
-  if (connected.value) return `当前绑定：${config.roomUrl}`;
+  if (connected.value) {
+    const sessionNote =
+      detectedRoomId.value && !config.roomUrl.includes(detectedRoomId.value)
+        ? `（场次 ${detectedRoomId.value}）`
+        : "";
+    const waitingNote =
+      lastFrameAt.value > 0 && clock.value - lastFrameAt.value < 35000 ? "" : "；页面在线，等待弹幕";
+    return `当前绑定：${config.roomUrl}${sessionNote}${waitingNote}`;
+  }
   if (connecting.value) return "正在等待直播间数据流入，正常几秒内完成";
-  return `当前绑定：${config.roomUrl}；未收到数据，请刷新直播间标签页`;
+  return isLegacyLongRoomUrl.value
+    ? `当前绑定：${config.roomUrl}（19 位单场号换场后会失效，请改绑浏览器地址栏短号链接）`
+    : `当前绑定：${config.roomUrl}；未收到数据，请刷新直播间标签页`;
 });
 const filteredEvents = computed(() =>
   eventFilter.value === "all" ? events.value : events.value.filter((event) => event.type === eventFilter.value),
 );
+/** 直连模式下浏览器扩展是否掉线：抖音不下发礼物给直连通道，扩展不在线时礼物/公屏回复都不可用 */
+const extensionOffline = computed(() => {
+  if (!isDirect.value || directState.value !== "connected") return false;
+  return lastPageAt.value === 0 || clock.value - lastPageAt.value > 30_000;
+});
 const activeRules = computed(() => config.rules.filter((rule) => rule.enabled).length);
 let speechActive = false;
+const subtitleSync = new PendingSubtitleSync((text, tag, translation) => {
+  void pushSubtitle(text, tag, translation);
+});
 /** 统一回复队列的 TTS 播放：按 taskId 回报 started/ended/failed */
 const speechQueue = new SpeechQueue({
-  onItemStart: (taskId, text) => {
+  onItemStart: (taskId, _text) => {
+    subtitleSync.onSpeechStart(taskId);
     void api.ackReplyOutput(taskId, "tts", "started");
     if (!speechActive) {
       speechActive = true;
@@ -442,6 +567,7 @@ const speechQueue = new SpeechQueue({
     }
   },
   onItemEnd: (taskId, ok, error) => {
+    subtitleSync.onSpeechEnd(taskId, ok);
     void api.ackReplyOutput(taskId, "tts", ok ? "ok" : "failed", error);
   },
   onIdle: () => {
@@ -479,18 +605,42 @@ function saveConfig(): void {
 }
 
 async function bindRoom(): Promise<void> {
+  const rawRoom = config.roomUrl.trim();
+  if (/tiktok\.com/i.test(rawRoom)) {
+    selectedPlatform.value = "tiktok";
+    platformRoomInput.value = rawRoom;
+    await connectPlatform();
+    return;
+  }
   const normalized = normalizeRoomUrl(config.roomUrl);
   if (!normalized) {
     ElMessage.error("请输入有效的 https://live.douyin.com/房间号 地址");
     return;
   }
   config.roomUrl = normalized;
+  detectedRoomId.value = "";
+  lastPageAt.value = 0;
+  lastFrameAt.value = 0;
+  pageWsOpen.value = false;
   bindGraceUntil.value = Date.now() + 15000;
   try {
     await api.saveAssistantConfig(config);
     ElMessage.success("已绑定我的直播间；其他房间的事件会被忽略");
   } catch (error) {
     ElMessage.error(String(error));
+  }
+}
+
+async function openBoundRoom(): Promise<void> {
+  const url = normalizeRoomUrl(config.roomUrl) || config.roomUrl.trim();
+  if (!url) {
+    ElMessage.warning("请先填写直播间链接或房间号");
+    return;
+  }
+  try {
+    await api.openExternalUrl(url);
+  } catch (error) {
+    ElMessage.error(`打开直播间失败：${String(error)}`);
   }
 }
 
@@ -502,8 +652,11 @@ async function copyBridge(): Promise<void> {
 function eventText(event: AssistantEvent): string {
   if (event.type === "chat") return event.content || "";
   if (event.type === "gift") return `${event.gift?.name || "礼物"} × ${event.gift?.count || 1}`;
+  if (event.type === "gift_combo") return `${event.combo?.name || "连击礼物"} × ${event.combo?.repeatCount || 1}`;
   if (event.type === "member") return event.member?.actionDescription || "进入直播间";
   if (event.type === "follow") return "关注了主播";
+  if (event.type === "share") return "分享了直播间";
+  if (event.type === "subscribe") return `开通了 ${event.subscribe?.label || "会员/舰长"}`;
   if (event.type === "like") return `点赞 × ${event.like?.count || 1}`;
   if (event.type === "stats") return `在线 ${online.value} · 累计观看 ${cumulative.value}`;
   if (event.type === "control") return event.controlStatus === 0 ? "直播已结束" : "直播状态更新";
@@ -512,46 +665,138 @@ function eventText(event: AssistantEvent): string {
 
 async function processEvent(event: AssistantEvent, tabId: number, simulated = false): Promise<void> {
   currentTabId.value = tabId || currentTabId.value;
+  // Phase 1：高优事件即时前端轨道（<20ms 瞬时预反应、连击音效、充能条与行为引擎，不等后端 AI 排队）
+  if (event.type === "gift" && event.gift) {
+    triggerPreReaction({
+      kind: "gift",
+      giftName: event.gift.name,
+      count: event.gift.count,
+      diamondCount: event.gift.diamondCount,
+      userId: event.user?.id,
+      userName: event.user?.nickname,
+    });
+    dispatchBehaviorEvent({
+      kind: "gift",
+      giftName: event.gift.name,
+      count: event.gift.count,
+      diamondCount: event.gift.diamondCount,
+      eventId: event.id,
+      userName: event.user?.nickname,
+      userId: event.user?.id,
+    });
+    goalBarManager.recordGift(event.gift.count, event.gift.diamondCount, event.user?.nickname ?? "老板");
+    pollBattleManager.recordGift(event.gift.name, event.gift.count, event.gift.diamondCount);
+    vipSpotlightManager.recordGift({
+      userId: event.user?.id,
+      nickname: event.user?.nickname,
+      avatar: event.user?.avatar,
+      giftName: event.gift.name,
+      count: event.gift.count,
+      diamonds: event.gift.diamondCount,
+    });
+    vitalityManager.recordInteraction("gift", Math.max(1, event.gift.count));
+    if (!hasGiftBehavior(event.gift.name)) {
+      void dispatchGiftChoreography(event.gift.name, event.gift.count, event.gift.diamondCount);
+    }
+    scheduleGiftComboFlush();
+  } else if (event.type === "like") {
+    const likeCount = event.like?.count ?? 1;
+    goalBarManager.recordLike(likeCount, event.user?.nickname ?? "观众");
+    vitalityManager.recordInteraction("like", likeCount);
+    dispatchBehaviorEvent({
+      kind: "like",
+      likeCount,
+      eventId: event.id,
+      userName: event.user?.nickname,
+      userId: event.user?.id,
+    });
+  } else if (event.type === "chat" && event.content) {
+    void pushDanmaku(event.user?.nickname ?? "观众", event.content);
+    void emitTauri("avatar-mood-boost", { energy: 0.04, valence: 0.03 });
+    goalBarManager.recordChat(event.user?.nickname ?? "观众");
+    pollBattleManager.recordChat(event.user?.id ?? event.user?.nickname ?? "anon", event.content);
+    vitalityManager.recordInteraction("chat", 1);
+    const queuedDance = danceQueueManager.tryEnqueueFromChat(
+      event.content,
+      event.user?.nickname ?? "观众",
+    );
+    if (queuedDance) {
+      void pushSubtitle(
+        `💃 ${queuedDance.requestedBy} 点舞《${queuedDance.danceName}》已加入舞台队列！`,
+        "ai",
+      );
+    }
+    dispatchBehaviorEvent({
+      kind: "keyword",
+      text: event.content,
+      eventId: event.id,
+      userName: event.user?.nickname,
+      userId: event.user?.id,
+    });
+  } else if (event.type === "member") {
+    const known = event.user?.id
+      ? audienceRows.value.find((row) => row.userId === event.user?.id)
+      : undefined;
+    if (known && known.streak >= 2) {
+      vipSpotlightManager.recordMember({
+        nickname: event.user?.nickname || known.nickname,
+        streak: known.streak,
+        title: known.title,
+      });
+    }
+    dispatchBehaviorEvent({
+      kind: "enter",
+      eventId: event.id,
+      userName: event.user?.nickname,
+      userId: event.user?.id,
+    });
+  } else if (event.type === "follow") {
+    void emitTauri("avatar-mood-boost", { energy: 0.14, valence: 0.16 });
+    vitalityManager.recordInteraction("follow", 1);
+    triggerPreReaction({
+      kind: "follow",
+      userId: event.user?.id,
+      userName: event.user?.nickname,
+    });
+    dispatchBehaviorEvent({
+      kind: "follow",
+      eventId: event.id,
+      userName: event.user?.nickname,
+      userId: event.user?.id,
+    });
+  } else if (event.type === "share") {
+    goalBarManager.recordChat(event.user?.nickname ?? "分享观众");
+    vitalityManager.recordInteraction("follow", 1);
+    void pushSubtitle(`📤 感谢 ${event.user?.nickname ?? "朋友"} 分享直播间！`, "ai");
+  } else if (event.type === "gift_combo" && event.combo) {
+    goalBarManager.recordGift(event.combo.repeatCount, event.combo.diamondValue, event.user?.nickname ?? "老板");
+    vitalityManager.recordInteraction("gift", Math.max(1, event.combo.repeatCount));
+    triggerPreReaction({
+      kind: "gift",
+      giftName: event.combo.name,
+      count: event.combo.repeatCount,
+      diamondCount: event.combo.diamondValue,
+      userId: event.user?.id,
+      userName: event.user?.nickname,
+    });
+  } else if (event.type === "subscribe" && event.subscribe) {
+    goalBarManager.recordGift(1, 200, event.user?.nickname ?? "新舰长");
+    vipSpotlightManager.recordGift({
+      userId: event.user?.id,
+      nickname: event.user?.nickname,
+      avatar: event.user?.avatar,
+      giftName: event.subscribe.label || "会员订阅",
+      count: 1,
+      diamonds: 200,
+    });
+    vitalityManager.recordInteraction("gift", 5);
+    void pluginContext.flameBurst({ preset: "gold", intensity: 1.75, sharpness: 0.9, durationMs: 8000 });
+    void pluginContext.burst("confetti", 3800, 1.4);
+  }
   try {
     const result = await api.processAssistantEvent(event, tabId, simulated);
     tokenUsed.value = result.tokenUsed;
     replied.value += result.records.filter((record) => record.status === "queued").length;
-    // 装扮插件数据源：弹幕进弹幕插件，礼物走礼物互动编排（即时展示，不经回复队列）
-    if (event.type === "chat" && event.content) {
-      void pushDanmaku(event.user?.nickname ?? "观众", event.content);
-      void emitTauri("avatar-mood-boost", { energy: 0.04, valence: 0.03 });
-    }
-    if (event.type === "gift" && event.gift) {
-      // 该礼物已被行为触发器接管时，旧礼物插件让位，避免重复表演
-      if (!hasGiftBehavior(event.gift.name)) {
-        void dispatchGiftChoreography(event.gift.name, event.gift.count, event.gift.diamondCount);
-      }
-    }
-    // 行为插件：真实事件进同一条运行时（礼物/弹幕关键词/进场/关注）
-    if (event.type === "chat" && event.content) {
-      dispatchBehaviorEvent({
-        kind: "keyword",
-        text: event.content,
-        eventId: event.id,
-        userName: event.user?.nickname,
-        userId: event.user?.id,
-      });
-    } else if (event.type === "gift" && event.gift) {
-      dispatchBehaviorEvent({
-        kind: "gift",
-        giftName: event.gift.name,
-        count: event.gift.count,
-        diamondCount: event.gift.diamondCount,
-        eventId: event.id,
-        userName: event.user?.nickname,
-        userId: event.user?.id,
-      });
-    } else if (event.type === "member") {
-      dispatchBehaviorEvent({ kind: "enter", eventId: event.id });
-    } else if (event.type === "follow") {
-      void emitTauri("avatar-mood-boost", { energy: 0.14, valence: 0.16 });
-      dispatchBehaviorEvent({ kind: "follow", eventId: event.id });
-    }
     void refreshAudienceThrottled();
   } catch (error) {
   }
@@ -670,10 +915,6 @@ function exportEvents(): void {
 async function requestSong(mode?: "listen" | "sing"): Promise<void> {
   const localPath = songTestMode.value === "sing" ? songLocalPath.value : "";
   if (!localPath.trim() && !songQuery.value.trim()) return;
-  if (playlistPlaying.value) {
-    playlistPlaying.value = false;
-    void api.stopSongPlaylist().catch(() => undefined);
-  }
   songBusy.value = true;
   try {
     songState.value = await api.requestSong(
@@ -722,12 +963,17 @@ async function togglePlaylistPlayback(): Promise<void> {
   }
 }
 
-async function skipSong(): Promise<void> {
+async function skipSong(expectedId?: string): Promise<void> {
   try {
-    songState.value = await api.skipSong();
+    songState.value = await api.skipSong(expectedId);
+    const current = songState.value.current;
+    const isStaleNoOp = Boolean(
+      expectedId && current && current.songmid !== expectedId && current.id !== expectedId,
+    );
     if (
       singPlaying.value &&
-      (!songState.value.current || songState.value.current.playMode !== "sing")
+      !isStaleNoOp &&
+      (!current || (!singBackgroundMode && current.playMode !== "sing"))
     ) {
       await stopSingPlayback();
     }
@@ -742,11 +988,15 @@ interface SingSongPayload {
   title: string;
   artist: string;
   requestedBy: string;
-  /** true = 仅播原唱（player 模式拉起 QQ 音乐失败时的回退） */
+  /** listen / sing，未传时默认按是否 raw 判断 */
+  playMode?: string;
+  /** true = 仅播原唱（player 模式拉起 QQ 音乐失败时的回退或应用内背景音乐） */
   raw?: boolean;
   reason?: string;
   /** 本地音源路径；时长由音频自然结束驱动 */
   localPath?: string;
+  highlightStartMs?: number;
+  highlightDurationMs?: number;
 }
 const singPlaying = ref(false);
 const singPreparing = ref(false);
@@ -755,17 +1005,25 @@ let singAudio: HTMLAudioElement | null = null;
 let singAudioCtx: AudioContext | null = null;
 let singSourceNode: MediaElementAudioSourceNode | null = null;
 let singAnalyser: AnalyserNode | null = null;
+let singGainNode: GainNode | null = null;
+let singBgmVolumeUnsub: (() => void) | null = null;
+let singBackgroundMode = false;
 let singRaf = 0;
+let singHighlightTimer = 0;
 let singSpectrum: Uint8Array<ArrayBuffer> | null = null;
 let singGeneration = 0;
 let singAbort: (() => void) | null = null;
 
 async function stopSingPlayback(): Promise<void> {
   singGeneration += 1;
+  window.clearTimeout(singHighlightTimer);
+  singHighlightTimer = 0;
   window.cancelAnimationFrame(singRaf);
   singRaf = 0;
   singAbort?.();
   singAbort = null;
+  singBgmVolumeUnsub?.();
+  singBgmVolumeUnsub = null;
   if (singAudio) {
     singAudio.onended = null;
     singAudio.onerror = null;
@@ -775,23 +1033,31 @@ async function stopSingPlayback(): Promise<void> {
   try {
     singSourceNode?.disconnect();
     singAnalyser?.disconnect();
+    singGainNode?.disconnect();
   } catch {
     // 已断开的节点重复 disconnect 会抛错，忽略
   }
   singSourceNode = null;
   singAnalyser = null;
+  singGainNode = null;
   singPreparing.value = false;
+  const wasBackground = singBackgroundMode;
+  singBackgroundMode = false;
+  audioBeatEngine.setInAppSongActive(false);
   if (singPlaying.value) {
     singPlaying.value = false;
     singStatus.value = "";
-    void emitTauri("avatar-sing-mouth", 0);
-    speechQueue.setPaused(false);
-    // 演唱结束：解除后端输出阻塞，回复队列恢复调度
-    void api.setInteractionOutputBlocked(false, "singing");
+    if (!wasBackground) {
+      void emitTauri("avatar-sing-mouth", 0);
+      speechQueue.setPaused(false);
+      // 演唱结束：解除后端输出阻塞，回复队列恢复调度
+      void api.setInteractionOutputBlocked(false, "singing");
+    }
+    audioBeatEngine.clearBeat();
   }
 }
 
-/** 每帧从频谱低频段取人声能量发口型事件给皮套窗口 */
+/** 每帧从频谱低频段取音频能量（唱歌驱动口型 + 律动引擎；点歌台背景音乐只驱动律动） */
 function pumpSingMouth(generation: number): void {
   if (generation !== singGeneration || !singAnalyser) return;
   singRaf = window.requestAnimationFrame(() => pumpSingMouth(generation));
@@ -799,6 +1065,10 @@ function pumpSingMouth(generation: number): void {
     singSpectrum = new Uint8Array(singAnalyser.frequencyBinCount);
   }
   singAnalyser.getByteFrequencyData(singSpectrum);
+  if (singAudioCtx) {
+    audioBeatEngine.sampleAnalyser(singAnalyser, singAudioCtx.sampleRate, performance.now());
+  }
+  if (singBackgroundMode) return;
   const end = Math.max(8, Math.floor(singSpectrum.length * 0.25));
   let sum = 0;
   for (let index = 2; index < end; index += 1) sum += singSpectrum[index];
@@ -809,12 +1079,17 @@ function pumpSingMouth(generation: number): void {
 async function playSingSong(payload: SingSongPayload): Promise<void> {
   await stopSingPlayback();
   const generation = singGeneration;
+  const isBackgroundListen = Boolean(payload.raw || payload.playMode === "listen");
+  singBackgroundMode = isBackgroundListen;
   singPlaying.value = true;
   singPreparing.value = true;
-  singStatus.value = "准备演唱音频…";
-  speechQueue.setPaused(true);
-  // 演唱期间阻塞统一队列的 TTS/表演输出（新任务保持 Ready，不进入 Speaking）
-  void api.setInteractionOutputBlocked(true, "singing");
+  singStatus.value = isBackgroundListen ? "准备点歌台背景音乐…" : "准备演唱音频…";
+  audioBeatEngine.setInAppSongActive(true, payload.title);
+  if (!isBackgroundListen) {
+    speechQueue.setPaused(true);
+    // 演唱期间阻塞统一队列的 TTS/表演输出（新任务保持 Ready，不进入 Speaking）
+    void api.setInteractionOutputBlocked(true, "singing");
+  }
   try {
     const prepared = await api.prepareSingAudio(payload.songmid, payload.raw);
     if (generation !== singGeneration) return;
@@ -827,32 +1102,68 @@ async function playSingSong(payload: SingSongPayload): Promise<void> {
     singAnalyser = singAudioCtx.createAnalyser();
     singAnalyser.fftSize = 512;
     singAnalyser.smoothingTimeConstant = 0.55;
+    singGainNode = singAudioCtx.createGain();
+    singGainNode.gain.value = isBackgroundListen ? audioBeatEngine.getBgmState().volume : 1;
+    if (isBackgroundListen) {
+      singBgmVolumeUnsub = audioBeatEngine.onBgmState((st) => {
+        if (singGainNode) singGainNode.gain.value = st.volume;
+      });
+    }
     singSourceNode.connect(singAnalyser);
-    singAnalyser.connect(singAudioCtx.destination);
+    singAnalyser.connect(singGainNode);
+    singGainNode.connect(singAudioCtx.destination);
     singPreparing.value = false;
     singStatus.value = prepared.converted
       ? "AI 音色演唱中"
-      : payload.raw
-        ? "原唱播放中（未检测到 QQ 音乐客户端，软件内播放）"
+      : isBackgroundListen
+        ? "点歌台背景音乐播放中"
         : "原唱播放中（未配置演唱引擎）";
+    let endedNaturally = false;
     const done = new Promise<void>((resolve, reject) => {
       singAbort = () => resolve();
-      audio.onended = () => resolve();
+      audio.onended = () => {
+        endedNaturally = true;
+        resolve();
+      };
       audio.onerror = () => reject(new Error("音频加载或解码失败"));
     });
+    if ((payload.highlightStartMs ?? 0) > 0) {
+      audio.addEventListener(
+        "loadedmetadata",
+        () => {
+          const targetSec = (payload.highlightStartMs ?? 0) / 1000;
+          if (Number.isFinite(audio.duration) && targetSec < audio.duration - 2) {
+            audio.currentTime = targetSec;
+          }
+        },
+        { once: true },
+      );
+    }
+    if ((payload.highlightDurationMs ?? 0) >= 8000) {
+      singHighlightTimer = window.setTimeout(() => {
+        if (generation === singGeneration) {
+          endedNaturally = true;
+          singAbort?.();
+        }
+      }, payload.highlightDurationMs);
+    }
     pumpSingMouth(generation);
     await audio.play();
     void api.markSongStarted().catch(() => undefined);
     await done;
-    // 本地音源没有可靠的歌词/元数据时长，自然播完后由前端推进队列。
-    if (payload.localPath && generation === singGeneration) void skipSong();
+    // 当前歌曲自然播完后立即推进队列或切回原有歌单；
+    // 带上刚播完的歌曲标识：若后端 tick 已先行切歌，本次切歌自动作废，避免连跳两首
+    if (endedNaturally && generation === singGeneration) {
+      await stopSingPlayback();
+      await skipSong(payload.songmid);
+    }
   } catch (error) {
     if (generation === singGeneration) {
       const detail = String(error);
       singStatus.value = "演唱音频准备失败";
       ElMessage.error(`无法演唱《${payload.title}》：${detail}`);
       // 提示真实原因后再切下一首，避免队列卡死或按钮看似无效。
-      void skipSong();
+      void skipSong(payload.songmid);
     }
   } finally {
     if (generation === singGeneration) await stopSingPlayback();
@@ -953,13 +1264,31 @@ onMounted(async () => {
     /* 忽略 */
   }
   try {
-    const [saved, bridgeInfo, savedSongs] = await Promise.all([
+    const [saved, bridgeInfo, savedSongs, danmakuStatus, remotePlatformStatus] = await Promise.all([
       api.getAssistantConfig(),
       api.getBridgeInfo(),
       api.songSnapshot(),
+      api.getDanmakuStatus().catch(() => null),
+      api.getPlatformStatus().catch(() => null),
     ]);
     bridge.value = bridgeInfo;
     songState.value = savedSongs;
+    if (remotePlatformStatus) {
+      platformStatus.value = remotePlatformStatus;
+      if (remotePlatformStatus.state !== "disconnected") {
+        selectedPlatform.value = remotePlatformStatus.platform;
+      }
+    }
+    if (danmakuStatus) {
+      if (
+        danmakuStatus.state === "connecting" ||
+        danmakuStatus.state === "connected" ||
+        danmakuStatus.state === "disconnected"
+      ) {
+        directState.value = danmakuStatus.state;
+      }
+      directDetail.value = danmakuStatus.detail || "";
+    }
     void loadAudience();
     Object.assign(config, createDefaultAssistantConfig(), saved as AssistantConfig);
     ready.value = true;
@@ -971,6 +1300,8 @@ onMounted(async () => {
       pageTitle.value = event.payload.title;
       pageHasInput.value = event.payload.hasInput;
       currentTabId.value = event.payload.tabId;
+      lastPageAt.value = Date.now();
+      pageWsOpen.value = Boolean(event.payload.wsOpen);
     });
     unlistenResult = await listen<ReplyResult>("assistant-reply-result", (event) => {
     });
@@ -978,17 +1309,36 @@ onMounted(async () => {
     unlistenTts = await listen<{ taskId: string; text: string; voice?: string }>("assistant-tts", (event) => {
       speechQueue.enqueue({ taskId: event.payload.taskId, text: event.payload.text, voice: event.payload.voice || undefined });
     });
-    // 字幕：正文进字幕插件，收到即回执（ack 表示展示链路已接收）
-    unlistenSubtitle = await listen<{ taskId: string; text: string; source: string }>(
-      "assistant-subtitle",
+    // 字幕：收到即回执（ack 表示展示链路已接收）；若同任务正在合成 TTS，则暂存到真实开播瞬间再推屏，保证音画字幕严格同步
+    unlistenSubtitle = await listen<{
+      taskId: string;
+      text: string;
+      translation?: string | null;
+      source: string;
+      waitForTts?: boolean;
+    }>("assistant-subtitle", (event) => {
+      const tag = ["chat", "gift", "member", "follow", "like", "level_up", "warmup"].includes(
+        event.payload.source,
+      )
+        ? "ai"
+        : "tts";
+      subtitleSync.onSubtitle({
+        taskId: event.payload.taskId,
+        text: event.payload.text,
+        tag,
+        translation: event.payload.translation ?? undefined,
+        waitForTts: event.payload.waitForTts,
+      });
+      void api.ackReplyOutput(event.payload.taskId, "subtitle", "ok");
+    });
+    unlistenMinigameWin = await listen<{ nickname: string; answer: string; points: number }>(
+      "minigame-win",
       (event) => {
-        const tag = ["chat", "gift", "member", "follow", "like", "level_up", "warmup"].includes(
-          event.payload.source,
-        )
-          ? "ai"
-          : "tts";
-        void pushSubtitle(event.payload.text, tag);
-        void api.ackReplyOutput(event.payload.taskId, "subtitle", "ok");
+        void pluginContext.playSfx("cheer", { volume: 0.85 });
+        void pluginContext.burst("confetti", 3200, 1.3);
+        if (event.payload?.nickname) {
+          void pushSubtitle(`🎉 ${event.payload.nickname} 猜中【${event.payload.answer}】+${event.payload.points} 积分！`, "ai");
+        }
       },
     );
     // Live2D 表演：只消费队列分发事件（回执 started/ended/skipped 由 link.ts 按 taskId 发出）
@@ -1001,20 +1351,32 @@ onMounted(async () => {
     // 停止当前输出：停 TTS 播放（未播条目按失败回执，队列继续后续任务）
     unlistenOutputStop = await listen("assistant-output-stop", () => {
       speechQueue.stop();
+      subtitleSync.clearAll();
+    });
+    // 视频替身热舞期间暂停 TTS 队列，避免热舞伴奏与 AI 说话声音冲突；舞毕自动恢复
+    unlistenDancePlaySpeech = await listen("avatar-dance-play", () => {
+      speechQueue.setPaused(true);
+    });
+    unlistenDanceEndSpeech = await listen("avatar-dance-ended", () => {
+      if (!(singPlaying.value && !singBackgroundMode)) speechQueue.setPaused(false);
+    });
+    unlistenDanceStopSpeech = await listen("avatar-dance-stop", () => {
+      if (!(singPlaying.value && !singBackgroundMode)) speechQueue.setPaused(false);
     });
     unlistenRoom = await listen<{ roomId: string }>("assistant-room-detected", (event) => {
       const roomId = event.payload?.roomId;
-      if (!roomId || config.danmakuSource === "direct") return;
-      // 绑定的是短号/链接：桥接已从弹幕帧里识别出真实房间号，自动切换并持久化
-      config.roomUrl = `https://live.douyin.com/${roomId}`;
+      if (!roomId) return;
+      // 保留用户绑定的固定短号，仅记录当前场次真实房间号，避免下次重开播失效
+      detectedRoomId.value = roomId;
       bindGraceUntil.value = Date.now() + 15000;
-      ElMessage.success(`已自动识别真实房间号并更新绑定：${roomId}`);
+      ElMessage.success(`已自动匹配当前场次房间号：${roomId}`);
     });
-    unlistenBound = await listen<{ roomUrl: string }>("assistant-room-bound", (event) => {
+    unlistenBound = await listen<{ roomUrl: string; roomId?: string }>("assistant-room-bound", (event) => {
       const roomUrl = event.payload?.roomUrl;
       if (!roomUrl) return;
-      // 扩展「链接直播间」：桥接已更新绑定并持久化，这里只同步绑定框（deep watch 会再次保存，值一致）
+      // 扩展「链接直播间」：桥接已更新绑定并持久化，这里同步绑定框（保留短号，仅记录场次号）
       config.roomUrl = roomUrl;
+      detectedRoomId.value = event.payload?.roomId || "";
       bindGraceUntil.value = Date.now() + 15000;
       ElMessage.success(`已从扩展链接直播间：${roomUrl}`);
     });
@@ -1031,8 +1393,14 @@ onMounted(async () => {
     unlistenSing = await listen<SingSongPayload>("assistant-sing-song", (event) => {
       void playSingSong(event.payload);
     });
-    clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 5000);
-    warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 5000);
+    unlistenSongUpdated = await listen<SongSnapshot>("assistant-song-updated", (event) => {
+      if (event.payload) {
+        songState.value = event.payload;
+        void pluginContext.playSfx("ding", { volume: 0.45 });
+      }
+    });
+    clockTimer = window.setInterval(() => { clock.value = Date.now(); }, 2000);
+    warmupTimer = window.setInterval(() => { void runAssistantTick(); }, 1000);
     void loadNewsSnapshot();
     api.getSettings().then((appSettings) => { ttsProvider.value = appSettings.ttsProvider; }).catch(() => undefined);
     window.addEventListener("app-settings-changed", onAppSettingsChanged);
@@ -1047,10 +1415,12 @@ onBeforeUnmount(() => {
   registerConfigFlusher(null);
   window.removeEventListener("app-settings-changed", onAppSettingsChanged);
   clearTimeout(saveTimer);
+  window.clearTimeout(giftFlushTimer);
   window.clearTimeout(audienceSearchTimer);
   clearInterval(clockTimer);
   clearInterval(warmupTimer);
   speechQueue.stop();
+  subtitleSync.clearAll();
   void stopSingPlayback();
   unlistenFrame?.();
   unlistenPage?.();
@@ -1062,8 +1432,13 @@ onBeforeUnmount(() => {
   unlistenRoom?.();
   unlistenBound?.();
   unlistenSing?.();
+  unlistenSongUpdated?.();
   unlistenDanmaku?.();
   unlistenNews?.();
+  unlistenMinigameWin?.();
+  unlistenDancePlaySpeech?.();
+  unlistenDanceEndSpeech?.();
+  unlistenDanceStopSpeech?.();
 });
 </script>
 
@@ -1080,8 +1455,8 @@ onBeforeUnmount(() => {
           <div v-else class="assistant-empty"><strong>还没有直播事件</strong><p>完成右侧连接步骤，或使用演练按钮验证场景</p></div>
         </section>
         <aside class="assistant-side">
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">弹幕获取方式</label><el-radio-group v-model="config.danmakuSource"><el-radio-button value="direct">直连模式（推荐）</el-radio-button><el-radio-button value="extension">浏览器插件</el-radio-button></el-radio-group><p class="field-help">直连模式：软件直接连接抖音弹幕服务器，延迟约 1 秒，无需打开浏览器；浏览器插件模式作为备用（如直连被风控时切换）。</p></div><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: isDirect ? directState === 'connected' : connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><template v-if="isDirect"><p class="field-help">直连模式读取弹幕无需浏览器；但抖音不会把礼物消息下发给直连通道，<strong>礼物答谢与礼物表情需要在浏览器打开直播间并加载扩展</strong>（公屏发送也走扩展）。</p></template><template v-else><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol></template><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框（公屏回复需要浏览器里打开直播间）" }}</div></div></section>
-          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">安全演练</h2><p class="panel-subtitle">走真实场景、限流和 TTS，不真实发送</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">请保持演练模式开启。关闭演练后，模拟事件仍禁止公屏发送。</p></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">连接我的直播间</h2><p class="panel-subtitle">主播模式隔离，避免误操作其他房间</p></div></div><div class="panel-body"><div class="form-block"><label class="form-label">直播平台（多平台统一适配）</label><el-radio-group v-model="selectedPlatform" size="small"><el-radio-button value="douyin">抖音</el-radio-button><el-radio-button value="tiktok">TikTok</el-radio-button><el-radio-button value="bilibili">B站</el-radio-button><el-radio-button value="xiaohongshu">小红书</el-radio-button></el-radio-group></div><template v-if="selectedPlatform !== 'douyin'"><label class="form-label">{{ selectedPlatform === 'tiktok' ? 'TikTok @主播或直播间链接' : selectedPlatform === 'bilibili' ? 'B站房间号 / live.bilibili.com 链接' : '小红书直播链接 / ID' }}</label><div class="room-input"><el-input v-model="platformRoomInput" placeholder="输入对应平台房间号或 URL" /><el-button type="primary" @click="connectPlatform">连接</el-button><el-button v-if="platformStatus.state !== 'disconnected'" @click="disconnectPlatform">断开</el-button></div><p class="field-help">{{ platformStatus.detail || '切换至该平台后，可直连 B站 WS 或通过扩展同步 TikTok / 小红书事件。' }}</p></template><template v-else><div class="form-block"><label class="form-label">弹幕获取方式</label><el-radio-group v-model="config.danmakuSource"><el-radio-button value="direct">直连模式（推荐）</el-radio-button><el-radio-button value="extension">浏览器插件</el-radio-button></el-radio-group><p class="field-help">直连模式：无需登录或打开浏览器即可实时接收弹幕/礼物/进场/点赞/关注与在线人数，未开播时自动等待；如需公屏自动回复或使用浏览器账号会话，请同时在浏览器打开直播间并启用扩展。</p></div><label class="form-label">我的直播间链接或房间号</label><div class="room-input"><el-input v-model="config.roomUrl" placeholder="直播间地址或房间号，短号也可以" /><el-button type="primary" @click="bindRoom">绑定</el-button><el-button plain :disabled="!config.roomUrl.trim()" @click="openBoundRoom">打开直播间</el-button></div><div class="bind-status" :class="{ bound: !!config.roomUrl, online: isDirect ? directState === 'connected' : connected, connecting }"><span class="bind-dot" /><div class="bind-status-text"><strong>{{ bindStateLabel }}</strong><small>{{ bindStateHint }}</small></div></div><template v-if="isDirect"><p v-if="extensionOffline" class="field-help extension-offline-warning">💡 当前未检测到浏览器扩展在线：直连模式仍会正常接收弹幕与礼物并语音/舞台响应，仅「公屏自动发弹幕」需在浏览器打开直播间并加载扩展。</p><div class="bridge-info"><span>扩展备用配对</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div></template><template v-else><div class="bridge-info"><span>扩展桥接</span><code>{{ bridge.address }}</code><el-button size="small" @click="copyBridge">复制地址与令牌</el-button></div><ol class="setup-steps"><li>在 Chrome/Edge 加载项目根目录的 <code>extension</code></li><li>点击扩展图标，粘贴地址和令牌并保存</li><li>登录主播账号，打开绑定的直播间并刷新</li></ol></template><div class="page-input-status" :class="{ ok: pageHasInput }">{{ pageHasInput ? "已检测到评论输入框，可执行页面发送" : "尚未检测到评论输入框（公屏回复需要浏览器里打开直播间）" }}</div></template></div></section>
+          <section class="panel"><div class="panel-header"><div><h2 class="panel-title">快速模拟</h2><p class="panel-subtitle">仅用于本机场景、限流和 TTS 联调，禁止发送真实公屏</p></div></div><div class="panel-body"><div class="simulation-buttons"><el-button @click="simulate('chat')">模拟弹幕</el-button><el-button @click="simulate('gift')">模拟礼物</el-button><el-button @click="simulate('member')">模拟进场</el-button></div><p class="field-help">模拟事件永远不会发送到真实直播间公屏；完整互动连击测试推荐使用 Mock 服务。</p></div></section>
         </aside>
       </div>
     </template>
@@ -1103,6 +1478,19 @@ onBeforeUnmount(() => {
           <div class="switch-bar-item">
             <span class="switch-bar-label">公屏输出</span>
             <el-switch v-model="config.aiPublicScreenEnabled" :disabled="!config.interactionEnabled" />
+          </div>
+          <el-divider direction="vertical" class="switch-divider" />
+          <div class="switch-bar-item">
+            <span class="switch-bar-label">多语回复</span>
+            <el-switch v-model="config.multilingualAutoReply" :disabled="!config.interactionEnabled" />
+          </div>
+          <div class="switch-bar-item">
+            <span class="switch-bar-label">双语字幕</span>
+            <el-switch v-model="config.bilingualSubtitle" :disabled="!config.interactionEnabled" />
+          </div>
+          <div class="switch-bar-item">
+            <span class="switch-bar-label">暖场游戏</span>
+            <el-switch v-model="config.warmupAutoMinigame" :disabled="!config.interactionEnabled" />
           </div>
         </div>
 
@@ -1185,11 +1573,13 @@ onBeforeUnmount(() => {
         <section class="panel song-settings"><div class="panel-body"><h3 class="song-group-title">基础设置</h3><div class="settings-form">
           <label><span class="song-field-name">每首最少播放</span><span class="song-inline"><el-input-number v-model="config.songMinPlaySec" :min="10" :max="300" /><span class="song-unit">秒</span></span></label>
           <label><span class="song-field-name">完整播放</span><el-switch v-model="config.songFullPlay" /></label>
+          <label><span class="song-field-name">曲源引擎</span><el-select v-model="config.musicProviderMode" size="small" style="width: 132px"><el-option value="qq" label="QQ 音乐(国内)" /><el-option value="local_safe" label="本地安全库(DMCA-Free)" /></el-select></label>
+          <label><span class="song-field-name">副歌快唱(15-30s)</span><el-switch v-model="config.chorusHighlightEnabled" /></label>
         </div><div class="settings-form">
           <label><span class="song-field-name">点歌关键词</span><el-input v-model="config.songListenKeywords" placeholder="点歌,来一首" /></label>
           <label><span class="song-field-name">点唱关键词</span><el-input v-model="config.songSingKeywords" placeholder="唱一首,唱一下" /></label>
         </div><h3 class="song-group-title">QQ 音乐歌单</h3><div class="room-input song-playlist-row"><el-input v-model="config.songPlaylistId" placeholder="歌单分享链接或歌单 id" /><el-button :loading="playlistBusy" @click="loadPlaylist">读取歌单</el-button><el-button class="song-playlist-play" :type="playlistPlaying ? 'warning' : 'primary'" @click="togglePlaylistPlayback">{{ playlistPlaying ? "❚❚" : "▶" }}</el-button></div><h3 class="song-group-title">测试歌曲</h3><div class="room-input song-test-row"><el-radio-group v-model="songTestMode" size="small"><el-radio-button value="listen">测试点歌</el-radio-button><el-radio-button value="sing">测试唱歌</el-radio-button></el-radio-group><el-input v-model="songQuery" placeholder="歌名 / 歌手 歌名" /><el-button type="primary" :loading="songBusy" @click="requestSong(songTestMode)">开始测试</el-button></div><div v-if="songTestMode === 'sing'" class="song-local-row"><el-button size="small" @click="pickLocalSingDir">选择本地音源目录</el-button><span v-if="songLocalDirName" class="song-local-name" :title="songLocalDir">{{ songLocalDirName }}<template v-if="songLocalFiles.length">（{{ songLocalFiles.length }} 首）</template></span><span v-else class="song-local-hint">未选择时使用 QQ 音乐音源</span><el-button v-if="songLocalDir" text size="small" @click="refreshLocalSingFiles">刷新</el-button><el-button v-if="songLocalDir" text size="small" type="danger" @click="clearLocalSingDir">清除</el-button></div><div v-if="songTestMode === 'sing' && songLocalFiles.length" class="song-local-files"><button v-for="item in songLocalFiles" :key="item.path" type="button" class="song-local-chip" :class="{ active: item.path === songLocalPath }" :title="item.path" @click="selectLocalFile(item.path)">{{ item.name }}<span v-if="item.converted" class="chip-done" title="已有 AI 成品，将直接播放">✓</span></button></div></div></section>
-        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
+        <section class="panel"><div class="panel-header"><div><h2 class="panel-title">正在播放与队列</h2><p class="panel-subtitle">{{ songState.queue.length }} 首等待 · 已播放 {{ Math.floor(songState.elapsedMs / 1000) }} 秒<span v-if="singPlaying"> · {{ singPreparing ? "准备演唱音频…" : singStatus }}</span></p></div><el-button :disabled="!songState.current" @click="skipSong(songState.current?.songmid)">下一首</el-button></div><div class="panel-body"><div v-if="songState.current" class="song-now"><img v-if="songState.current.cover" :src="songState.current.cover" alt="专辑封面" /><div><strong>{{ songState.current.title }}</strong><p>{{ songState.current.artist }}</p><span>点歌人：{{ songState.current.requestedBy || "主播测试" }}</span></div></div><div v-else class="assistant-empty compact">暂无正在播放的歌曲</div><div class="song-queue"><div v-for="(song,index) in songState.queue" :key="`${song.id}-${index}`"><span>{{ index + 1 }}</span><strong>{{ song.title }} · {{ song.artist }}</strong><small>{{ song.requestedBy }}</small></div></div></div></section>
       </div>
     </Teleport>
 

@@ -25,6 +25,7 @@ import {
   splitAllowedActions,
   syncAiAllowWithOptions,
 } from "../src/avatar/acting/allowlist.ts";
+import { computeGazeTarget, normalizeGazeFollowConfig } from "../src/avatar/plugins/gazeFollow.ts";
 
 const EMOTIONS = [
   "neutral",
@@ -457,4 +458,162 @@ test("resolveInitialAiAllow / syncAiAllowWithOptions / splitAllowedActions 四�
     gestures: ["nod"],
   });
   assert.deepEqual(synced.dances, ["幽灵舞", "KDA八秒"]);
+});
+
+test("earL/earR 自动绑定多节兽耳链，情绪与动作能同步驱动主副耳节", () => {
+  const realNow = performance.now;
+  let now = 20_000;
+  performance.now = () => now;
+  try {
+    const ids = ["LEar1", "LEar2", "LEar3", "REar1", "REar2", "REar3", "ParamAngleY"];
+    const values = new Map(ids.map((id) => [id, 0]));
+    const model = {
+      model: {
+        getModel: () => ({
+          parameters: {
+            ids,
+            count: ids.length,
+            minimumValues: ids.map(() => -30),
+            maximumValues: ids.map(() => 30),
+            defaultValues: ids.map(() => 0),
+          },
+        }),
+      },
+      getParameterValue: (id) => values.get(id) ?? 0,
+      setParameterRaw: (id, v) => {
+        values.set(id, v);
+      },
+    };
+    const profile = buildActingProfile("whale", model);
+    assert.equal(profile.bindings.earL?.parameterId, "LEar1");
+    assert.equal(profile.bindings.earL?.extraBindings?.length, 2);
+    assert.equal(profile.bindings.earR?.parameterId, "REar1");
+    assert.equal(profile.bindings.earR?.extraBindings?.length, 2);
+
+    const settings = defaultSettings();
+    settings.idleLifeEnabled = false;
+    const controller = new AvatarActingController(settings);
+    controller.rebuildProfile("whale", model);
+    controller.applyPlan(`demo-${now}`, { gaze: "audience", gesture: "tiltLeft", beats: [] }, "happy", 1);
+    for (let step = 0; step < 8; step += 1) {
+      now += 33;
+      controller.update({ nowMs: now, speech: "idle" });
+    }
+    assert.ok(Math.abs(values.get("LEar1") ?? 0) > 1, "LEar1 应被驱动");
+    assert.ok(Math.abs(values.get("LEar2") ?? 0) > 1, "LEar2 联动链应被驱动");
+    assert.ok(Math.abs(values.get("LEar3") ?? 0) > 1, "LEar3 联动链应被驱动");
+    assert.ok(Math.abs(values.get("REar1") ?? 0) > 1, "REar1 应被驱动");
+  } finally {
+    performance.now = realNow;
+  }
+});
+
+test("眼神跟随输入即使在 AI 拟人总开关关闭时也能驱动视线与头耳微随动", () => {
+  const ids = ["ParamEyeBallX", "ParamEyeBallY", "ParamAngleX", "ParamAngleY", "LEar1", "REar1"];
+  const values = new Map(ids.map((id) => [id, 0]));
+  const model = {
+    model: {
+      getModel: () => ({
+        parameters: {
+          ids,
+          count: ids.length,
+          minimumValues: ids.map((id) => (id.startsWith("ParamEye") ? -1 : -30)),
+          maximumValues: ids.map((id) => (id.startsWith("ParamEye") ? 1 : 30)),
+          defaultValues: ids.map(() => 0),
+        },
+      }),
+    },
+    getParameterValue: (id) => values.get(id) ?? 0,
+    setParameterRaw: (id, v) => {
+      values.set(id, v);
+    },
+  };
+  const settings = defaultSettings();
+  settings.enabled = false;
+  settings.idleLifeEnabled = false;
+  const controller = new AvatarActingController(settings);
+  controller.rebuildProfile("whale", model);
+  for (let ms = 0; ms <= 300; ms += 33) {
+    controller.update({
+      nowMs: 1000 + ms,
+      speech: "idle",
+      gazeFollow: { x: 0.8, y: 0.5, eyeStrength: 1, headStrength: 0.5, earStrength: 0.5 },
+    });
+  }
+  assert.ok((values.get("ParamEyeBallX") ?? 0) > 0.4, `EyeBallX 应向右随动: ${values.get("ParamEyeBallX")}`);
+  assert.ok((values.get("ParamEyeBallY") ?? 0) > 0.25, `EyeBallY 应向上随动: ${values.get("ParamEyeBallY")}`);
+  assert.ok((values.get("ParamAngleX") ?? 0) > 2, `头部应随动偏转: ${values.get("ParamAngleX")}`);
+  assert.ok(Math.abs(values.get("REar1") ?? 0) > 0.5, `耳朵应随动: ${values.get("REar1")}`);
+});
+
+test("待机层启用 ears/brows/mouthForm 时会产生丰富的非零微表情与自发小动作", () => {
+  const idle = new IdleLayer(11);
+  let maxEar = 0;
+  let maxBrow = 0;
+  let maxMouth = 0;
+  for (let ms = 0; ms <= 20_000; ms += 100) {
+    const out = idle.sample(ms, {
+      blink: true,
+      gaze: true,
+      breath: true,
+      head: true,
+      body: true,
+      brows: true,
+      mouthForm: true,
+      ears: true,
+    });
+    maxEar = Math.max(maxEar, Math.abs(out.earL ?? 0), Math.abs(out.earR ?? 0));
+    maxBrow = Math.max(maxBrow, Math.abs(out.browY_L ?? 0));
+    maxMouth = Math.max(maxMouth, Math.abs(out.mouthForm ?? 0));
+  }
+  assert.ok(maxEar > 0.25, `待机耳朵浮动过小: ${maxEar}`);
+  assert.ok(maxBrow > 0.1, `待机眉毛微动过小: ${maxBrow}`);
+  assert.ok(maxMouth > 0.1, `待机微微笑意过小: ${maxMouth}`);
+});
+
+test("眼神跟随插件工具函数正确翻转 Y 轴、支持镜像并归一化配置", () => {
+  const upRight = computeGazeTarget(400, 100, 200, 200, 200, false);
+  assert.ok(upRight.x > 0.5 && upRight.y > 0.5, `右上光标应产生正 X 正 Y: ${JSON.stringify(upRight)}`);
+  const mirrored = computeGazeTarget(400, 100, 200, 200, 200, true);
+  assert.ok(mirrored.x < -0.5 && mirrored.y > 0.5);
+  const cfg = normalizeGazeFollowConfig({ mode: "window", eyeStrength: 9, headStrength: -1, invertX: true });
+  assert.equal(cfg.mode, "window");
+  assert.equal(cfg.eyeStrength, 1.5);
+  assert.equal(cfg.headStrength, 0);
+  assert.equal(cfg.invertX, true);
+});
+
+test("SaccadeGazeState 待机视线以直视前方镜头为主，偶尔短暂向左右轻瞥并快速回正", () => {
+  const gaze = new SaccadeGazeState();
+  const points = [];
+  for (let ms = 0; ms <= 30_000; ms += 100) {
+    points.push({ ms, ...gaze.sample(ms, 5) });
+  }
+  const centeredCount = points.filter(
+    (p) => Math.abs(p.gazeX) <= 0.08 && Math.abs(p.gazeY) <= 0.08,
+  ).length;
+  const centerRatio = centeredCount / points.length;
+  assert.ok(centerRatio >= 0.7, `直视镜头占比应 >= 70%，实际 ${(centerRatio * 100).toFixed(1)}%`);
+
+  const xs = points.map((p) => p.gazeX);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const maxAbsX = Math.max(...xs.map((x) => Math.abs(x)));
+  assert.ok(maxX - minX > 0.15, `待机扫视应包含左右轻瞥，实际跨度 ${(maxX - minX).toFixed(3)}`);
+  assert.ok(maxAbsX >= 0.14, `轻瞥幅度不足，实际 maxAbsX=${maxAbsX.toFixed(3)}`);
+
+  let offCenterRun = 0;
+  let maxOffCenterMs = 0;
+  for (const p of points) {
+    if (Math.abs(p.gazeX) > 0.1) {
+      offCenterRun += 100;
+      maxOffCenterMs = Math.max(maxOffCenterMs, offCenterRun);
+    } else {
+      offCenterRun = 0;
+    }
+  }
+  assert.ok(
+    maxOffCenterMs <= 2000,
+    `单次偏离镜头时长应 <= 2000ms，实际 ${maxOffCenterMs}ms`,
+  );
 });

@@ -2,7 +2,7 @@ import type { VRM } from "@pixiv/three-vrm";
 import type { Object3D, PerspectiveCamera } from "three";
 
 import { SessionMood } from "../../acting/mood";
-import type { ActingCueKind, ActingPlan, ActingSettings } from "../../acting/types";
+import type { ActingCueKind, ActingImpulseInput, ActingPlan, ActingSettings } from "../../acting/types";
 
 export type VrmEmotionKey = "happy" | "angry" | "sad" | "relaxed" | "surprised";
 export type VrmVisemeKey = "aa" | "ih" | "ou" | "ee" | "oh";
@@ -118,6 +118,9 @@ export class Live3DActingBridge {
   private emotionUntilMs = 0;
   private activeCue: { kind: ActingCueKind; untilMs: number } | null = null;
   private activePlan: ActingPlan | null = null;
+  private activeImpulse: { angleX: number; angleY: number; bodyX: number; startedAt: number; durationMs: number } | null = null;
+  private beatLevel = 0;
+  private sleepyFactor = 0;
 
   private mouthOpenTarget = 0;
   private mouthFormTarget = 0;
@@ -181,12 +184,34 @@ export class Live3DActingBridge {
     this.mood.boost(energyDelta, valenceDelta, nowMs);
   }
 
+  applyImpulse(impulse: ActingImpulseInput, nowMs = performance.now()): void {
+    const clampAxis = (v: number | undefined) => Math.max(-1, Math.min(1, Number.isFinite(v) ? Number(v) : 0));
+    this.activeImpulse = {
+      angleX: clampAxis(impulse.angleX),
+      angleY: clampAxis(impulse.angleY),
+      bodyX: clampAxis(impulse.bodyX),
+      startedAt: nowMs,
+      durationMs: Math.max(220, Math.min(2000, impulse.durationMs ?? 560)),
+    };
+  }
+
+  setBeatLevel(level: number): void {
+    this.beatLevel = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+  }
+
+  setSleepyFactor(factor: number): void {
+    this.sleepyFactor = Math.max(0, Math.min(1, Number.isFinite(factor) ? factor : 0));
+  }
+
   reset(): void {
     this.emotion = "neutral";
     this.emotionIntensity = 0;
     this.emotionUntilMs = 0;
     this.activeCue = null;
     this.activePlan = null;
+    this.activeImpulse = null;
+    this.beatLevel = 0;
+    this.sleepyFactor = 0;
     this.mouthOpenTarget = 0;
     this.mouthOpenSmoothed = 0;
     this.mouthFormTarget = 0;
@@ -245,10 +270,11 @@ export class Live3DActingBridge {
         vrm.expressionManager.setValue(key, this.exprSmoothed[key]);
       }
 
-      // 3. 自动眨眼（惊讶表情时抑制闭眼）
-      const blinkValue = this.idleLifeEnabled && targetEmotionWeights.surprised < 0.35
+      // 3. 自动眨眼（惊讶表情时抑制闭眼；困倦时眼皮半垂）
+      const rawBlink = this.idleLifeEnabled && targetEmotionWeights.surprised < 0.35
         ? this.sampleBlink(nowMs)
         : 0;
+      const blinkValue = Math.min(1, Math.max(rawBlink, this.sleepyFactor * 0.58));
       vrm.expressionManager.setValue("blink", blinkValue);
     }
 
@@ -276,6 +302,25 @@ export class Live3DActingBridge {
           cueRoll = 0.04;
         } else if (this.mouthOpenSmoothed > 0.08) {
           cuePitch = Math.sin(t * 5.0) * 0.025 * this.mouthOpenSmoothed;
+        }
+        if (this.activeImpulse) {
+          const elapsed = Math.max(0, nowMs - this.activeImpulse.startedAt);
+          if (elapsed < this.activeImpulse.durationMs) {
+            const u = elapsed / this.activeImpulse.durationMs;
+            const wave = Math.sin(u * Math.PI) * Math.exp(-2.4 * u);
+            cueYaw += this.activeImpulse.angleX * wave * 0.28;
+            cuePitch -= this.activeImpulse.angleY * wave * 0.24;
+            cueRoll += this.activeImpulse.angleX * wave * 0.16;
+          } else {
+            this.activeImpulse = null;
+          }
+        }
+        if (this.beatLevel > 0.02) {
+          cuePitch += Math.sin(t * 7.2) * 0.04 * this.beatLevel;
+          cueRoll += Math.sin(t * 3.6) * 0.03 * this.beatLevel;
+        }
+        if (this.sleepyFactor > 0.02) {
+          cuePitch += 0.12 * this.sleepyFactor;
         }
         head.rotation.x += Math.sin(t * 0.55) * 0.012 + cuePitch;
         head.rotation.y += Math.sin(t * 0.37) * 0.018 + cueYaw;

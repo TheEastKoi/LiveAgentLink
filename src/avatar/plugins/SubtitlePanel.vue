@@ -59,6 +59,15 @@ function onAppearanceUpdate(appearance: PluginAppearance): void {
       />
       <span class="pg-hint">回复时逐字出现，超时自动淡出</span>
     </div>
+    <div class="decor-prop-row">
+      <span class="decor-label">双语副行</span>
+      <el-switch
+        :model-value="props.config.showBilingual !== false"
+        size="small"
+        @update:model-value="emit('update', { ...props.config, showBilingual: $event })"
+      />
+      <span class="pg-hint">跨语种回复附带翻译提示</span>
+    </div>
     <AppearancePanel :appearance="appearanceOf(props.config)" @update="onAppearanceUpdate" />
   </div>
 </template>

@@ -266,19 +266,87 @@
     return btoa(binary);
   }
 
-  function sendToExtension(payload) {
+  let wsOpen = false;
+  let wsUrl = '';
+  let contextInvalidated = false;
+  let bannerShown = false;
+
+  function showReloadBanner() {
+    if (bannerShown) return;
+    bannerShown = true;
+    try {
+      const host = document.body || document.documentElement;
+      if (!host) return;
+      const bar = document.createElement('div');
+      bar.style.cssText =
+        'position:fixed;top:14px;right:14px;z-index:2147483647;display:flex;align-items:center;gap:10px;' +
+        'padding:10px 14px;border-radius:8px;background:#1f2937;color:#fff;font:13px/1.4 "Microsoft YaHei",sans-serif;' +
+        'box-shadow:0 6px 20px rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.16);';
+      const text = document.createElement('span');
+      text.textContent = 'LiveAgentLink 扩展已更新，请刷新当前直播间页面以恢复连接';
+      const reloadBtn = document.createElement('button');
+      reloadBtn.type = 'button';
+      reloadBtn.textContent = '立即刷新';
+      reloadBtn.style.cssText =
+        'border:0;border-radius:5px;padding:4px 10px;background:#5b6ee8;color:#fff;cursor:pointer;font-size:12px;';
+      reloadBtn.addEventListener('click', () => location.reload());
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.style.cssText =
+        'border:0;background:transparent;color:#cbd5e1;cursor:pointer;font-size:16px;padding:0 4px;';
+      closeBtn.addEventListener('click', () => bar.remove());
+      bar.append(text, reloadBtn, closeBtn);
+      host.appendChild(bar);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function isContextDeadError(error) {
+    const msg = String(error && error.message ? error.message : error || '');
+    return /Extension context invalidated/i.test(msg);
+  }
+
+  function sendToExtension(payload, retry = true) {
+    if (contextInvalidated) return;
     try {
       const result = ext.runtime.sendMessage(payload);
-      if (result && typeof result.catch === 'function') result.catch(() => {});
-    } catch {
-      /* 扩展被重载时忽略 */
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) => {
+          if (isContextDeadError(error)) {
+            contextInvalidated = true;
+            showReloadBanner();
+            return;
+          }
+          if (retry) {
+            setTimeout(() => sendToExtension(payload, false), 300);
+          }
+        });
+      }
+    } catch (error) {
+      if (isContextDeadError(error)) {
+        contextInvalidated = true;
+        showReloadBanner();
+      } else if (retry) {
+        setTimeout(() => sendToExtension(payload, false), 300);
+      }
     }
   }
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.__dybot !== true || data.kind !== 'frame' || !data.buffer) return;
+    if (!data || data.__dybot !== true) return;
+    if (data.kind === 'ws-state') {
+      wsOpen = data.state === 'open';
+      if (data.url) wsUrl = String(data.url);
+      reportPage();
+      return;
+    }
+    if (data.kind !== 'frame' || !data.buffer) return;
+    wsOpen = true;
+    if (data.url) wsUrl = String(data.url);
     try {
       const bytes = new Uint8Array(data.buffer);
       sendToExtension({
@@ -299,6 +367,8 @@
       pageUrl: location.href,
       title: document.title,
       hasInput: Boolean(findInput()),
+      wsOpen,
+      wsUrl,
     });
   }
 
@@ -318,7 +388,12 @@
     } else {
       lastHasInput = nowHasInput;
     }
-  }, 1500);
+  }, 800);
+  // 定期心跳：软件重启后无需手动刷新直播间页面，也能在数秒内恢复页面连接与输入框状态
+  setInterval(reportPage, 4000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) reportPage();
+  });
 
   ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== 'object') return false;
@@ -327,6 +402,7 @@
       sendResponse({
         ok: true,
         hasInput: Boolean(findInput()),
+        wsOpen,
         url: location.href,
         title: document.title,
       });
@@ -344,4 +420,65 @@
 
     return false;
   });
+
+  // Phase 5：非抖音平台（TikTok / B站 / 小红书）只读弹幕 DOM 旁路监听，不影响抖音原有 WS 管线
+  const host = location.hostname.toLowerCase();
+  const nonDouyinPlatform = host.includes('tiktok.com')
+    ? 'tiktok'
+    : host.includes('xiaohongshu.com')
+      ? 'xiaohongshu'
+      : host.includes('bilibili.com')
+        ? 'bilibili'
+        : null;
+
+  if (nonDouyinPlatform) {
+    const seen = new Set();
+    const pushRaw = (kind, nickname, text, extra = {}) => {
+      sendToExtension({
+        type: 'lal-platform-event',
+        platform: nonDouyinPlatform,
+        raw: { kind, nickname, text, ...extra },
+      });
+    };
+
+    const scanNode = (node) => {
+      if (!(node instanceof Element)) return;
+      const text = (node.textContent || '').trim();
+      if (!text || text.length > 220) return;
+      const key = `${text}`;
+      if (seen.has(key)) return;
+      if (nonDouyinPlatform === 'tiktok') {
+        const nickEl = node.querySelector('[data-e2e="message-owner-name"], .webcast-chatroom___user-name');
+        const msgEl = node.querySelector('[data-e2e="chat-message"] span:last-child, .webcast-chatroom___content');
+        if (nickEl && msgEl) {
+          seen.add(key);
+          pushRaw('chat', (nickEl.textContent || '').trim(), (msgEl.textContent || '').trim());
+        } else if (text.includes('shared the LIVE')) {
+          seen.add(key);
+          pushRaw('share', (nickEl?.textContent || 'TikTok Viewer').trim(), '');
+        }
+      } else if (nonDouyinPlatform === 'xiaohongshu') {
+        if (node.matches('[class*="comment"], [class*="message"], [class*="danmu"]')) {
+          seen.add(key);
+          pushRaw('chat', '小红书观众', text);
+        }
+      }
+      if (seen.size > 400) seen.clear();
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) scanNode(node);
+      }
+    });
+    if (document.body) {
+      observer.observe(document.body, { childList: true, subtree: true });
+    } else {
+      document.addEventListener(
+        'DOMContentLoaded',
+        () => document.body && observer.observe(document.body, { childList: true, subtree: true }),
+        { once: true },
+      );
+    }
+  }
 })();

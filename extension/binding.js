@@ -25,8 +25,12 @@ export async function config() {
 export async function request(path, options = {}) {
   const { address, token } = await config();
   if (!token) throw new Error('请先在扩展设置中填写访问令牌');
+  const signal =
+    options.signal ??
+    (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(8000) : undefined);
   const response = await fetch(`${address}${path}`, {
     ...options,
+    signal,
     headers: {
       'Content-Type': 'application/json',
       'x-live-agent-token': token,
@@ -37,14 +41,40 @@ export async function request(path, options = {}) {
   return response;
 }
 
+async function resolveViaWebEnter(id) {
+  try {
+    const apiUrl =
+      'https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1' +
+      '&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true' +
+      `&web_rid=${encodeURIComponent(id)}`;
+    const response = await fetch(apiUrl, {
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return null;
+    const json = await response.json();
+    const data = json?.data;
+    if (!data) return null;
+    const first = Array.isArray(data.data) ? data.data[0] : null;
+    const roomId = String(first?.id_str || data.enter_room_id || '');
+    if (!/^\d{15,25}$/.test(roomId)) return null;
+    const isLive = first?.status === 2 || (first?.status == null && data.room_status === 0);
+    return {
+      ok: true,
+      roomId,
+      webRid: id,
+      isLive,
+      title: String(first?.title || ''),
+      source: isLive ? '已通过直播接口解析' : '已解析（当前未开播）',
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 根据地址栏里的短号/链接解析真实房间号。
- * 直播间 SSR 数据（双重转义 JSON）里有 "roomId":"<19位长号>","web_rid":"<地址栏短号>"
- * 的成对字段；用输入的短号匹配 web_rid，成对取出真实 roomId，天然防推荐位串号。
- *
- * 注意：真实长号不能直接当 URL 打开（抖音只认 web_rid，长号 URL 返回空白页），
- * 所以 15 位以上的长号输入无法也无需二次校验，直接采用。
+ * 优先走抖音 web/enter 接口（结构化且带开播状态），失败回退直播间 SSR HTML 解析。
  */
 export async function resolveRoom(query) {
   try {
@@ -57,6 +87,9 @@ export async function resolveRoom(query) {
       return { ok: true, roomId: id, webRid: id, source: '输入即为真实房间号' };
     }
 
+    const viaApi = await resolveViaWebEnter(id);
+    if (viaApi) return viaApi;
+
     const response = await fetch(`https://live.douyin.com/${encodeURIComponent(id)}`, {
       credentials: 'include',
       redirect: 'follow',
@@ -68,10 +101,19 @@ export async function resolveRoom(query) {
       `${B}"roomId${B}"\\s*:\\s*${B}"(\\d{15,25})${B}"\\s*,\\s*${B}"web_rid${B}"\\s*:\\s*${B}"(\\d{5,25})${B}"`,
       'g',
     );
+    const revPairRe = new RegExp(
+      `${B}"web_rid${B}"\\s*:\\s*${B}"(\\d{5,25})${B}"\\s*,\\s*${B}"roomId${B}"\\s*:\\s*${B}"(\\d{15,25})${B}"`,
+      'g',
+    );
     const pairs = [];
     for (const found of html.matchAll(pairRe)) {
       if (!pairs.some((pair) => pair.roomId === found[1])) {
         pairs.push({ roomId: found[1], webRid: found[2] });
+      }
+    }
+    for (const found of html.matchAll(revPairRe)) {
+      if (!pairs.some((pair) => pair.roomId === found[2])) {
+        pairs.push({ roomId: found[2], webRid: found[1] });
       }
     }
     const hit = pairs.find((pair) => pair.webRid === id);
@@ -116,6 +158,35 @@ export async function currentLiveTabUrl() {
   }
 }
 
+/** 聚焦已打开的直播间标签页（内容脚本失活时自动刷新），否则新开一个标签页。 */
+export async function focusOrOpenLiveTab({ roomUrl, webRid = '', roomId = '', query = '' }) {
+  try {
+    const input = String(query || '').trim();
+    const inputMatch = input.match(/live\.douyin\.com\/([0-9A-Za-z_-]+)/) || input.match(/^([0-9A-Za-z_-]+)$/);
+    const inputId = inputMatch ? inputMatch[1] : '';
+    const tabs = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
+    const existing =
+      (roomId && tabs.find((tab) => (tab.url || '').includes(roomId))) ||
+      (webRid && tabs.find((tab) => (tab.url || '').includes(`/${webRid}`))) ||
+      (inputId && tabs.find((tab) => (tab.url || '').includes(`/${inputId}`))) ||
+      tabs.find((tab) => tab.url === roomUrl);
+    if (existing?.id) {
+      await chrome.tabs.update(existing.id, { active: true });
+      try {
+        await chrome.tabs.sendMessage(existing.id, { type: 'dy-ping' });
+        return '已在浏览器中打开';
+      } catch {
+        await chrome.tabs.reload(existing.id);
+        return '已聚焦并刷新直播间标签页';
+      }
+    }
+    await chrome.tabs.create({ url: roomUrl, active: true });
+    return '已新开直播间标签页';
+  } catch {
+    return '请手动打开直播间页面';
+  }
+}
+
 /**
  * 一键链接直播间：解析真实房间号 → 发送给软件更新绑定 → 聚焦/打开直播间标签页。
  * query 留空时自动取当前浏览器里的直播间标签页地址。
@@ -131,13 +202,17 @@ export async function bindRoom(query, options = {}) {
   }
   const resolved = await resolveRoom(query);
   if (!resolved.ok) return resolved;
-  // 绑定用短号 web_rid（浏览器可打开的地址）；软件收到帧后会自动升级成真实长号
+  // 绑定用短号 web_rid（浏览器可打开的地址）；软件保留短号并用 roomId 跟踪当前场次
   const webRid = resolved.webRid || resolved.roomId;
   const roomUrl = `https://live.douyin.com/${webRid}`;
   try {
     await request('/v1/bind', {
       method: 'POST',
-      body: JSON.stringify({ roomUrl: roomUrl, pageUrl: String(query || '') }),
+      body: JSON.stringify({
+        roomUrl,
+        roomId: resolved.roomId,
+        pageUrl: String(query || ''),
+      }),
     });
   } catch (error) {
     return {
@@ -148,26 +223,20 @@ export async function bindRoom(query, options = {}) {
     };
   }
   if (!openTab) {
-    return { ok: true, roomId: resolved.roomId, webRid, roomUrl, source: resolved.source, tabState: '点开后即可接收弹幕' };
+    return {
+      ok: true,
+      roomId: resolved.roomId,
+      webRid,
+      roomUrl,
+      source: resolved.source,
+      tabState: '点开后即可接收弹幕',
+    };
   }
-  // 已经在浏览器里开着该直播间就聚焦过去，否则新开一个标签页
-  let tabState = '已在浏览器中打开';
-  try {
-    const input = String(query || '').trim();
-    const inputMatch = input.match(/live\.douyin\.com\/([0-9A-Za-z_-]+)/) || input.match(/^([0-9A-Za-z_-]+)$/);
-    const inputId = inputMatch ? inputMatch[1] : '';
-    const tabs = await chrome.tabs.query({ url: 'https://live.douyin.com/*' });
-    const existing =
-      tabs.find((tab) => (tab.url || '').includes(resolved.roomId)) ||
-      (inputId && tabs.find((tab) => (tab.url || '').includes(`/${inputId}`)));
-    if (existing) {
-      await chrome.tabs.update(existing.id, { active: true });
-    } else {
-      await chrome.tabs.create({ url: roomUrl, active: true });
-      tabState = '已新开直播间标签页';
-    }
-  } catch {
-    tabState = '请手动打开直播间页面';
-  }
+  const tabState = await focusOrOpenLiveTab({
+    roomUrl,
+    webRid,
+    roomId: resolved.roomId,
+    query,
+  });
   return { ok: true, roomId: resolved.roomId, webRid, roomUrl, source: resolved.source, tabState };
 }

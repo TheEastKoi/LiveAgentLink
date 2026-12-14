@@ -143,6 +143,8 @@ struct GiftStruct {
     diamond_count: u64,
     #[prost(string, tag = "16")]
     name: String,
+    #[prost(message, optional, tag = "21")]
+    icon: Option<Image>,
 }
 
 #[derive(Clone, PartialEq, ProstMessage)]
@@ -151,6 +153,8 @@ struct GiftMessage {
     common: Option<Common>,
     #[prost(uint64, tag = "2")]
     gift_id: u64,
+    #[prost(uint64, tag = "4")]
+    group_count: u64,
     #[prost(uint64, tag = "5")]
     repeat_count: u64,
     #[prost(uint64, tag = "6")]
@@ -160,10 +164,12 @@ struct GiftMessage {
     #[prost(uint32, tag = "9")]
     repeat_end: u32,
     // 注意：tag 11 是 group_id（抖音的组合/队伍 id，接近时间戳大小的随机数），
-    // 不是「组队数量」；早前误当数量读出来会让答谢写成「小心心 ×1794682836」
+    // 不是「组队数量」；tag 12 是 incomeTaskgifts（varint），真正的 GiftStruct 在 tag 15
     #[prost(uint64, tag = "11")]
     group_id: u64,
-    #[prost(message, optional, tag = "12")]
+    #[prost(uint64, tag = "12")]
+    income_taskgifts: u64,
+    #[prost(message, optional, tag = "15")]
     gift: Option<GiftStruct>,
 }
 
@@ -231,17 +237,31 @@ struct ControlMessage {
     status: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformKind {
+    #[default]
+    Douyin,
+    #[serde(rename = "tiktok")]
+    TikTok,
+    Bilibili,
+    Xiaohongshu,
+    Mock,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantEventType {
     Chat,
     Gift,
+    GiftCombo,
     Member,
     Follow,
     Like,
     Stats,
     Control,
     Share,
+    Subscribe,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -263,6 +283,8 @@ pub struct GiftInfo {
     pub count: u64,
     pub completed: bool,
     pub diamond_count: u64,
+    #[serde(default)]
+    pub icon_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,6 +311,24 @@ pub struct StatsInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct GiftComboInfo {
+    pub id: String,
+    pub name: String,
+    pub repeat_count: u64,
+    pub repeat_end: bool,
+    pub diamond_value: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeInfo {
+    pub tier: String,
+    pub months: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AssistantEvent {
     pub id: String,
     #[serde(rename = "type")]
@@ -296,13 +336,19 @@ pub struct AssistantEvent {
     pub method: String,
     pub ts: i64,
     pub room_id: String,
+    #[serde(default)]
+    pub platform: PlatformKind,
     pub user: Option<AssistantUser>,
     pub content: Option<String>,
     pub can_reply: bool,
     pub gift: Option<GiftInfo>,
+    #[serde(default)]
+    pub combo: Option<GiftComboInfo>,
     pub member: Option<MemberInfo>,
     pub like: Option<LikeInfo>,
     pub stats: Option<StatsInfo>,
+    #[serde(default)]
+    pub subscribe: Option<SubscribeInfo>,
     pub control_status: Option<u32>,
 }
 
@@ -567,13 +613,16 @@ fn event(
         method: method.to_owned(),
         ts,
         room_id,
+        platform: PlatformKind::Douyin,
         user,
         content: None,
         can_reply: true,
         gift: None,
+        combo: None,
         member: None,
         like: None,
         stats: None,
+        subscribe: None,
         control_status: None,
     }
 }
@@ -726,34 +775,56 @@ pub fn decode_frame(input: &[u8]) -> Result<DecodeResult, String> {
                     output
                 })
             }
-            "WebcastGiftMessage" => GiftMessage::decode(body.as_slice()).ok().map(|data| {
-                let mut output = event(
-                    &method,
-                    common(&data.common),
-                    AssistantEventType::Gift,
-                    normalize_user(data.user.as_ref()),
-                );
-                let gift_id = if data.gift_id > 0 {
-                    data.gift_id
-                } else {
-                    data.gift.as_ref().map(|gift| gift.id).unwrap_or_default()
-                };
-                let count = data.repeat_count.max(data.combo_count).clamp(1, 9999);
-                let completed = data.repeat_end != 0;
-                output.can_reply = completed || count <= 1;
-                output.gift = Some(GiftInfo {
-                    id: gift_id.to_string(),
-                    name: gift_name(gift_id, data.gift.as_ref()),
-                    count,
-                    completed,
-                    diamond_count: data
-                        .gift
-                        .as_ref()
-                        .map(|gift| gift.diamond_count)
-                        .unwrap_or_default(),
-                });
-                output
-            }),
+            "WebcastGiftMessage" => match GiftMessage::decode(body.as_slice()) {
+                Ok(data) => {
+                    let mut output = event(
+                        &method,
+                        common(&data.common),
+                        AssistantEventType::Gift,
+                        normalize_user(data.user.as_ref()),
+                    );
+                    let gift_id = if data.gift_id > 0 {
+                        data.gift_id
+                    } else {
+                        data.gift.as_ref().map(|gift| gift.id).unwrap_or_default()
+                    };
+                    let count = data
+                        .repeat_count
+                        .max(data.combo_count)
+                        .max(data.group_count)
+                        .clamp(1, 9999);
+                    let completed = data.repeat_end != 0;
+                    output.can_reply = completed || count <= 1;
+                    output.gift = Some(GiftInfo {
+                        id: gift_id.to_string(),
+                        name: gift_name(gift_id, data.gift.as_ref()),
+                        count,
+                        completed,
+                        diamond_count: data
+                            .gift
+                            .as_ref()
+                            .map(|gift| gift.diamond_count)
+                            .unwrap_or_default(),
+                        icon_url: data
+                            .gift
+                            .as_ref()
+                            .and_then(|gift| {
+                                gift.image
+                                    .as_ref()
+                                    .or(gift.icon.as_ref())
+                                    .and_then(|image| {
+                                        image.url_list.iter().find(|url| !url.is_empty()).cloned()
+                                    })
+                            })
+                            .unwrap_or_default(),
+                    });
+                    Some(output)
+                }
+                Err(error) => {
+                    eprintln!("[protocol] WebcastGiftMessage decode failed: {error}");
+                    None
+                }
+            },
             "WebcastMemberMessage" => MemberMessage::decode(body.as_slice()).ok().map(|data| {
                 let mut output = event(
                     &method,
@@ -959,11 +1030,13 @@ mod tests {
         let gift = GiftMessage {
             common: common(),
             gift_id: 463,
+            group_count: 0,
             repeat_count: 3,
             combo_count: 3,
             user: None,
             repeat_end: 0,
             group_id: 0,
+            income_taskgifts: 0,
             gift: None,
         };
         let input = frame(
@@ -978,6 +1051,58 @@ mod tests {
         assert_eq!(event.gift.as_ref().unwrap().name, "小心心");
         assert_eq!(event.gift.as_ref().unwrap().count, 3);
         assert!(!event.can_reply);
+    }
+
+    #[test]
+    fn gift_message_with_income_taskgifts_tag12_and_gift_struct_tag15_decodes() {
+        let gift = GiftMessage {
+            common: common(),
+            gift_id: 999,
+            group_count: 2,
+            repeat_count: 1,
+            combo_count: 1,
+            user: Some(User {
+                id: 42,
+                nickname: "小老板".to_owned(),
+                level: 10,
+                avatar_thumb: None,
+                follow_info: None,
+                pay_grade: None,
+                fans_club: None,
+            }),
+            repeat_end: 1,
+            group_id: 1794682836,
+            income_taskgifts: 5,
+            gift: Some(GiftStruct {
+                image: None,
+                describe: "送出火箭".to_owned(),
+                id: 999,
+                diamond_count: 10001,
+                name: "火箭".to_owned(),
+                icon: Some(Image {
+                    url_list: vec!["https://example.com/rocket.png".to_owned()],
+                }),
+            }),
+        };
+        let input = frame(
+            vec![WireMessage {
+                method: "WebcastGiftMessage".to_owned(),
+                payload: gift.encode_to_vec(),
+            }],
+            true,
+        );
+        let result = decode_frame(&input).unwrap();
+        assert!(result.unknown.is_empty());
+        assert_eq!(result.events.len(), 1);
+        let ev = &result.events[0];
+        assert_eq!(ev.event_type, AssistantEventType::Gift);
+        let info = ev.gift.as_ref().expect("gift info decoded");
+        assert_eq!(info.id, "999");
+        assert_eq!(info.name, "火箭");
+        assert_eq!(info.count, 2);
+        assert_eq!(info.diamond_count, 10001);
+        assert_eq!(info.icon_url, "https://example.com/rocket.png");
+        assert!(info.completed);
     }
 
     #[test]

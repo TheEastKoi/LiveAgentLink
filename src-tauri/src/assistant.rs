@@ -370,11 +370,44 @@ pub struct AssistantConfig {
     /// 弹幕来源：direct=软件直连抖音弹幕服务器（无需浏览器插件）；extension=浏览器插件
     #[serde(default = "default_danmaku_source")]
     pub danmaku_source: String,
+    /// Phase 3：多语种自动识别并用对应语言回复
+    #[serde(default)]
+    pub multilingual_auto_reply: bool,
+    /// Phase 3：字幕附加双语译文
+    #[serde(default)]
+    pub bilingual_subtitle: bool,
+    /// Phase 3：亲密度称号语言包（zh / en / sg_bilingual）
+    #[serde(default = "default_locale_preset")]
+    pub locale_preset: String,
+    /// Phase 3：点歌曲源模式（qq / local_safe 无版权安全曲库）
+    #[serde(default = "default_music_provider_mode")]
+    pub music_provider_mode: String,
+    /// Phase 3：是否启用 15~30s 副歌快唱切片模式
+    #[serde(default)]
+    pub chorus_highlight_enabled: bool,
+    /// Phase 3：默认副歌快唱时长（毫秒）
+    #[serde(default = "default_chorus_duration_ms")]
+    pub chorus_default_duration_ms: u64,
+    /// Phase 3：暖场闲置时自动开一局轻小游戏
+    #[serde(default)]
+    pub warmup_auto_minigame: bool,
     /// 配置迁移版本标记，保证重复启动幂等。
     /// 字段级默认 0：容器级 `serde(default)` 会让缺失字段取 Default::default()=1，
     /// 导致旧配置被当成已迁移；单独给默认值才能在解析旧配置时识别出版本缺失。
     #[serde(default = "default_config_version")]
     pub config_version: u32,
+}
+
+fn default_locale_preset() -> String {
+    "zh".to_owned()
+}
+
+fn default_music_provider_mode() -> String {
+    "qq".to_owned()
+}
+
+fn default_chorus_duration_ms() -> u64 {
+    25_000
 }
 
 fn default_config_version() -> u32 {
@@ -445,6 +478,13 @@ impl Default for AssistantConfig {
             svc_spk: String::new(),
             svc_pitch: 0,
             danmaku_source: default_danmaku_source(),
+            multilingual_auto_reply: false,
+            bilingual_subtitle: false,
+            locale_preset: default_locale_preset(),
+            music_provider_mode: default_music_provider_mode(),
+            chorus_highlight_enabled: false,
+            chorus_default_duration_ms: default_chorus_duration_ms(),
+            warmup_auto_minigame: false,
             config_version: 4,
         }
     }
@@ -789,6 +829,15 @@ pub struct PublicFeedItem {
     pub at: i64,
 }
 
+#[derive(Debug, Clone)]
+struct GiftComboEntry {
+    latest: AssistantEvent,
+    total_count: u64,
+    total_diamonds: u64,
+    first_at: i64,
+    last_at: i64,
+}
+
 #[derive(Debug, Default)]
 struct RateState {
     global_times: VecDeque<i64>,
@@ -809,12 +858,18 @@ struct RateState {
     batch_enabled: bool,
     /// 进场攒批：(事件, 入队时间)；窗口到期或人数攒够后合并成一条欢迎
     member_batch: Vec<(AssistantEvent, i64)>,
+    /// 礼物连击汇总：(user_id, gift_name_lower) → 累计连击快照
+    gift_combos: HashMap<(String, String), GiftComboEntry>,
 }
 
 /// 进场聚合窗口：窗口内连续进场的观众合并成一条欢迎
-const MEMBER_WINDOW_MS: i64 = 2_500;
+pub const MEMBER_WINDOW_MS: i64 = 800;
 /// 窗口内攒够该人数立即触发（突发进房不用等窗口到期）
 const MEMBER_BATCH_MAX: usize = 6;
+/// 礼物连击结算窗口：停手 1.2 秒后统一结算进 AI 回复队列
+pub const GIFT_COMBO_SETTLE_MS: i64 = 1_200;
+/// 礼物连击最大跨越时长：持续连击超 8 秒先行结算一次，避免久等
+const GIFT_COMBO_MAX_SPAN_MS: i64 = 8_000;
 
 const PRIVATE_HISTORY_CAP: usize = 12;
 const PUBLIC_FEED_CAP: usize = 40;
@@ -1139,6 +1194,34 @@ impl AssistantEngine {
         result
     }
 
+    /// 结算已停手或超时的礼物连击批次，合并为单条高优答谢任务（防连击刷屏）。
+    pub fn flush_gift_combos(&self, now_ms: i64) -> ScenePlanResult {
+        let config = self.config();
+        let mut state = self.state.lock().expect("assistant state lock poisoned");
+        prune_state(&mut state, now_ms);
+        let mut result = ScenePlanResult::default();
+        if !state.batch_enabled || state.gift_combos.is_empty() {
+            return result;
+        }
+        let ready_keys: Vec<(String, String)> = state
+            .gift_combos
+            .iter()
+            .filter(|(_, entry)| {
+                now_ms - entry.last_at >= GIFT_COMBO_SETTLE_MS
+                    || now_ms - entry.first_at >= GIFT_COMBO_MAX_SPAN_MS
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in ready_keys {
+            if let Some(entry) = state.gift_combos.remove(&key) {
+                let merged = build_merged_gift_event(entry);
+                let uid = event_user_id(&merged);
+                result = plan_rules(&config, &mut state, &merged, &uid, &[], now_ms, result);
+            }
+        }
+        result
+    }
+
     /// 观众亲密度升级时，按「亲密度升级」作用域的第一条启用场景生成命中。
     pub fn plan_level_up(
         &self,
@@ -1292,7 +1375,7 @@ fn prune_state(state: &mut RateState, now: i64) {
     // prune 会先把单人进场清掉，flush 永远看不到它（单人欢迎间歇性丢失的根因）
     state
         .member_batch
-        .retain(|(_, ts)| now - *ts < MEMBER_WINDOW_MS * 4);
+        .retain(|(_, ts)| now - *ts < (MEMBER_WINDOW_MS * 4).max(10_000));
 }
 
 fn check_limit(
@@ -1581,7 +1664,65 @@ fn plan_event_with(
     } else {
         event
     };
+    // 礼物连击汇聚：同一观众对同一礼物的快速连点先汇总，停手 2.5s 或跨度超 8s 后
+    // 合并为一条高优感谢进 ReplyQueue，消除连送 10 个小礼物排队刷屏问题。
+    if state.batch_enabled && event.event_type == AssistantEventType::Gift {
+        let gift_name_key = event
+            .gift
+            .as_ref()
+            .map(|gift| gift.name.trim().to_lowercase())
+            .unwrap_or_default();
+        let add_count = event
+            .gift
+            .as_ref()
+            .map(|gift| gift.count.max(1))
+            .unwrap_or(1);
+        let add_diamonds = event
+            .gift
+            .as_ref()
+            .map(|gift| gift.diamond_count.saturating_mul(add_count))
+            .unwrap_or(0);
+        let combo_key = (user_id.clone(), gift_name_key);
+        let should_flush_now = {
+            let entry = state
+                .gift_combos
+                .entry(combo_key.clone())
+                .or_insert_with(|| GiftComboEntry {
+                    latest: event.clone(),
+                    total_count: 0,
+                    total_diamonds: 0,
+                    first_at: now_ms,
+                    last_at: now_ms,
+                });
+            entry.latest = event.clone();
+            entry.total_count = entry.total_count.saturating_add(add_count);
+            entry.total_diamonds = entry.total_diamonds.saturating_add(add_diamonds);
+            entry.last_at = now_ms;
+            now_ms - entry.first_at >= GIFT_COMBO_MAX_SPAN_MS
+        };
+        if !should_flush_now {
+            return result;
+        }
+        if let Some(entry) = state.gift_combos.remove(&combo_key) {
+            let merged = build_merged_gift_event(entry);
+            return plan_rules(config, state, &merged, &user_id, &[], now_ms, result);
+        }
+        return result;
+    }
     plan_rules(config, state, event, &user_id, &[], now_ms, result)
+}
+
+fn build_merged_gift_event(entry: GiftComboEntry) -> AssistantEvent {
+    let mut merged = entry.latest;
+    if let Some(gift) = merged.gift.as_mut() {
+        gift.count = entry.total_count.max(1);
+        gift.diamond_count = entry.total_diamonds;
+        gift.completed = true;
+    }
+    if entry.total_count > 1 {
+        merged.id = format!("{}-combo-{}", merged.id, entry.total_count);
+    }
+    merged
 }
 
 /// 把攒批的进场事件合并成一条：昵称用顿号连写进首位观众，
@@ -2021,6 +2162,7 @@ mod tests {
             method: "WebcastChatMessage".to_owned(),
             ts: now_ms(),
             room_id: "12345".to_owned(),
+            platform: crate::protocol::PlatformKind::Douyin,
             user: Some(AssistantUser {
                 id: "u1".to_owned(),
                 nickname: "小明".to_owned(),
@@ -2032,9 +2174,11 @@ mod tests {
             content: Some(content.to_owned()),
             can_reply: true,
             gift: None,
+            combo: None,
             member: None,
             like: None,
             stats: None,
+            subscribe: None,
             control_status: None,
         }
     }
@@ -2421,6 +2565,7 @@ mod tests {
             method: "WebcastLikeMessage".to_owned(),
             ts: now_ms(),
             room_id: "12345".to_owned(),
+            platform: crate::protocol::PlatformKind::Douyin,
             user: Some(AssistantUser {
                 id: "u1".to_owned(),
                 nickname: "小明".to_owned(),
@@ -2432,12 +2577,14 @@ mod tests {
             content: None,
             can_reply: true,
             gift: None,
+            combo: None,
             member: None,
             like: Some(crate::protocol::LikeInfo {
                 count,
                 total: count,
             }),
             stats: None,
+            subscribe: None,
             control_status: None,
         }
     }
@@ -2540,6 +2687,7 @@ mod member_batch_tests {
             method: "WebcastMemberMessage".to_owned(),
             ts,
             room_id: "12345".to_owned(),
+            platform: crate::protocol::PlatformKind::Douyin,
             user: Some(AssistantUser {
                 id: user_id.to_owned(),
                 nickname: nickname.to_owned(),
@@ -2551,12 +2699,14 @@ mod member_batch_tests {
             content: None,
             can_reply: true,
             gift: None,
+            combo: None,
             member: Some(MemberInfo {
                 count: 1,
                 action_description: action.to_owned(),
             }),
             like: None,
             stats: None,
+            subscribe: None,
             control_status: None,
         }
     }
@@ -2599,17 +2749,17 @@ mod member_batch_tests {
         assert!(plan_event_with(
             &config,
             &mut state,
-            &member_event("m2", "u2", "小红", "", base + 500),
-            base + 500
+            &member_event("m2", "u2", "小红", "", base + 300),
+            base + 300
         )
         .hits
         .is_empty());
-        // 第三人把窗口顶过 2500ms：合并成一条欢迎
+        // 第三人把窗口顶过 800ms：合并成一条欢迎
         let merged = plan_event_with(
             &config,
             &mut state,
-            &member_event("m3", "u3", "阿强", "", base + 2_600),
-            base + 2_600,
+            &member_event("m3", "u3", "阿强", "", base + 900),
+            base + 900,
         );
         assert_eq!(merged.hits.len(), 1);
         let hit = &merged.hits[0];
@@ -2718,5 +2868,117 @@ mod member_batch_tests {
         );
         assert_eq!(parse_sse_line("data: [DONE]"), Some(SseDelta::Done));
         assert_eq!(parse_sse_line(": keepalive"), None);
+    }
+}
+
+#[cfg(test)]
+mod gift_combo_tests {
+    use super::*;
+    use crate::protocol::{AssistantUser, GiftInfo};
+
+    fn gift_event(
+        id: &str,
+        user_id: &str,
+        gift_name: &str,
+        count: u64,
+        diamonds: u64,
+        ts: i64,
+    ) -> AssistantEvent {
+        AssistantEvent {
+            id: id.to_owned(),
+            event_type: AssistantEventType::Gift,
+            method: "WebcastGiftMessage".to_owned(),
+            ts,
+            room_id: "12345".to_owned(),
+            platform: crate::protocol::PlatformKind::Douyin,
+            user: Some(AssistantUser {
+                id: user_id.to_owned(),
+                nickname: "连击金主".to_owned(),
+                avatar: String::new(),
+                level: 20,
+                follow_status: 1,
+                fans_club: None,
+            }),
+            content: None,
+            can_reply: true,
+            gift: Some(GiftInfo {
+                id: "g1".to_owned(),
+                name: gift_name.to_owned(),
+                count,
+                completed: true,
+                diamond_count: diamonds,
+                icon_url: String::new(),
+            }),
+            combo: None,
+            member: None,
+            like: None,
+            stats: None,
+            subscribe: None,
+            control_status: None,
+        }
+    }
+
+    fn gift_config() -> AssistantConfig {
+        AssistantConfig {
+            rules: vec![AssistantRule {
+                id: "preset-gift".to_owned(),
+                name: "礼物答谢".to_owned(),
+                scope: RuleScope::Gift,
+                match_mode: MatchMode::Any,
+                ai_prompt: "感谢送礼".to_owned(),
+                ..AssistantRule::default()
+            }],
+            ..AssistantConfig::default()
+        }
+    }
+
+    #[test]
+    fn rapid_gift_combo_coalesces_into_single_hit_after_settle() {
+        let engine = AssistantEngine::new(gift_config());
+        let base = now_ms();
+        for i in 0..10 {
+            let res = engine.plan_event(
+                &gift_event(&format!("g-{i}"), "u100", "小心心", 1, 1, base + i * 180),
+                base + i * 180,
+            );
+            assert!(res.hits.is_empty(), "连击中不应频繁排队");
+        }
+        // 停手 0.5 秒尚未到达 1.2 秒结算窗口
+        let premature = engine.flush_gift_combos(base + 9 * 180 + 500);
+        assert!(premature.hits.is_empty());
+
+        // 停手超过 1.2 秒：一次性汇总结算成 10 个
+        let settled = engine.flush_gift_combos(base + 9 * 180 + GIFT_COMBO_SETTLE_MS + 50);
+        assert_eq!(settled.hits.len(), 1);
+        assert_eq!(settled.hits[0].gift_count, Some(10));
+        assert_eq!(settled.hits[0].gift_name.as_deref(), Some("小心心"));
+
+        // 再次 flush 不重复触发
+        assert!(engine
+            .flush_gift_combos(base + 9 * 180 + GIFT_COMBO_SETTLE_MS + 500)
+            .hits
+            .is_empty());
+    }
+
+    #[test]
+    fn sustained_combo_flushes_at_max_span() {
+        let engine = AssistantEngine::new(gift_config());
+        let base = now_ms();
+        let first = engine.plan_event(&gift_event("g-0", "u200", "玫瑰", 1, 1, base), base);
+        assert!(first.hits.is_empty());
+
+        let capped = engine.plan_event(
+            &gift_event(
+                "g-end",
+                "u200",
+                "玫瑰",
+                2,
+                1,
+                base + GIFT_COMBO_MAX_SPAN_MS + 10,
+            ),
+            base + GIFT_COMBO_MAX_SPAN_MS + 10,
+        );
+        assert_eq!(capped.hits.len(), 1);
+        assert_eq!(capped.hits[0].gift_count, Some(3));
     }
 }

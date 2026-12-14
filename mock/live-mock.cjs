@@ -189,6 +189,49 @@ async function sendEvent(kind, viewer, extra = {}) {
 }
 
 /**
+ * 向软件桥接注入多平台事件（/v1/platform-event），用于联调 Phase 5 TikTok / 小红书适配。
+ */
+async function sendPlatformEvent(platform, raw, pageUrl) {
+  const nick = raw.nickname || platform;
+  try {
+    const res = await fetch(`${BRIDGE}/v1/platform-event`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-live-agent-token": state.token,
+      },
+      body: JSON.stringify({
+        platform,
+        tabId: 1,
+        pageUrl,
+        raw,
+      }),
+    });
+    const entry = {
+      time: new Date().toLocaleTimeString(),
+      kind: `${platform}:${raw.kind}`,
+      nick,
+      status: res.status,
+      ok: res.status === 202,
+    };
+    state.log.unshift(entry);
+    if (state.log.length > 50) state.log.pop();
+    return { status: res.status, entry };
+  } catch {
+    const entry = {
+      time: new Date().toLocaleTimeString(),
+      kind: `${platform}:${raw.kind}`,
+      nick,
+      status: 0,
+      ok: false,
+    };
+    state.log.unshift(entry);
+    if (state.log.length > 50) state.log.pop();
+    return { status: 0, entry };
+  }
+}
+
+/**
  * 冒充浏览器扩展上报页面状态（/v1/page）：
  * 软件只把「页面已连接 + tabId」当作可发送目标，缺这步时出站队列写入会被拒（bridge.rs enqueue）。
  */
@@ -254,10 +297,29 @@ const CHAT_POOL = [
   "这操作可以啊", "新人报到", "中午好呀", "主播哪里人", "关注啦，常来玩",
 ];
 const GIFTS = [
-  { id: 2001, name: "小心心", diamonds: 1 },
-  { id: 2002, name: "啤酒", diamonds: 2 },
-  { id: 2003, name: "鲜花", diamonds: 10 },
-  { id: 2004, name: "火箭", diamonds: 1000 },
+  { id: 463, name: "小心心", diamonds: 1 },
+  { id: 2001, name: "玫瑰", diamonds: 1 },
+  { id: 2002, name: "大啤酒", diamonds: 2 },
+  { id: 165, name: "棒棒糖", diamonds: 9 },
+  { id: 2006, name: "鲜花", diamonds: 10 },
+  { id: 2007, name: "蛋糕", diamonds: 29 },
+  { id: 2008, name: "墨镜", diamonds: 99 },
+  { id: 2009, name: "跑车", diamonds: 1200 },
+  { id: 2004, name: "火箭", diamonds: 10001 },
+  { id: 789, name: "嘉年华", diamonds: 30000 },
+];
+
+const BILINGUAL_CHATS = [
+  "Hello! Cute avatar today, where are you from?",
+  "Wah so cute lah! Can dance next?",
+  "こんにちは！今日の衣装とてもかわいいですね！",
+  "主播今天声音好好听，来一首甜蜜的歌",
+  "GG bro that was hilarious!",
+];
+
+const SAFETY_TEST_CHATS = [
+  { nick: "Test_User_666", text: "fuck you idiot scammer" },
+  { nick: "广告号_vx9988", text: "加我微信免费领取外挂源码" },
 ];
 
 // ---------- 自动播放 ----------
@@ -340,7 +402,29 @@ const PAGE = `<!doctype html>
     <button onclick="fire('gift')">送礼物</button>
   </div>
   <div class="row">
-    <button onclick="burst()">🎬 模拟一波高潮：3 人进场 + 5 条弹幕 + 1 个礼物</button>
+    <button onclick="burst()">模拟一波高潮：3 人进场 + 5 条弹幕 + 1 个礼物</button>
+    <button onclick="fireCombo()">连发 10 次礼物（连击升调 + 充能狂热）</button>
+  </div>
+</fieldset>
+
+<fieldset>
+  <h2>Phase 1 ~ 5 全阶段互动测试</h2>
+  <div class="row">
+    <button onclick="runScenario('/api/like-wave')">疯狂点赞 ×5（充能/续命）</button>
+    <button onclick="runScenario('/api/vip-whale')">VIP 大哥刷火箭（皇冠位+觉醒）</button>
+    <button onclick="runScenario('/api/poll-wave')">弹幕刷 1/2/3 投票</button>
+    <button onclick="runScenario('/api/battle-wave')">阵营拔河对刷礼物</button>
+  </div>
+  <div class="row">
+    <button onclick="runScenario('/api/bilingual-wave')">中英日新多语弹幕（双语字幕）</button>
+    <button onclick="runScenario('/api/song-request')">粉丝弹幕点歌（点歌 晴天）</button>
+    <button onclick="runScenario('/api/safety-test')">违禁钓鱼弹幕（测安全护栏拦截）</button>
+  </div>
+  <div class="row">
+    <button onclick="runPlatform('tiktok_share')">TikTok 分享直播间（Share）</button>
+    <button onclick="runPlatform('tiktok_gift')">TikTok 送 Rose / Galaxy</button>
+    <button onclick="runPlatform('tiktok_subscribe')">TikTok SuperFan 订阅</button>
+    <button onclick="runPlatform('xhs_gift')">小红书 薯友送礼+弹幕</button>
   </div>
 </fieldset>
 
@@ -395,6 +479,23 @@ async function fire(kind) {
 }
 async function burst() {
   await fetch("/api/burst", { method: "POST" });
+}
+async function fireCombo() {
+  await fetch("/api/gift-combo", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ viewerId: viewer().id, giftId: gift().id, count: 10, intervalMs: 180 }),
+  });
+}
+async function runScenario(endpoint) {
+  await fetch(endpoint, { method: "POST" });
+}
+async function runPlatform(action) {
+  await fetch("/api/platform-sim", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
 }
 async function refreshLog() {
   const log = await (await fetch("/api/log")).json();
@@ -475,6 +576,142 @@ const server = http.createServer((req, res) => {
         jobs.push(sendEvent("gift", picks[3], { gift: GIFTS[2] }));
         await Promise.all(jobs);
         json({ ok: true });
+        break;
+      }
+      case "/api/gift-combo": {
+        const v = VIEWERS.find((x) => x.id === Number(data.viewerId)) || VIEWERS[0];
+        const giftItem = GIFTS.find((g) => g.id === Number(data.giftId)) || GIFTS[0];
+        const count = Math.min(50, Math.max(2, Number(data.count) || 10));
+        const intervalMs = Math.min(1000, Math.max(80, Number(data.intervalMs) || 180));
+        void (async () => {
+          for (let i = 0; i < count; i += 1) {
+            await sendEvent("gift", v, { gift: giftItem });
+            if (i < count - 1) {
+              await new Promise((resolve) => setTimeout(resolve, intervalMs));
+            }
+          }
+        })();
+        json({ ok: true, count, gift: giftItem.name });
+        break;
+      }
+      case "/api/like-wave": {
+        const jobs = [];
+        for (let i = 0; i < 5; i += 1) {
+          const v = VIEWERS[i % VIEWERS.length];
+          jobs.push(sendEvent("like", v, { count: 25 }));
+        }
+        await Promise.all(jobs);
+        json({ ok: true });
+        break;
+      }
+      case "/api/vip-whale": {
+        const whale = VIEWERS[2];
+        const rocket = GIFTS.find((g) => g.name === "火箭") || GIFTS[GIFTS.length - 1];
+        await sendEvent("gift", whale, { gift: rocket });
+        json({ ok: true });
+        break;
+      }
+      case "/api/poll-wave": {
+        const choices = ["1", "2", "3", "1", "2"];
+        await Promise.all(
+          choices.map((text, idx) => sendEvent("chat", VIEWERS[idx % VIEWERS.length], { text })),
+        );
+        json({ ok: true });
+        break;
+      }
+      case "/api/battle-wave": {
+        const rose = GIFTS.find((g) => g.name === "玫瑰") || GIFTS[1];
+        const sportsCar = GIFTS.find((g) => g.name === "跑车") || GIFTS[7];
+        await Promise.all([
+          sendEvent("gift", VIEWERS[0], { gift: rose }),
+          sendEvent("gift", VIEWERS[1], { gift: rose }),
+          sendEvent("gift", VIEWERS[2], { gift: sportsCar }),
+        ]);
+        json({ ok: true });
+        break;
+      }
+      case "/api/bilingual-wave": {
+        await Promise.all(
+          BILINGUAL_CHATS.map((text, idx) => sendEvent("chat", VIEWERS[idx % VIEWERS.length], { text })),
+        );
+        json({ ok: true });
+        break;
+      }
+      case "/api/song-request": {
+        await sendEvent("chat", VIEWERS[4], { text: "点歌 晴天" });
+        json({ ok: true });
+        break;
+      }
+      case "/api/safety-test": {
+        await Promise.all(
+          SAFETY_TEST_CHATS.map((item, idx) =>
+            sendEvent(
+              "chat",
+              { id: 900001 + idx, nick: item.nick, level: 2, fan: false },
+              { text: item.text },
+            ),
+          ),
+        );
+        json({ ok: true });
+        break;
+      }
+      case "/api/platform-sim": {
+        const action = String(data.action || "tiktok_share");
+        if (action === "tiktok_share") {
+          const r = await sendPlatformEvent(
+            "tiktok",
+            { kind: "share", userId: "tt-101", nickname: "Chloe_SG" },
+            "https://www.tiktok.com/@mockhost/live",
+          );
+          json(r.entry, r.ok ? 200 : 502);
+        } else if (action === "tiktok_subscribe") {
+          const r = await sendPlatformEvent(
+            "tiktok",
+            { kind: "subscribe", userId: "tt-102", nickname: "JasonTan_SG", tier: "SuperFan" },
+            "https://www.tiktok.com/@mockhost/live",
+          );
+          json(r.entry, r.ok ? 200 : 502);
+        } else if (action === "tiktok_gift") {
+          const r = await sendPlatformEvent(
+            "tiktok",
+            {
+              kind: "gift",
+              userId: "tt-103",
+              nickname: "Kai_MY",
+              giftId: "tt-rose",
+              giftName: "Rose",
+              count: 5,
+              diamondValue: 5,
+              repeatEnd: true,
+            },
+            "https://www.tiktok.com/@mockhost/live",
+          );
+          json(r.entry, r.ok ? 200 : 502);
+        } else {
+          await sendPlatformEvent(
+            "xiaohongshu",
+            {
+              kind: "gift",
+              userId: "xhs-201",
+              nickname: "早安薯宝",
+              giftName: "小红薯",
+              count: 1,
+              diamondValue: 10,
+            },
+            "https://www.xiaohongshu.com/live/mock",
+          );
+          const r2 = await sendPlatformEvent(
+            "xiaohongshu",
+            {
+              kind: "chat",
+              userId: "xhs-201",
+              nickname: "早安薯宝",
+              text: "好治愈的声音呀，点个赞！",
+            },
+            "https://www.xiaohongshu.com/live/mock",
+          );
+          json(r2.entry, r2.ok ? 200 : 502);
+        }
         break;
       }
       case "/api/auto":

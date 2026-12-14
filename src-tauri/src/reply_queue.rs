@@ -283,6 +283,9 @@ pub struct QueueTask {
     pub generation_context: GenerationContextSnapshot,
     /// AI 生成后回填；主播/系统任务入队即 ready。
     pub text: Option<String>,
+    /// Phase 3：跨语种双语字幕附带译文（可选）。
+    #[serde(default)]
+    pub translation: Option<String>,
     pub performance: Option<Performance>,
     pub status: TaskStatus,
     pub output_policy: OutputPolicy,
@@ -390,7 +393,8 @@ impl Default for SourceTtls {
         Self {
             chat: 90_000,
             gift: 60_000,
-            member: 60_000,
+            // 进场欢迎超过 20 秒再说出口只会尴尬（观众早走了），宁可丢弃等下一位
+            member: 20_000,
             follow: 60_000,
             like: 120_000,
             level_up: 60_000,
@@ -711,6 +715,7 @@ impl ReplyQueue {
             dispatch_context: new.dispatch_context,
             generation_context: new.generation_context,
             text: new.text,
+            translation: None,
             performance,
             status: if has_text {
                 TaskStatus::Ready
@@ -1038,6 +1043,7 @@ impl ReplyQueue {
                 Ok(output) => {
                     let task = inner.waiting.get_mut(index)?;
                     task.text = Some(output.text);
+                    task.translation = output.translation;
                     task.performance = output.performance;
                     task.tokens = output.tokens;
                     task.status = TaskStatus::Ready;
@@ -1409,6 +1415,8 @@ pub struct GenerationOutput {
     pub tokens: u64,
     /// 阶段二结构化契约解析出的语义表演（已按白名单校验/收敛）。
     pub performance: Option<Performance>,
+    /// Phase 3：可选双语副行译文。
+    pub translation: Option<String>,
 }
 
 fn day_key(now_ms: i64) -> String {
@@ -1554,6 +1562,7 @@ mod tests {
                     text: "你好".to_owned(),
                     tokens: 42,
                     performance: None,
+                    translation: None,
                 }),
                 BASE + 2,
             )
@@ -1591,6 +1600,7 @@ mod tests {
                     text: "迟到正文".to_owned(),
                     tokens: 1,
                     performance: None,
+                    translation: None,
                 }),
                 BASE + 3,
             )
@@ -1805,6 +1815,7 @@ mod tests {
                         text: "迟到".to_owned(),
                         tokens: 3,
                         performance: None,
+                        translation: None,
                     }),
                     BASE + 3,
                 )
@@ -1963,6 +1974,7 @@ mod tests {
                 text: "正文".to_owned(),
                 tokens: 0,
                 performance: None,
+                translation: None,
             }),
             BASE + 2,
         );

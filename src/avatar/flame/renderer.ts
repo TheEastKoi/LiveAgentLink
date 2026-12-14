@@ -30,58 +30,22 @@ void main() {
 }
 `;
 
-const FLAME_FRAGMENT_SHADER = `
+const FIELD_FRAGMENT_SHADER = `
 precision highp float;
 
 varying vec2 vUv;
 
 uniform sampler2D uLive2dTex;
-uniform float uTime;
 uniform float uAspect;
-uniform int uPass;        // 0=behind, 1=front
-uniform int uLayerMode;   // 0=wrap, 1=behind, 2=front
-uniform vec3 uPrimaryColor;
-uniform vec3 uOuterColor;
-uniform vec3 uCoreColor;
-uniform float uIntensity;
 uniform float uSpread;
 uniform float uFlameHeight;
-uniform float uSpeed;
-uniform float uRimGlow;
-uniform float uEmbers;
-uniform float uOpacity;
-uniform vec2 uCharBounds; // (bottomV, topV) in WebGL UV space
+uniform vec2 uCharBounds;
 uniform float uZoneTop;
 uniform float uZoneMid;
 uniform float uZoneBottom;
 
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float noise2(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-float fbm(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-  for (int i = 0; i < 4; i++) {
-    v += a * noise2(p);
-    p = rot * p * 2.03 + vec2(13.1, 7.7);
-    a *= 0.5;
-  }
-  return v;
+float sampleAlpha(vec2 uv) {
+  return texture2D(uLive2dTex, clamp(uv, 0.0, 1.0)).a;
 }
 
 float computeZoneGain(float v) {
@@ -93,94 +57,271 @@ float computeZoneGain(float v) {
   return mix(g1, uZoneBottom, midToBot);
 }
 
-float sampleBodyAlpha(vec2 uv) {
-  return texture2D(uLive2dTex, clamp(uv, 0.0, 1.0)).a;
-}
-
-float computeAuraField(vec2 uv, float t, float n1, float n2) {
-  float r = (0.048 * uSpread);
-  vec2 px = vec2(r / max(0.35, uAspect), r);
-
-  float sway = (n1 - 0.5) * 2.0;
-  float turb = (n2 - 0.5) * 2.0;
-
-  // 紧贴人物外缘的内环高光与多向膨胀，同时按源采样点局部权重加权
-  float rawRing = 0.0;
-  float weightedRing = 0.0;
-  vec2 r0 = uv + vec2( px.x * 0.28,  0.0);
-  vec2 r1 = uv + vec2(-px.x * 0.28,  0.0);
-  vec2 r2 = uv + vec2( 0.0,  px.y * 0.28);
-  vec2 r3 = uv + vec2( 0.0, -px.y * 0.34);
-  vec2 r4 = uv + vec2( px.x * 0.22, -px.y * 0.24);
-  vec2 r5 = uv + vec2(-px.x * 0.22, -px.y * 0.24);
-  float a0 = sampleBodyAlpha(r0); rawRing += a0; weightedRing += a0 * computeZoneGain(r0.y);
-  float a1 = sampleBodyAlpha(r1); rawRing += a1; weightedRing += a1 * computeZoneGain(r1.y);
-  float a2 = sampleBodyAlpha(r2); rawRing += a2; weightedRing += a2 * computeZoneGain(r2.y);
-  float a3 = sampleBodyAlpha(r3); rawRing += a3; weightedRing += a3 * computeZoneGain(r3.y);
-  float a4 = sampleBodyAlpha(r4); rawRing += a4; weightedRing += a4 * computeZoneGain(r4.y);
-  float a5 = sampleBodyAlpha(r5); rawRing += a5; weightedRing += a5 * computeZoneGain(r5.y);
-  rawRing /= 6.0;
-  weightedRing /= 6.0;
-  float avgZoneRing = rawRing > 0.001 ? weightedRing / rawRing : 0.0;
-
-  // 向上升腾的多层流体火舌（采样点向下方及外侧回溯，叠加 FBM 涡流）
-  float rawPlume = 0.0;
-  float weightedPlume = 0.0;
-  float wSum = 0.0;
-  for (int i = 1; i <= 8; i++) {
-    float fi = float(i) / 8.0;
-    float rise = fi * 1.65 * uFlameHeight;
-    float jitterX = sway * (0.28 + fi * 0.72) + sin(uv.y * 18.0 - t * 4.5 + fi * 4.0) * 0.14;
-    float jitterY = rise + turb * 0.22 * fi;
-    vec2 sUv1 = uv + vec2((jitterX + 0.32 * fi) * px.x, -jitterY * px.y);
-    vec2 sUv2 = uv + vec2((jitterX - 0.32 * fi) * px.x, -jitterY * px.y);
-    float s1 = sampleBodyAlpha(sUv1);
-    float s2 = sampleBodyAlpha(sUv2);
-    float g1 = computeZoneGain(sUv1.y);
-    float g2 = computeZoneGain(sUv2.y);
-    float weight = (1.0 - fi * 0.72);
-    rawPlume += max(s1, s2) * weight;
-    weightedPlume += max(s1 * g1, s2 * g2) * weight;
-    wSum += weight;
+float ringMax8(vec2 uv, vec2 r, inout float zoneSum, inout float weightSum) {
+  float m = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float ang = float(i) * 0.78539816;
+    vec2 dir = vec2(cos(ang), sin(ang));
+    vec2 suv = uv + dir * r;
+    float a = sampleAlpha(suv);
+    m = max(m, a);
+    zoneSum += a * computeZoneGain(suv.y);
+    weightSum += a;
   }
-  rawPlume /= max(0.001, wSum);
-  weightedPlume /= max(0.001, wSum);
-  float avgZonePlume = rawPlume > 0.001 ? weightedPlume / rawPlume : 0.0;
-
-  // 局部侵蚀火舌，避免出现单调椭圆糊边
-  float lickNoise = smoothstep(0.24, 0.78, n1 * 0.65 + n2 * 0.35);
-  float bodyMask = sampleBodyAlpha(uv) * computeZoneGain(uv.y);
-  float innerGlow = smoothstep(0.06, 0.45, rawRing) * (0.85 + 0.3 * n2) * avgZoneRing;
-  float flames = smoothstep(0.05, 0.68, rawPlume * (0.62 + 0.78 * lickNoise)) * avgZonePlume;
-  float outerAura = max(innerGlow * 0.95, flames * 1.12);
-
-  // 人物实心内部略微压低背后火焰，但保留边缘穿插感
-  return max(outerAura, bodyMask * 0.42);
+  return m;
 }
 
-float computeEmbers(vec2 uv, float t, float maskHere) {
-  if (uEmbers <= 0.01) return 0.0;
-  float glow = 0.0;
-  for (int layer = 0; layer < 2; layer++) {
+float ringMin8(vec2 uv, vec2 r) {
+  float m = 1.0;
+  for (int i = 0; i < 8; i++) {
+    float ang = float(i) * 0.78539816;
+    vec2 dir = vec2(cos(ang), sin(ang));
+    m = min(m, sampleAlpha(uv + dir * r));
+  }
+  return m;
+}
+
+void main() {
+  float safeAspect = max(0.35, uAspect);
+  float bodyAlpha = sampleAlpha(vUv);
+
+  float zoneSum = bodyAlpha * computeZoneGain(vUv.y);
+  float weightSum = bodyAlpha;
+
+  // R: Smooth isotropic silhouette proximity envelope (2 concentric 8-dir rings + bodyAlpha)
+  vec2 rInner = vec2(0.022 * uSpread / safeAspect, 0.022 * uSpread);
+  vec2 rOuter = vec2(0.054 * uSpread / safeAspect, 0.054 * uSpread);
+  float ring1 = ringMax8(vUv, rInner, zoneSum, weightSum);
+  float ring2 = ringMax8(vUv, rOuter, zoneSum, weightSum);
+  float nearField = clamp(max(bodyAlpha, max(ring1 * 0.76, ring2 * 0.44)), 0.0, 1.0);
+
+  // G: Smooth upward-rising plume envelope marching 12 steps downward
+  vec2 plumeSpan = vec2(0.048 * uSpread / safeAspect, 0.048 * uSpread);
+  float plumeMax = 0.0;
+  float plumeAvg = 0.0;
+  float plumeWeightTotal = 0.0;
+  for (int i = 1; i <= 12; i++) {
+    float fi = float(i) / 12.0;
+    float rise = fi * 1.95 * uFlameHeight;
+    float lat = 0.26 * fi;
+    vec2 suvC = vUv + vec2(0.0, -rise * plumeSpan.y);
+    vec2 suvL = vUv + vec2(-lat * plumeSpan.x, -rise * plumeSpan.y);
+    vec2 suvR = vUv + vec2(lat * plumeSpan.x, -rise * plumeSpan.y);
+    float sC = sampleAlpha(suvC);
+    float sL = sampleAlpha(suvL);
+    float sR = sampleAlpha(suvR);
+    float s = max(sC, max(sL, sR) * 0.88);
+    float w = pow(1.0 - fi * 0.92, 0.85);
+    plumeMax = max(plumeMax, s * w);
+    plumeAvg += s * w;
+    plumeWeightTotal += w;
+    zoneSum += sC * w * computeZoneGain(suvC.y);
+    zoneSum += sL * w * 0.5 * computeZoneGain(suvL.y);
+    zoneSum += sR * w * 0.5 * computeZoneGain(suvR.y);
+    weightSum += (sC + (sL + sR) * 0.5) * w;
+  }
+  plumeAvg /= max(0.001, plumeWeightTotal);
+  float plumeField = clamp(max(nearField * 0.82, mix(plumeAvg, plumeMax, 0.65)), 0.0, 1.0);
+
+  // B: Source-weighted zone gain packed into [0..1] by dividing by 2.0 (supports up to 2.0)
+  float zoneAvg = weightSum > 0.002 ? (zoneSum / weightSum) : computeZoneGain(vUv.y);
+  float zonePacked = clamp(zoneAvg * 0.5, 0.0, 1.0);
+
+  // A: Smooth 8-direction inward erosion mask for crisp rim lighting
+  vec2 rimR1 = vec2(0.0055 * uSpread / safeAspect, 0.0055 * uSpread);
+  vec2 rimR2 = vec2(0.0135 * uSpread / safeAspect, 0.0135 * uSpread);
+  float erode1 = ringMin8(vUv, rimR1);
+  float erode2 = ringMin8(vUv, rimR2);
+  float thinRim = clamp(bodyAlpha - erode1, 0.0, 1.0);
+  float glowRim = clamp(bodyAlpha - erode2, 0.0, 1.0);
+  float rimField = clamp(thinRim * 0.72 + glowRim * 0.42, 0.0, 1.0);
+
+  gl_FragColor = vec4(nearField, plumeField, zonePacked, rimField);
+}
+`;
+
+const FLAME_FRAGMENT_SHADER = `
+precision highp float;
+
+varying vec2 vUv;
+
+uniform sampler2D uLive2dTex;
+uniform sampler2D uFieldTex;
+uniform float uTime;
+uniform float uAspect;
+uniform int uPass;        // 0=behind, 1=front
+uniform int uLayerMode;   // 0=wrap, 1=behind, 2=front
+uniform vec3 uPrimaryColor;
+uniform vec3 uOuterColor;
+uniform vec3 uCoreColor;
+uniform float uIntensity;
+uniform float uSpread;
+uniform float uFlameHeight;
+uniform float uSharpness;
+uniform float uDetail;
+uniform float uSpeed;
+uniform float uRimGlow;
+uniform float uEmbers;
+uniform float uOpacity;
+uniform vec2 uCharBounds; // (bottomV, topV) in WebGL UV space
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+
+// 2D Simplex Noise (eliminates square grid artifacts)
+vec3 mod289_3(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec2 mod289_2(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec3 permute(vec3 x) { return mod289_3(((x * 34.0) + 1.0) * x); }
+
+float snoise(vec2 v) {
+  const vec4 C = vec4(
+    0.211324865405187,
+    0.366025403784439,
+   -0.577350269189626,
+    0.024390243902439
+  );
+  vec2 i = floor(v + dot(v, C.yy));
+  vec2 x0 = v - i + dot(i, C.xx);
+  vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+  vec4 x12 = x0.xyxy + C.xxzz;
+  x12.xy -= i1;
+  i = mod289_2(i);
+  vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+  vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
+  m = m * m;
+  m = m * m;
+  vec3 x = 2.0 * fract(p * C.www) - 1.0;
+  vec3 h = abs(x) - 0.5;
+  vec3 ox = floor(x + 0.5);
+  vec3 a0 = x - ox;
+  m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+  vec3 g;
+  g.x = a0.x * x0.x + h.x * x0.y;
+  g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+  return 130.0 * dot(m, g);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  for (int i = 0; i < 4; i++) {
+    v += a * (snoise(p) * 0.5 + 0.5);
+    p = rot * p * 2.04 + vec2(17.1, 9.3);
+    a *= 0.5;
+  }
+  return v;
+}
+
+float ridgedFbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.55;
+  float w = 1.0;
+  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  for (int i = 0; i < 4; i++) {
+    float r = 1.0 - abs(snoise(p));
+    r = r * r;
+    r *= w;
+    w = clamp(r * 1.45, 0.0, 1.0);
+    v += a * r;
+    p = rot * p * 2.12 + vec2(11.7, 23.4);
+    a *= 0.5;
+  }
+  return clamp(v, 0.0, 1.0);
+}
+
+// 3-layer velocity-tilted streaked sharp embers
+void computeEmbers(vec2 uv, float t, float zoneMask, out vec3 emberColor, out float emberAlpha) {
+  emberColor = vec3(0.0);
+  emberAlpha = 0.0;
+  if (uEmbers <= 0.01 || zoneMask <= 0.02) return;
+
+  float safeAspect = max(0.35, uAspect);
+  float totalSpark = 0.0;
+  float totalHot = 0.0;
+
+  for (int layer = 0; layer < 3; layer++) {
     float fl = float(layer);
-    float scale = 18.0 + fl * 12.0;
-    vec2 p = vec2(uv.x * uAspect * scale, uv.y * scale - t * (1.8 + fl * 0.9));
+    float scaleX = (22.0 + fl * 14.0) * (0.75 + 0.25 * uDetail);
+    float scaleY = scaleX * 0.58;
+    float driftX = sin(uv.y * (5.0 + fl * 2.0) - t * (1.8 + fl * 0.6) + fl) * 0.35;
+    vec2 p = vec2(uv.x * safeAspect * scaleX + driftX, uv.y * scaleY - t * (2.2 + fl * 1.15));
     vec2 cell = floor(p);
     vec2 f = fract(p);
-    float rnd = hash21(cell + fl * 37.0);
-    if (rnd > 0.80) {
+    float rnd = hash21(cell + fl * 41.7);
+    float threshold = 0.86 - min(0.12, uEmbers * 0.06);
+    if (rnd > threshold) {
+      float phase = rnd * 37.0;
+      float vx = sin(t * (2.4 + fl * 0.7) + phase) * 0.26;
       vec2 center = vec2(
-        0.5 + sin(t * 2.5 + rnd * 24.0) * 0.22,
-        fract(rnd * 17.3) * 0.6 + 0.2
+        0.5 + vx,
+        0.22 + fract(rnd * 19.3) * 0.56
       );
-      float dist = length(f - center);
-      float life = 0.45 + 0.55 * sin(t * 5.0 + rnd * 31.0);
-      float spark = smoothstep(0.16, 0.01, dist) * life;
-      glow += spark;
+      vec2 d = f - center;
+      // Tilt spark along local horizontal drift velocity and stretch vertically into sharp streak
+      float tilt = vx * 0.85;
+      vec2 td = vec2(d.x - d.y * tilt, d.y);
+      td.x *= 2.4;
+      td.y *= 0.72;
+      float dist = length(td);
+      float life = 0.35 + 0.65 * pow(0.5 + 0.5 * sin(t * (5.5 + fl * 1.8) + phase), 1.6);
+      float radius = mix(0.15, 0.09, clamp(uSharpness, 0.2, 1.0)) * (1.0 - fl * 0.16);
+      float halo = smoothstep(radius * 1.8, radius * 0.25, dist) * life;
+      float hot = smoothstep(radius * 0.65, 0.0, dist) * life;
+      totalSpark += halo * (0.85 - fl * 0.16);
+      totalHot += hot * (1.0 - fl * 0.15);
     }
   }
-  float zone = clamp(maskHere * 1.8, 0.0, 1.0);
-  return glow * zone * uEmbers;
+
+  float zone = clamp(zoneMask * 1.6, 0.0, 1.0);
+  float sparkStrength = totalSpark * zone * uEmbers;
+  float hotStrength = totalHot * zone * uEmbers;
+  emberAlpha = clamp(sparkStrength * 0.85 + hotStrength, 0.0, 1.0);
+  vec3 sparkHue = mix(uPrimaryColor, uCoreColor, clamp(hotStrength * 1.4, 0.0, 1.0));
+  emberColor = mix(sparkHue, vec3(1.0), clamp(hotStrength * 0.85, 0.0, 1.0));
+}
+
+void compositeFlames(
+  float bloomField,
+  float outerField,
+  float wispField,
+  float midField,
+  float coreField,
+  float nMacro,
+  float nRidge,
+  float nMicro,
+  float edgeSoft,
+  float intensity,
+  out vec3 col,
+  out float alpha
+) {
+  // Layer 1: Soft outer luminous bloom
+  float bloom = smoothstep(0.08, 0.82, bloomField) * 0.30 * clamp(intensity, 0.2, 1.5);
+
+  // Layer 2: Crisp outer flame tongues + detached floating curls
+  float outerMask = smoothstep(0.46 - edgeSoft, 0.46 + edgeSoft, outerField);
+  float wispMask = smoothstep(0.58 - edgeSoft * 0.85, 0.58 + edgeSoft * 0.85, wispField);
+  float flameBody = max(outerMask, wispMask * 0.92);
+
+  // Layer 3: Vivid mid-layer swirling ribbons + ridged spines
+  float midMask = smoothstep(0.56 - edgeSoft * 0.8, 0.56 + edgeSoft * 0.8, midField) * flameBody;
+
+  // Layer 4: Incandescent core along silhouette roots and flame spines
+  float coreMask = smoothstep(0.68 - edgeSoft * 0.7, 0.68 + edgeSoft * 0.7, coreField) * flameBody;
+
+  vec3 outerTone = mix(uOuterColor, uPrimaryColor, 0.22 + 0.28 * nMacro);
+  vec3 midTone = mix(uPrimaryColor, uCoreColor, clamp(0.18 + 0.48 * nRidge + 0.18 * nMicro, 0.0, 1.0));
+  vec3 coreTone = mix(uCoreColor, vec3(1.0), 0.35);
+
+  col = outerTone;
+  col = mix(col, outerTone * 1.15, flameBody);
+  col = mix(col, midTone, midMask);
+  col = mix(col, coreTone, coreMask);
+
+  alpha = clamp(max(bloom, flameBody * 0.96), 0.0, 1.0);
 }
 
 void main() {
@@ -189,76 +330,165 @@ void main() {
     return;
   }
 
+  float safeAspect = max(0.35, uAspect);
   float t = uTime * uSpeed;
-  vec2 noiseUv = vec2(vUv.x * uAspect * 5.8, vUv.y * 5.2 - t * 1.45);
-  float n1 = fbm(noiseUv);
-  float n2 = fbm(noiseUv * 1.85 + vec2(sin(t * 0.7) * 0.8, -t * 1.1));
+  float detail = clamp(uDetail, 0.3, 1.5);
+  float sharpness = clamp(uSharpness, 0.2, 1.0);
+  float edgeSoft = mix(0.18, 0.026, sharpness);
 
-  float zoneHere = computeZoneGain(vUv.y);
-  float bodyAlpha = sampleBodyAlpha(vUv);
+  // Anisotropic UV coordinates: ~2.5x horizontal compression yields slender vertical tongues
+  vec2 flowUv = vec2(vUv.x * safeAspect * 7.8 * detail, vUv.y * 3.1 * detail - t * 1.85);
 
-  float heat = 0.0;
-  float emberZone = bodyAlpha * zoneHere;
+  // 2-stage upward domain warping
+  vec2 q = vec2(
+    fbm(flowUv + vec2(0.0, 0.0)) - 0.5,
+    fbm(flowUv + vec2(5.2, 1.3) - vec2(0.0, t * 0.45)) - 0.5
+  );
+  vec2 warpedUv = flowUv + q * vec2(1.45, 0.95);
+  float nMacro = fbm(warpedUv);
+  float nRidge = ridgedFbm(warpedUv * 1.35 + vec2(0.0, -t * 0.75));
+  float nMicro = ridgedFbm(warpedUv * 2.45 + vec2(q.y * 1.1, -t * 1.35));
+
+  // Unwarped field (tight silhouette core attachment) & domain-warped field lookups
+  vec4 fBase = texture2D(uFieldTex, vUv);
+  float bodyAlpha = texture2D(uLive2dTex, vUv).a;
+
+  // Attenuate spatial warp inside solid character silhouette so inner core stays anchored
+  float outerWeight = 1.0 - smoothstep(0.15, 0.88, bodyAlpha);
+  vec2 warpAmp = vec2(0.028 * uSpread / safeAspect, 0.036 * max(0.5, uFlameHeight)) * (0.35 + 0.65 * outerWeight);
+  vec2 fieldWarp = vec2(
+    (q.x * 1.35 + (nMacro - 0.5) * 0.65) * warpAmp.x,
+    (-(abs(q.y) * 0.6 + nRidge * 0.45)) * warpAmp.y
+  );
+
+  vec4 fWarped = texture2D(uFieldTex, clamp(vUv + fieldWarp, 0.0, 1.0));
+  vec4 fWisp = texture2D(
+    uFieldTex,
+    clamp(vUv + fieldWarp * 1.45 + vec2(0.0, -0.022 * uFlameHeight), 0.0, 1.0)
+  );
+
+  float nearBase = fBase.r;
+  float zoneBase = fBase.b * 2.0;
+  float rimBase = fBase.a;
+
+  float nearWarped = fWarped.r;
+  float plumeWarped = fWarped.g;
+  float zoneWarped = fWarped.b * 2.0;
+
+  float plumeWisp = fWisp.g;
+  float zoneWisp = fWisp.b * 2.0;
+
+  float effectiveZone = max(zoneWarped, zoneBase * 0.6);
+  float intScale = clamp(uIntensity, 0.2, 2.0);
+  float intBoost = 0.58 + 0.52 * intScale;
+
+  // Upper/outer erosion cutouts so flame tips split into sharp licking filaments
+  float outerCutWeight = clamp(1.0 - nearBase * 1.15, 0.0, 1.0);
+  float holeMask = smoothstep(0.55, 0.85, 1.0 - nRidge * 0.65 - nMicro * 0.35) * outerCutWeight;
+
+  vec3 outColor = vec3(0.0);
+  float outAlpha = 0.0;
 
   if (uPass == 0) {
-    // Behind Pass：完整包裹于人物背后的流体升腾烈焰
-    float aura = computeAuraField(vUv, t, n1, n2);
-    emberZone = max(bodyAlpha * zoneHere, aura * 0.8);
-    float sparks = computeEmbers(vUv, t, emberZone);
-    heat = aura * uIntensity + sparks * 0.95;
-  } else {
-    // Front Pass
-    if (uLayerMode == 2) {
-      // 纯前景模式：全套火焰均在人物前方
-      float aura = computeAuraField(vUv, t, n1, n2);
-      emberZone = max(bodyAlpha * zoneHere, aura * 0.8);
-      float rim = 0.0;
-      if (uRimGlow > 0.01) {
-        vec2 o = vec2(0.012 * uSpread / max(0.35, uAspect), 0.012 * uSpread);
-        float inner = min(
-          min(sampleBodyAlpha(vUv + vec2(o.x, 0.0)), sampleBodyAlpha(vUv - vec2(o.x, 0.0))),
-          min(sampleBodyAlpha(vUv + vec2(0.0, o.y)), sampleBodyAlpha(vUv - vec2(0.0, o.y)))
-        );
-        rim = clamp(bodyAlpha - inner, 0.0, 1.0) * zoneHere * (0.85 + 0.4 * n2) * uRimGlow * 1.35;
-      }
-      float sparks = computeEmbers(vUv, t, emberZone);
-      heat = aura * uIntensity + rim + sparks * 1.1;
-    } else if (uLayerMode == 0) {
-      // Wrap 环绕模式：前景只画边缘贴光 + 漂浮火星（不糊住五官与服饰细节）
-      float rim = 0.0;
-      if (uRimGlow > 0.01) {
-        vec2 o1 = vec2(0.0085 * uSpread / max(0.35, uAspect), 0.0085 * uSpread);
-        vec2 o2 = o1 * 1.85;
-        float erode1 = min(
-          min(sampleBodyAlpha(vUv + vec2(o1.x, 0.0)), sampleBodyAlpha(vUv - vec2(o1.x, 0.0))),
-          min(sampleBodyAlpha(vUv + vec2(0.0, o1.y)), sampleBodyAlpha(vUv - vec2(0.0, o1.y)))
-        );
-        float erode2 = min(
-          min(sampleBodyAlpha(vUv + vec2(o2.x, 0.0)), sampleBodyAlpha(vUv - vec2(o2.x, 0.0))),
-          min(sampleBodyAlpha(vUv + vec2(0.0, o2.y)), sampleBodyAlpha(vUv - vec2(0.0, o2.y)))
-        );
-        float edge = clamp(bodyAlpha - erode1 * 0.65 - erode2 * 0.35, 0.0, 1.0) * zoneHere;
-        float halo = smoothstep(0.05, 0.6, computeAuraField(vUv, t, n1, n2)) * (1.0 - bodyAlpha) * 0.32;
-        rim = (edge * (0.95 + 0.45 * n2) + halo) * uRimGlow * 1.25;
-        emberZone = clamp(edge + halo, 0.0, 1.0);
-      }
-      float sparks = computeEmbers(vUv, t, max(emberZone, bodyAlpha * zoneHere * 0.35));
-      heat = rim + sparks * 1.15;
+    // Behind Pass: Multi-layer sharp rising aura
+    float baseEnvelope = max(nearBase * 0.94, plumeWarped * 1.06);
+    float outerField = baseEnvelope * zoneWarped * intBoost * (0.48 + 0.58 * nMacro + 0.42 * nRidge) - holeMask * 0.34;
+    float wispField = plumeWisp * zoneWisp * intBoost * (0.35 + 0.82 * nRidge * nMicro) * (1.0 - nearBase * 0.7) - holeMask * 0.25;
+    float midField = max(nearBase * 0.82, plumeWarped * 0.95) * zoneWarped * intBoost * (0.34 + 0.68 * nRidge + 0.24 * nMicro) - holeMask * 0.28;
+    float coreField = max(nearBase * 0.96, nearWarped * 0.62) * max(zoneBase, zoneWarped * 0.7) * (0.62 + 0.46 * nRidge) * (0.75 + 0.25 * intScale);
+    float bloomField = max(nearBase * 0.85, plumeWarped) * zoneWarped * intScale * (0.65 + 0.35 * nMacro);
+
+    compositeFlames(
+      bloomField, outerField, wispField, midField, coreField,
+      nMacro, nRidge, nMicro, edgeSoft, intScale,
+      outColor, outAlpha
+    );
+
+    vec3 emberCol;
+    float emberAlpha;
+    computeEmbers(vUv, t, max(nearBase * zoneBase, outAlpha), emberCol, emberAlpha);
+    outColor = mix(outColor, emberCol, clamp(emberAlpha * 0.92, 0.0, 1.0));
+    outAlpha = max(outAlpha, emberAlpha);
+  } else if (uLayerMode == 2) {
+    // Pure Front Mode: Full multi-layer sharp flames + rim + embers in front
+    float baseEnvelope = max(nearBase * 0.94, plumeWarped * 1.06);
+    float outerField = baseEnvelope * zoneWarped * intBoost * (0.48 + 0.58 * nMacro + 0.42 * nRidge) - holeMask * 0.34;
+    float wispField = plumeWisp * zoneWisp * intBoost * (0.35 + 0.82 * nRidge * nMicro) * (1.0 - nearBase * 0.7) - holeMask * 0.25;
+    float midField = max(nearBase * 0.82, plumeWarped * 0.95) * zoneWarped * intBoost * (0.34 + 0.68 * nRidge + 0.24 * nMicro) - holeMask * 0.28;
+    float coreField = max(nearBase * 0.96, nearWarped * 0.62) * max(zoneBase, zoneWarped * 0.7) * (0.62 + 0.46 * nRidge) * (0.75 + 0.25 * intScale);
+    float bloomField = max(nearBase * 0.85, plumeWarped) * zoneWarped * intScale * (0.65 + 0.35 * nMacro);
+
+    compositeFlames(
+      bloomField, outerField, wispField, midField, coreField,
+      nMacro, nRidge, nMicro, edgeSoft, intScale,
+      outColor, outAlpha
+    );
+
+    if (uRimGlow > 0.01) {
+      float rimPower = rimBase * zoneBase * (0.68 + 0.52 * nRidge) * uRimGlow * 1.35;
+      float rimMask = smoothstep(0.18 - edgeSoft * 0.4, 0.38 + edgeSoft * 0.4, rimPower);
+      vec3 rimCol = mix(uPrimaryColor, uCoreColor, smoothstep(0.45, 0.95, rimPower));
+      outColor = mix(outColor, rimCol, rimMask * 0.85);
+      outAlpha = max(outAlpha, rimMask * 0.9);
     }
+
+    vec3 emberCol;
+    float emberAlpha;
+    computeEmbers(vUv, t, max(nearBase * zoneBase, outAlpha), emberCol, emberAlpha);
+    outColor = mix(outColor, emberCol, clamp(emberAlpha, 0.0, 1.0));
+    outAlpha = max(outAlpha, emberAlpha);
+  } else if (uLayerMode == 0) {
+    // Wrap Mode (Front Pass): Flickering sharp rim + foreground wrapping flame wisps + face protection
+    float charSpan = max(0.08, uCharBounds.y - uCharBounds.x);
+    float headDist = clamp((uCharBounds.y - vUv.y) / charSpan, 0.0, 1.0);
+    // Protect upper 38% interior (face/eyes) from foreground flame overlap while keeping outer edge wisps crisp
+    float interiorFace = smoothstep(0.38, 0.14, headDist) * smoothstep(0.25, 0.85, bodyAlpha) * (1.0 - smoothstep(0.08, 0.42, rimBase));
+    float wrapMask = 1.0 - interiorFace * 0.88;
+
+    // 1) Crisp flickering silhouette rim light
+    float rimIntensity = 0.0;
+    vec3 rimCol = uPrimaryColor;
+    if (uRimGlow > 0.01) {
+      float rimSignal = rimBase * zoneBase * (0.72 + 0.55 * nRidge + 0.25 * nMicro) * uRimGlow;
+      float rimSharp = smoothstep(0.14 - edgeSoft * 0.35, 0.36 + edgeSoft * 0.35, rimSignal);
+      float rimHot = smoothstep(0.42, 0.88, rimSignal);
+      rimIntensity = clamp(rimSharp * 0.92 + rimBase * zoneBase * uRimGlow * 0.24, 0.0, 1.0);
+      rimCol = mix(uPrimaryColor, mix(uCoreColor, vec3(1.0), 0.3), rimHot);
+    }
+
+    // 2) Foreground curling flame wisps licking around sleeves/skirt/outer silhouette
+    float curlBand = smoothstep(0.04, 0.45, rimBase + (1.0 - bodyAlpha) * 0.55);
+    float wispDrive = max(nearWarped * 0.85, plumeWarped * 0.92) * zoneWarped * intBoost * wrapMask * curlBand;
+    float frontWispField = wispDrive * (0.28 + 0.78 * nRidge + 0.28 * nMicro) - holeMask * 0.24;
+    float frontWispMask = smoothstep(0.64 - edgeSoft * 0.8, 0.64 + edgeSoft * 0.8, frontWispField) * (0.45 + 0.55 * clamp(uRimGlow, 0.2, 1.2));
+    float frontWispCore = smoothstep(0.76 - edgeSoft * 0.6, 0.76 + edgeSoft * 0.6, frontWispField) * frontWispMask;
+    vec3 wispCol = mix(uOuterColor, uPrimaryColor, 0.55 + 0.45 * nRidge);
+    wispCol = mix(wispCol, uCoreColor, frontWispCore * 0.85);
+
+    outColor = rimCol;
+    outAlpha = rimIntensity;
+    if (frontWispMask > 0.005) {
+      outColor = mix(outColor, wispCol, frontWispMask);
+      outAlpha = max(outAlpha, frontWispMask * 0.88);
+    }
+
+    // 3) Foreground sharp streaked embers
+    vec3 emberCol;
+    float emberAlpha;
+    float emberZone = max(rimBase * zoneBase, nearBase * zoneBase * 0.42 * wrapMask);
+    computeEmbers(vUv, t, emberZone, emberCol, emberAlpha);
+    outColor = mix(outColor, emberCol, clamp(emberAlpha, 0.0, 1.0));
+    outAlpha = max(outAlpha, emberAlpha);
   }
 
-  float alpha = clamp(smoothstep(0.04, 0.72, heat) * uOpacity, 0.0, 1.0);
-  if (alpha <= 0.003) {
+  float finalAlpha = clamp(outAlpha * uOpacity, 0.0, 1.0);
+  if (finalAlpha <= 0.003) {
     gl_FragColor = vec4(0.0);
     return;
   }
 
-  // 三段色温映射：外焰 -> 主焰 -> 白炽焰心
-  vec3 col = mix(uOuterColor, uPrimaryColor, smoothstep(0.08, 0.58, heat));
-  col = mix(col, uCoreColor, smoothstep(0.58, 1.38, heat));
-  col *= (1.0 + clamp(heat - 0.65, 0.0, 1.0) * 0.45);
-
-  gl_FragColor = vec4(col * alpha, alpha);
+  vec3 finalRgb = clamp(outColor, 0.0, 1.0);
+  gl_FragColor = vec4(finalRgb * finalAlpha, finalAlpha);
 }
 `;
 
@@ -311,6 +541,10 @@ function syncTargetSize(target: HTMLCanvasElement, w: number, h: number): Canvas
   return target.getContext("2d");
 }
 
+function clampDim(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
 export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   const glCanvas = document.createElement("canvas");
   const gl = glCanvas.getContext("webgl", {
@@ -324,13 +558,19 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     return { rebindModel: () => {}, stop: () => {} };
   }
 
+  let fieldProg: WebGLProgram | null = null;
   let flameProg: WebGLProgram | null = null;
   let quadBuf: WebGLBuffer | null = null;
   let live2dTex: WebGLTexture | null = null;
+  let fieldTex: WebGLTexture | null = null;
+  let fieldFbo: WebGLFramebuffer | null = null;
+  let fieldW = 0;
+  let fieldH = 0;
 
   try {
+    fieldProg = linkProgram(gl, QUAD_VERTEX_SHADER, FIELD_FRAGMENT_SHADER);
     flameProg = linkProgram(gl, QUAD_VERTEX_SHADER, FLAME_FRAGMENT_SHADER);
-    if (!flameProg) throw new Error("flame program link failed");
+    if (!fieldProg || !flameProg) throw new Error("flame program link failed");
 
     quadBuf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
@@ -351,14 +591,40 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    fieldTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, fieldTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    fieldFbo = gl.createFramebuffer();
   } catch {
+    gl.deleteProgram(fieldProg);
     gl.deleteProgram(flameProg);
     gl.deleteBuffer(quadBuf);
     gl.deleteTexture(live2dTex);
+    gl.deleteTexture(fieldTex);
+    gl.deleteFramebuffer(fieldFbo);
     return { rebindModel: () => {}, stop: () => {} };
   }
 
+  // Pass 1 uniforms & attributes
+  const fLive2dTex = gl.getUniformLocation(fieldProg, "uLive2dTex");
+  const fAspect = gl.getUniformLocation(fieldProg, "uAspect");
+  const fSpread = gl.getUniformLocation(fieldProg, "uSpread");
+  const fFlameHeight = gl.getUniformLocation(fieldProg, "uFlameHeight");
+  const fCharBounds = gl.getUniformLocation(fieldProg, "uCharBounds");
+  const fZoneTop = gl.getUniformLocation(fieldProg, "uZoneTop");
+  const fZoneMid = gl.getUniformLocation(fieldProg, "uZoneMid");
+  const fZoneBottom = gl.getUniformLocation(fieldProg, "uZoneBottom");
+  const aFieldPos = gl.getAttribLocation(fieldProg, "aPos");
+  const aFieldUv = gl.getAttribLocation(fieldProg, "aUv");
+
+  // Pass 2 uniforms & attributes
   const uLive2dTex = gl.getUniformLocation(flameProg, "uLive2dTex");
+  const uFieldTex = gl.getUniformLocation(flameProg, "uFieldTex");
   const uTime = gl.getUniformLocation(flameProg, "uTime");
   const uAspect = gl.getUniformLocation(flameProg, "uAspect");
   const uPass = gl.getUniformLocation(flameProg, "uPass");
@@ -369,17 +635,51 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
   const uIntensity = gl.getUniformLocation(flameProg, "uIntensity");
   const uSpread = gl.getUniformLocation(flameProg, "uSpread");
   const uFlameHeight = gl.getUniformLocation(flameProg, "uFlameHeight");
+  const uSharpness = gl.getUniformLocation(flameProg, "uSharpness");
+  const uDetail = gl.getUniformLocation(flameProg, "uDetail");
   const uSpeed = gl.getUniformLocation(flameProg, "uSpeed");
   const uRimGlow = gl.getUniformLocation(flameProg, "uRimGlow");
   const uEmbers = gl.getUniformLocation(flameProg, "uEmbers");
   const uOpacity = gl.getUniformLocation(flameProg, "uOpacity");
   const uCharBounds = gl.getUniformLocation(flameProg, "uCharBounds");
-  const uZoneTop = gl.getUniformLocation(flameProg, "uZoneTop");
-  const uZoneMid = gl.getUniformLocation(flameProg, "uZoneMid");
-  const uZoneBottom = gl.getUniformLocation(flameProg, "uZoneBottom");
-
   const aQuadPos = gl.getAttribLocation(flameProg, "aPos");
   const aQuadUv = gl.getAttribLocation(flameProg, "aUv");
+
+  const ensureFieldTarget = (targetW: number, targetH: number): boolean => {
+    if (!fieldFbo || !fieldTex) return false;
+    if (fieldW !== targetW || fieldH !== targetH) {
+      fieldW = targetW;
+      fieldH = targetH;
+      gl.bindTexture(gl.TEXTURE_2D, fieldTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        fieldW,
+        fieldH,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        null,
+      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fieldFbo);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        fieldTex,
+        0,
+      );
+      const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!complete) {
+        fieldW = 0;
+        fieldH = 0;
+        return false;
+      }
+    }
+    return true;
+  };
 
   const danceCompositeCanvas = document.createElement("canvas");
   const danceCompositeCtx = danceCompositeCanvas.getContext("2d");
@@ -410,12 +710,12 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     const ch = hostCanvas.clientHeight || options.frontCanvas.clientHeight || 480;
     if (cw <= 0 || ch <= 0) return;
 
-    const dpr = Math.min(1.25, window.devicePixelRatio || 1);
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
     let renderW = Math.round(cw * dpr);
     let renderH = Math.round(ch * dpr);
     const maxDim = Math.max(renderW, renderH);
-    if (maxDim > 640) {
-      const s = 640 / maxDim;
+    if (maxDim > 1024) {
+      const s = 1024 / maxDim;
       renderW = Math.max(64, Math.round(renderW * s));
       renderH = Math.max(64, Math.round(renderH * s));
     }
@@ -521,6 +821,12 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     }
     lastSourceKind = sourceKind;
 
+    const targetFieldW = clampDim(renderW * 0.5, 64, 512);
+    const targetFieldH = clampDim(renderH * 0.5, 64, 512);
+    if (!ensureFieldTarget(targetFieldW, targetFieldH)) {
+      return;
+    }
+
     // 上传当前帧人物剪影（Live2D 或舞蹈视频帧）到 WebGL 纹理
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, live2dTex);
@@ -531,10 +837,39 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
       return;
     }
 
-    // 绑定火焰主程序参数
-    gl.viewport(0, 0, renderW, renderH);
+    const aspect = renderW / Math.max(1, renderH);
+
+    // Pass 1: Render silhouette distance/plume/zone/rim prepass into half-res FBO
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fieldFbo);
+    gl.viewport(0, 0, fieldW, fieldH);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
+    gl.useProgram(fieldProg);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.enableVertexAttribArray(aFieldPos);
+    gl.vertexAttribPointer(aFieldPos, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(aFieldUv);
+    gl.vertexAttribPointer(aFieldUv, 2, gl.FLOAT, false, 16, 8);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, live2dTex);
+    gl.uniform1i(fLive2dTex, 0);
+    gl.uniform1f(fAspect, aspect);
+    gl.uniform1f(fSpread, config.spread);
+    gl.uniform1f(fFlameHeight, config.flameHeight);
+    gl.uniform2f(fCharBounds, smoothBottomV, smoothTopV);
+    gl.uniform1f(fZoneTop, config.zoneTop);
+    gl.uniform1f(fZoneMid, config.zoneMid);
+    gl.uniform1f(fZoneBottom, config.zoneBottom);
+
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // Pass 2: Restore default framebuffer & full viewport for crisp layered flame rendering
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, renderW, renderH);
     gl.useProgram(flameProg);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
@@ -547,13 +882,17 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     gl.bindTexture(gl.TEXTURE_2D, live2dTex);
     gl.uniform1i(uLive2dTex, 0);
 
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, fieldTex);
+    gl.uniform1i(uFieldTex, 1);
+
     const [pr, pg, pb] = hexToRgb01(config.primaryColor);
     const [or, og, ob] = hexToRgb01(config.outerColor);
     const [cr, cg, cb] = hexToRgb01(config.coreColor);
     const layerCode = config.layerMode === "behind" ? 1 : config.layerMode === "front" ? 2 : 0;
 
     gl.uniform1f(uTime, (now - startTime) * 0.001);
-    gl.uniform1f(uAspect, renderW / Math.max(1, renderH));
+    gl.uniform1f(uAspect, aspect);
     gl.uniform1i(uLayerMode, layerCode);
     gl.uniform3f(uPrimaryColor, pr, pg, pb);
     gl.uniform3f(uOuterColor, or, og, ob);
@@ -561,14 +900,13 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
     gl.uniform1f(uIntensity, config.intensity);
     gl.uniform1f(uSpread, config.spread);
     gl.uniform1f(uFlameHeight, config.flameHeight);
+    gl.uniform1f(uSharpness, config.sharpness);
+    gl.uniform1f(uDetail, config.detail);
     gl.uniform1f(uSpeed, config.speed);
     gl.uniform1f(uRimGlow, config.rimGlow);
     gl.uniform1f(uEmbers, config.embers);
     gl.uniform1f(uOpacity, opacity);
     gl.uniform2f(uCharBounds, smoothBottomV, smoothTopV);
-    gl.uniform1f(uZoneTop, config.zoneTop);
-    gl.uniform1f(uZoneMid, config.zoneMid);
-    gl.uniform1f(uZoneBottom, config.zoneBottom);
 
     const drawBehind = config.layerMode !== "front";
     const drawFront = config.layerMode !== "behind";
@@ -660,6 +998,9 @@ export function startFlameAura(options: FlameAuraOptions): FlameAuraHandle {
       unhookDraw = null;
       clearCanvas2d(options.behindCanvas);
       clearCanvas2d(options.frontCanvas);
+      gl.deleteFramebuffer(fieldFbo);
+      gl.deleteTexture(fieldTex);
+      gl.deleteProgram(fieldProg);
       gl.deleteProgram(flameProg);
       gl.deleteBuffer(quadBuf);
       gl.deleteTexture(live2dTex);

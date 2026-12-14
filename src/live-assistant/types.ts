@@ -1,6 +1,32 @@
 import type { ActingPlan } from "../avatar/acting/types";
 
-export type AssistantEventType = "chat" | "gift" | "member" | "follow" | "like" | "stats" | "control" | "share";
+export type PlatformKind = "douyin" | "tiktok" | "bilibili" | "xiaohongshu" | "mock";
+
+export type AssistantEventType =
+  | "chat"
+  | "gift"
+  | "gift_combo"
+  | "member"
+  | "follow"
+  | "like"
+  | "stats"
+  | "control"
+  | "share"
+  | "subscribe";
+
+export interface GiftComboInfo {
+  id: string;
+  name: string;
+  repeatCount: number;
+  repeatEnd: boolean;
+  diamondValue: number;
+}
+
+export interface SubscribeInfo {
+  tier: string;
+  months: number;
+  label: string;
+}
 
 export interface AssistantUser {
   id: string;
@@ -17,13 +43,16 @@ export interface AssistantEvent {
   method: string;
   ts: number;
   roomId: string;
+  platform?: PlatformKind;
   content?: string | null;
   canReply: boolean;
   user: AssistantUser | null;
   gift?: { id: string; name: string; count: number; completed: boolean; diamondCount: number } | null;
+  combo?: GiftComboInfo | null;
   member?: { count: number; actionDescription: string } | null;
   like?: { count: number; total: number } | null;
   stats?: { online: number; cumulative: number; text: string } | null;
+  subscribe?: SubscribeInfo | null;
   controlStatus?: number | null;
 }
 
@@ -41,6 +70,13 @@ export interface PageEnvelope {
   title: string;
   hasInput: boolean;
   tabId: number;
+  wsOpen?: boolean;
+  wsUrl?: string;
+}
+
+export interface DanmakuStatus {
+  state: "connecting" | "connected" | "disconnected" | string;
+  detail: string;
 }
 
 export type RuleScope = "chat" | "gift" | "member" | "follow" | "like" | "level_up" | "any";
@@ -396,6 +432,20 @@ export interface AssistantConfig {
   svcPitch: number;
   /** 弹幕来源：direct=软件直连抖音弹幕服务器（无需浏览器插件）；extension=浏览器插件 */
   danmakuSource: "direct" | "extension";
+  /** Phase 3：多语种自动识别与对应语种回复 */
+  multilingualAutoReply: boolean;
+  /** Phase 3：开启跨语种字幕附带中文/英文双语副行 */
+  bilingualSubtitle: boolean;
+  /** Phase 3：亲密度称号与模板语种预设（zh / en / sg_bilingual） */
+  localePreset: "zh" | "en" | "sg_bilingual";
+  /** Phase 3：点歌曲库来源（qq / local_safe 无版权安全曲库） */
+  musicProviderMode: "qq" | "local_safe";
+  /** Phase 3：副歌高潮快唱模式 */
+  chorusHighlightEnabled: boolean;
+  /** Phase 3：默认副歌快唱时长（毫秒） */
+  chorusDefaultDurationMs: number;
+  /** Phase 3：暖场闲置时自动开一局轻小游戏 */
+  warmupAutoMinigame: boolean;
   configVersion: number;
 }
 
@@ -405,6 +455,8 @@ export interface LocalSourceInfo {
   name: string;
   /** 目录里是否已有对应的 AI 成品（可直接播放，无需重新转换） */
   converted: boolean;
+  highlightStartMs?: number;
+  highlightDurationMs?: number;
 }
 
 export function createDefaultAssistantConfig(): AssistantConfig {
@@ -523,6 +575,13 @@ export function createDefaultAssistantConfig(): AssistantConfig {
     svcSpk: "",
     svcPitch: 0,
     danmakuSource: "direct",
+    multilingualAutoReply: false,
+    bilingualSubtitle: false,
+    localePreset: "zh",
+    musicProviderMode: "qq",
+    chorusHighlightEnabled: false,
+    chorusDefaultDurationMs: 25000,
+    warmupAutoMinigame: false,
     configVersion: 4,
   };
 }
@@ -586,6 +645,8 @@ export interface Song {
   playMode?: "player" | "sing";
   /** 本地音源路径；非空表示不通过 QQ 音乐下载 */
   localPath?: string;
+  highlightStartMs?: number;
+  highlightDurationMs?: number;
 }
 
 export interface SongSnapshot {
@@ -593,5 +654,98 @@ export interface SongSnapshot {
   queue: Song[];
   elapsedMs: number;
   lastError: string;
+}
+
+export interface PersonaPreset {
+  id: string;
+  label: string;
+  promptPatch: string;
+  ttsOverride?: string | null;
+  defaultDurationSec: number;
+}
+
+export interface PersonaModifier {
+  id: string;
+  label: string;
+  promptPatch: string;
+  ttsOverride?: string | null;
+  startedAt: number;
+  expiresAt: number;
+}
+
+export interface PersonaModifierSnapshot {
+  presets: PersonaPreset[];
+  active: PersonaModifier[];
+}
+
+export type MiniGameKind = "emoji_guess" | "trivia" | "twenty_questions";
+export type MiniGameStatus = "idle" | "running" | "won" | "expired";
+
+export interface MiniGameSnapshot {
+  status: MiniGameStatus;
+  kind?: MiniGameKind | null;
+  prompt: string;
+  hint: string;
+  remainingSec: number;
+  questionsUsed: number;
+  winnerNickname?: string | null;
+  revealedAnswer?: string | null;
+}
+
+export interface SafetyConfig {
+  enabled: boolean;
+  blockSlurs: boolean;
+  sanitizeNicknames: boolean;
+  customBlockedWords: string[];
+}
+
+export interface SafetyVerdict {
+  allowed: boolean;
+  reason?: string | null;
+}
+
+export interface ConversionRecord {
+  id: string;
+  actionKind: string;
+  actionLabel: string;
+  triggeredAt: number;
+  windowEndAt: number;
+  likesDelta: number;
+  chatsDelta: number;
+  followsDelta: number;
+  diamondsDelta: number;
+}
+
+export interface ActionAttributionStat {
+  actionKind: string;
+  actionLabel: string;
+  triggerCount: number;
+  likesDelta: number;
+  chatsDelta: number;
+  followsDelta: number;
+  diamondsDelta: number;
+  score: number;
+}
+
+export interface ColdSlotStat {
+  slotLabel: string;
+  interactionCount: number;
+}
+
+export interface AnalyticsSummary {
+  totalTriggers: number;
+  totalAttributedDiamonds: number;
+  topActions: ActionAttributionStat[];
+  bestGiftAction?: ActionAttributionStat | null;
+  coldestSlots: ColdSlotStat[];
+  recentRecords: ConversionRecord[];
+}
+
+export interface AdapterStatus {
+  platform: PlatformKind;
+  connected: boolean;
+  state: string;
+  detail: string;
+  roomId: string;
 }
 

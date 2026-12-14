@@ -1,9 +1,15 @@
 import { api } from "../../api";
 import { assistantConfig } from "../../live-assistant/config-store";
-import { triggerDance } from "../link";
+import { normalizeDanceList } from "../dance/types";
+import { live2dStore, triggerDance } from "../link";
 import { pluginContext } from "../plugins/context";
+import { danceQueueManager } from "../plugins/danceQueue";
 import { pushSubtitle } from "../plugins/feed";
+import { goalBarManager } from "../plugins/goalBar";
+import { vipSpotlightManager } from "../plugins/vipSpotlight";
+import { vitalityManager } from "../vitality";
 import {
+  formatBehaviorTemplate,
   type BehaviorHost,
   type BehaviorStep,
   type BehaviorStepContext,
@@ -15,12 +21,21 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-function performanceOf(step: BehaviorStep) {
+function reportConversion(actionKind: string, actionLabel: string): void {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    void api.recordConversionTrigger(actionKind, actionLabel).catch(() => undefined);
+  }
+}
+
+function performanceOf(step: BehaviorStep, context: BehaviorStepContext) {
+  const baseIntensity = clamp01(step.intensity ?? 0.6);
+  const tierBoost =
+    context.giftTier?.tier === "large" ? 0.25 : context.giftTier?.tier === "medium" ? 0.12 : 0;
   return {
     emotion: step.emotion || "neutral",
     expression: step.expression ?? null,
     motion: step.motion ?? null,
-    intensity: clamp01(step.intensity ?? 0.6),
+    intensity: clamp01(baseIntensity + tierBoost),
     acting: step.acting ?? null,
   };
 }
@@ -52,32 +67,40 @@ export function songQueryOf(step: BehaviorStep, trigger: BehaviorTrigger, contex
 }
 
 /**
- * 行为运行时的宿主出口，对应方案里的 PluginContext.perform / burst / subtitle / song：
- * - perform 有文本：进统一回复队列（主播原文 + 表演），文本/TTS/皮套共用 taskId；
- * - perform 无文本：直接驱动皮套，不占播报队列（礼物/进场需要即时反馈）；
- * - burst：广播一次性粒子，两个窗口各自挂临时 canvas；
- * - subtitle：写入插件字幕数据源；
- * - song：搜索并加入点歌队列，再用统一队列播报确认文案。
+ * 行为运行时的宿主出口，统一经由 PluginContext 执行：
+ * - perform / dance / burst / subtitle / song：原有表演与播报通道
+ * - sfx / camera_fx / flame_burst：Phase 1 多感官瞬时表现通道
  */
 export function createBehaviorHost(): BehaviorHost {
   return {
-    async perform(step) {
-      const performance = performanceOf(step);
+    async perform(step, _trigger, context) {
+      const performance = performanceOf(step, context);
+      const renderedText = formatBehaviorTemplate(step.text ?? "", context).trim();
       await pluginContext.perform(
-        (step.text ?? "").trim()
-          ? { ...performance, text: step.text }
-          : performance,
+        renderedText ? { ...performance, text: renderedText } : performance,
       );
     },
-    async dance(step) {
+    async dance(step, trigger, context) {
       const id = (step.danceId ?? "").trim();
-      if (id) await triggerDance(id);
+      if (!id) return;
+      reportConversion("dance", trigger.label || id);
+      if (danceQueueManager.isActive()) {
+        danceQueueManager.enqueue(id, context.userName?.trim() || "观众", context.diamondCount ?? 0);
+        return;
+      }
+      await triggerDance(id);
     },
-    async burst(step) {
-      await pluginContext.burst(step.effect || "confetti", step.durationMs ?? 2400);
+    async burst(step, _trigger, context) {
+      const tier = context.giftTier;
+      const baseDuration = step.durationMs ?? 2400;
+      const durationMs = tier && baseDuration === 2400 ? Math.max(baseDuration, tier.durationMs) : baseDuration;
+      await pluginContext.burst(step.effect || "confetti", durationMs, tier?.burstScale ?? 1);
     },
-    async subtitle(step) {
-      await pluginContext.subtitle(step.text ?? "", "ai");
+    async subtitle(step, _trigger, context) {
+      const text = formatBehaviorTemplate(step.text ?? "", context);
+      if (text.trim()) {
+        await pluginContext.subtitle(text, "ai");
+      }
     },
     async song(step, trigger, context) {
       const query = songQueryOf(step, trigger, context);
@@ -95,7 +118,6 @@ export function createBehaviorHost(): BehaviorHost {
           userName,
           mode,
         );
-        // add_song 只在队列为空时立刻开播，此时新歌在 current；否则追加在队尾
         const position = snapshot.queue.length;
         const song = position > 0 ? snapshot.queue[position - 1] : snapshot.current;
         if (!song) return;
@@ -114,7 +136,6 @@ export function createBehaviorHost(): BehaviorHost {
           },
         });
       } catch {
-        // 搜不到时别只说「失败」：让 AI 报出可能想点的歌，观众可以照着再点一次
         const suggestions = await api.songSuggest(query).catch(() => []);
         const text =
           suggestions.length > 0
@@ -130,6 +151,101 @@ export function createBehaviorHost(): BehaviorHost {
             avatar: false,
           },
         });
+      }
+    },
+    async sfx(step, trigger, context) {
+      await pluginContext.playSfx(step.sfxId || "coin_combo", {
+        volume: step.sfxVolume ?? 0.85,
+        comboKey: context.comboKey || trigger.id,
+        comboPitchStep: step.comboPitchStep ?? 0.06,
+        customDataUrl: step.sfxCustomDataUrl,
+      });
+    },
+    async camera_fx(step, trigger) {
+      reportConversion("camera_fx", trigger.label || step.cameraAction || "镜头特效");
+      await pluginContext.cameraFx(step.cameraAction || "zoom_punch", {
+        strength: step.cameraStrength ?? 1,
+        durationMs: step.durationMs,
+      });
+    },
+    async flame_burst(step, trigger) {
+      reportConversion("flame_burst", trigger.label || step.flamePreset || "火焰爆发");
+      await pluginContext.flameBurst({
+        preset: step.flamePreset || "fire",
+        intensity: step.flameIntensity ?? 1.65,
+        sharpness: step.flameSharpness ?? 0.88,
+        durationMs: step.durationMs ?? 5000,
+      });
+    },
+    async throw(step, trigger) {
+      const assetId = step.throwAssetId || "tomato";
+      const mode =
+        step.throwMode === "feed" ? "feed" : step.throwMode === "kiss" ? "kiss" : "hit";
+      const count = Math.min(12, Math.max(1, step.throwCount ?? 1));
+      reportConversion("throw", trigger.label || `${assetId}:${mode}`);
+      if (mode === "feed") {
+        vitalityManager.recordInteraction("feed", count);
+      } else if (mode === "kiss") {
+        vitalityManager.recordInteraction("like", Math.max(1, count));
+      }
+      await pluginContext.throwItem({ assetId, mode, count });
+    },
+    async prop(step, trigger) {
+      reportConversion("prop", trigger.label || step.propId || "头饰气泡");
+      await pluginContext.equipProp({
+        propId: step.propId || "crown",
+        durationMs: step.durationMs,
+      });
+    },
+    async vitality(step, trigger) {
+      const action = step.vitalityAction || "boost";
+      reportConversion("vitality", trigger.label || action);
+      if (action === "awaken") {
+        vitalityManager.setState("awakened");
+      } else if (action === "revive") {
+        vitalityManager.setEnergy(Math.max(75, vitalityManager.snapshot().energy + 40));
+      } else if (action === "boost") {
+        vitalityManager.setEnergy(
+          Math.min(100, vitalityManager.snapshot().energy + (step.vitalityAmount ?? 20)),
+        );
+      } else {
+        vitalityManager.setState(action, step.durationMs);
+      }
+    },
+    async plugin_fx(step, trigger, context) {
+      const action = step.pluginFxAction || "goal_charge";
+      reportConversion("plugin_fx", trigger.label || action);
+      if (action === "goal_fever") {
+        goalBarManager.triggerFeverNow();
+      } else if (action === "goal_charge") {
+        goalBarManager.addManualProgress(
+          (step.pluginFxAmount ?? 25) / 100,
+          context.userName?.trim() || trigger.label || "礼物充能",
+        );
+      } else if (action === "vip_spotlight") {
+        vipSpotlightManager.recordGift({
+          userId: context.userId || context.userName || "vip",
+          nickname: context.userName?.trim() || "老板",
+          giftName: context.giftName || trigger.label || "豪礼",
+          count: context.comboCount ?? context.count ?? 1,
+          diamonds: Math.max(context.diamondCount ?? 0, 500),
+        });
+      } else if (action === "dance_vip") {
+        const model = live2dStore.state?.models.find(
+          (m) => m.id === live2dStore.state?.currentModelId,
+        );
+        const dances = normalizeDanceList(model?.dances ?? []);
+        const danceId = (step.danceId ?? "").trim() || dances[0]?.id || "";
+        if (!danceId) return;
+        if (danceQueueManager.isActive()) {
+          danceQueueManager.enqueue(
+            danceId,
+            context.userName?.trim() || "VIP观众",
+            Math.max(context.diamondCount ?? 0, 500),
+          );
+          return;
+        }
+        await triggerDance(danceId);
       }
     },
   };

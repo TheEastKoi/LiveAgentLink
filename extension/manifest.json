@@ -2,11 +2,15 @@
   "manifest_version": 3,
   "name": "LiveAgentLink 直播桥接",
   "version": "0.1.0",
-  "description": "只读采集当前抖音直播间事件，并按 LiveAgentLink 指令模拟页面发送。",
+  "description": "只读采集当前直播间（抖音 / TikTok / B站 / 小红书）事件，并按 LiveAgentLink 指令模拟页面发送。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "tabs"],
   "host_permissions": [
     "https://live.douyin.com/*",
+    "https://www.tiktok.com/*",
+    "https://live.bilibili.com/*",
+    "https://www.xiaohongshu.com/*",
+    "https://ark.xiaohongshu.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -20,7 +24,13 @@
       "world": "MAIN"
     },
     {
-      "matches": ["https://live.douyin.com/*"],
+      "matches": [
+        "https://live.douyin.com/*",
+        "https://www.tiktok.com/*",
+        "https://live.bilibili.com/*",
+        "https://www.xiaohongshu.com/*",
+        "https://ark.xiaohongshu.com/*"
+      ],
       "js": ["content/bridge.js"],
       "run_at": "document_start",
       "world": "ISOLATED"

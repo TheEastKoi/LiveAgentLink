@@ -55,6 +55,8 @@ pub struct DecodedFrame {
 pub struct BindRequest {
     pub room_url: String,
     pub page_url: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,10 @@ pub struct PageEnvelope {
     pub title: String,
     pub has_input: bool,
     pub tab_id: i32,
+    #[serde(default)]
+    pub ws_open: bool,
+    #[serde(default)]
+    pub ws_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,13 +101,82 @@ pub struct BridgeInfo {
 /// 用于把发送结果按 ticketId→taskId 映射回统一回复队列。
 type ResultHook = std::sync::Arc<dyn Fn(String, bool, String) + Send + Sync>;
 
+#[derive(Debug, Default, Clone)]
+struct BoundRoom {
+    /// 用户绑定的原始房间标识（通常是 5~14 位短号 web_rid，也可以是手动输入的 15+ 位长号）
+    input_id: String,
+    /// 当前场次真实 19 位 room_id（由短号自动解析/升级，重开播时在同短号页面自动更新）
+    resolved_room_id: String,
+}
+
+impl BoundRoom {
+    fn is_empty(&self) -> bool {
+        self.input_id.is_empty()
+    }
+
+    fn active_room_id(&self) -> &str {
+        if !self.resolved_room_id.is_empty() {
+            &self.resolved_room_id
+        } else {
+            &self.input_id
+        }
+    }
+
+    fn matches_page(&self, page_url: &str) -> bool {
+        if self.input_id.is_empty() {
+            return false;
+        }
+        let path_id = path_room_id_from_url(page_url);
+        let query_id = protocol::room_id_from_url(page_url);
+        path_id == self.input_id
+            || query_id == self.input_id
+            || (!self.resolved_room_id.is_empty()
+                && (path_id == self.resolved_room_id || query_id == self.resolved_room_id))
+    }
+
+    fn adopt_room(&mut self, frame_room: &str, page_url: &str) -> bool {
+        if self.input_id.is_empty()
+            || self.input_id.len() >= 15
+            || frame_room.len() < 15
+            || !frame_room
+                .chars()
+                .all(|character| character.is_ascii_digit())
+            || self.resolved_room_id == frame_room
+        {
+            return false;
+        }
+        if !page_url.is_empty() && !self.matches_page(page_url) {
+            return false;
+        }
+        self.resolved_room_id = frame_room.to_owned();
+        true
+    }
+
+    fn matches_frame(&self, frame_room: &str, page_url: &str) -> bool {
+        if self.input_id.is_empty() {
+            return false;
+        }
+        if !frame_room.is_empty() {
+            return frame_room == self.resolved_room_id || frame_room == self.input_id;
+        }
+        page_url.is_empty() || self.matches_page(page_url)
+    }
+
+    fn accepts_room(&self, source: &str) -> bool {
+        if self.input_id.is_empty() || source.is_empty() {
+            return false;
+        }
+        source == self.active_room_id()
+    }
+}
+
 #[derive(Clone)]
 pub struct BridgeService {
     info: BridgeInfo,
     app: AppHandle,
     commands: std::sync::Arc<Mutex<VecDeque<OutgoingCommand>>>,
     notify: std::sync::Arc<Notify>,
-    room_id: std::sync::Arc<std::sync::RwLock<String>>,
+    bound_room: std::sync::Arc<std::sync::RwLock<BoundRoom>>,
     latest_tab_id: std::sync::Arc<AtomicI32>,
     live2d_root: SharedLive2dRoot,
     live3d_root: SharedLive3dRoot,
@@ -125,7 +200,7 @@ impl BridgeService {
             app,
             commands: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             notify: std::sync::Arc::new(Notify::new()),
-            room_id: std::sync::Arc::new(std::sync::RwLock::new(String::new())),
+            bound_room: std::sync::Arc::new(std::sync::RwLock::new(BoundRoom::default())),
             latest_tab_id: std::sync::Arc::new(AtomicI32::new(0)),
             live2d_root,
             live3d_root,
@@ -161,9 +236,17 @@ impl BridgeService {
     }
 
     pub fn start(mut self) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:8765")
-            .or_else(|_| TcpListener::bind("127.0.0.1:0"))
-            .map_err(|error| format!("无法监听本机桥接端口：{error}"))?;
+        let listener = match TcpListener::bind("127.0.0.1:8765") {
+            Ok(listener) => listener,
+            Err(primary_err) => {
+                let fallback = TcpListener::bind("127.0.0.1:0")
+                    .map_err(|error| format!("无法监听本机桥接端口：{error}"))?;
+                if let Ok(addr) = fallback.local_addr() {
+                    eprintln!("[bridge] 端口 8765 被占用（{primary_err}），已回落至 http://{addr}");
+                }
+                fallback
+            }
+        };
         listener
             .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
@@ -179,6 +262,7 @@ impl BridgeService {
             let router = Router::new()
                 .route("/v1/health", get(health))
                 .route("/v1/frames", post(receive_frame))
+                .route("/v1/platform-event", post(receive_platform_event))
                 .route("/v1/page", post(receive_page))
                 .route("/v1/bind", post(bind_room))
                 .route("/v1/commands", get(take_command))
@@ -207,33 +291,55 @@ impl BridgeService {
         self.latest_tab_id.load(Ordering::Relaxed)
     }
 
+    pub fn page_matches_bound(&self, page_url: &str) -> bool {
+        let bound = match self.bound_room.read() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        bound.is_empty() || page_url.is_empty() || bound.matches_page(page_url)
+    }
+
     pub fn note_tab_id(&self, tab_id: i32, page_url: &str) {
         if tab_id <= 0 {
             return;
         }
-        let bound = self
-            .room_id
-            .read()
-            .map(|room| room.clone())
-            .unwrap_or_default();
-        if !bound.is_empty() && !page_url.is_empty() {
-            let page_room = protocol::room_id_from_url(page_url);
-            if !page_room.is_empty() && page_room != bound && !should_adopt_room(&bound, &page_room)
-            {
-                return;
-            }
+        let bound = match self.bound_room.read() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if !bound.is_empty() && !page_url.is_empty() && !bound.matches_page(page_url) {
+            return;
         }
         self.latest_tab_id.store(tab_id, Ordering::Relaxed);
     }
 
     pub fn set_room_url(&self, input: &str) -> Result<String, String> {
+        let mut bound = self.bound_room.write().map_err(|error| error.to_string())?;
         if input.trim().is_empty() {
-            *self.room_id.write().map_err(|error| error.to_string())? = String::new();
+            bound.input_id.clear();
+            bound.resolved_room_id.clear();
             return Ok(String::new());
         }
-        let room_id = normalize_room_id(input)?;
-        *self.room_id.write().map_err(|error| error.to_string())? = room_id.clone();
-        Ok(room_id)
+        let id = normalize_room_id(input)?;
+        bound.input_id = id.clone();
+        bound.resolved_room_id = if id.len() >= 15 {
+            id.clone()
+        } else {
+            String::new()
+        };
+        Ok(id)
+    }
+
+    pub fn set_resolved_room_id(&self, room_id: &str) {
+        let trimmed = room_id.trim();
+        if trimmed.len() < 15 || !trimmed.chars().all(|character| character.is_ascii_digit()) {
+            return;
+        }
+        if let Ok(mut bound) = self.bound_room.write() {
+            if !bound.is_empty() && bound.input_id.len() < 15 {
+                bound.resolved_room_id = trimmed.to_owned();
+            }
+        }
     }
 
     /// 帧里携带的真实房间号：优先取事件里的 room_id，其次 WebSocket 地址里的 room_id。
@@ -246,26 +352,25 @@ impl BridgeService {
         protocol::room_id_from_url(socket_url)
     }
 
-    /**
-     * 自动识别真实房间号并切换绑定。
-     * 只在这些情况下生效：帧里解析出 15 位以上的纯数字房间号，且当前绑定是
-     * 短号/链接（<15 位）——即用户从地址栏复制的内容。已绑定长号时保持严格匹配，
-     * 避免误连到其他房间；未绑定时不自动绑，避免绕过手动确认。
-     */
-    pub fn adopt_detected_room(&self, source: &str) -> bool {
-        let mut bound = match self.room_id.write() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        if !should_adopt_room(&bound, source) {
-            return false;
+    /// 自动识别/更新当前场次的真实房间号（保留原短号绑定不变，换场重开播可无缝追踪新 19 位号）。
+    pub fn adopt_detected_room(&self, source: &str, page_url: &str) -> Option<String> {
+        let mut bound = self.bound_room.write().ok()?;
+        if bound.adopt_room(source, page_url) {
+            Some(bound.input_id.clone())
+        } else {
+            None
         }
-        *bound = source.to_owned();
-        true
+    }
+
+    fn frame_belongs_to_bound(&self, frame_room: &str, page_url: &str) -> bool {
+        self.bound_room
+            .read()
+            .map(|bound| bound.matches_frame(frame_room, page_url))
+            .unwrap_or(false)
     }
 
     /// 解码后帧的统一分发入口：浏览器插件（HTTP 桥接）与直连弹幕客户端共用。
-    /// 完成房间号自动识别/升级、按绑定房间过滤，最后以 assistant-events 发给前端。
+    /// 完成房间号自动识别/更新、按绑定房间过滤，最后以 assistant-events 发给前端。
     pub async fn dispatch_decoded(
         &self,
         socket_url: &str,
@@ -275,11 +380,16 @@ impl BridgeService {
         mut decoded: DecodeResult,
     ) -> Result<(), String> {
         let frame_room = Self::frame_room_id(&decoded.events, socket_url);
-        if !frame_room.is_empty() && self.adopt_detected_room(&frame_room) {
-            let _ = self.app.emit(
-                "assistant-room-detected",
-                serde_json::json!({ "roomId": frame_room }),
-            );
+        if !frame_room.is_empty() {
+            if let Some(web_rid) = self.adopt_detected_room(&frame_room, page_url) {
+                let _ = self.app.emit(
+                    "assistant-room-detected",
+                    serde_json::json!({ "roomId": frame_room, "webRid": web_rid }),
+                );
+            }
+        }
+        if !self.frame_belongs_to_bound(&frame_room, page_url) {
+            return Ok(());
         }
         decoded
             .events
@@ -300,11 +410,10 @@ impl BridgeService {
     }
 
     fn accepts_event(&self, event: &protocol::AssistantEvent, socket_url: &str) -> bool {
-        let bound = self
-            .room_id
-            .read()
-            .map(|room| room.clone())
-            .unwrap_or_default();
+        let bound = match self.bound_room.read() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
         if bound.is_empty() {
             return false;
         }
@@ -313,12 +422,12 @@ impl BridgeService {
         } else {
             event.room_id.clone()
         };
-        source == bound
+        bound.accepts_room(&source)
     }
 
     pub fn enqueue(&self, tab_id: i32, text: String) -> Result<OutgoingCommand, String> {
         if self
-            .room_id
+            .bound_room
             .read()
             .map(|room| room.is_empty())
             .unwrap_or(true)
@@ -359,12 +468,17 @@ impl BridgeService {
     }
 }
 
-fn should_adopt_room(bound: &str, source: &str) -> bool {
-    !bound.is_empty()
-        && bound.len() < 15
-        && source.len() >= 15
-        && bound != source
-        && source.chars().all(|character| character.is_ascii_digit())
+fn path_room_id_from_url(url: &str) -> String {
+    let Some(idx) = url.find("live.douyin.com/") else {
+        return String::new();
+    };
+    let rest = &url[idx + "live.douyin.com/".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() >= 5 {
+        digits
+    } else {
+        String::new()
+    }
 }
 
 fn normalize_room_id(input: &str) -> Result<String, String> {
@@ -374,6 +488,7 @@ fn normalize_room_id(input: &str) -> Result<String, String> {
     }
     let remainder = text
         .strip_prefix("https://live.douyin.com/")
+        .or_else(|| text.strip_prefix("http://live.douyin.com/"))
         .ok_or_else(|| "请输入有效的抖音直播间地址".to_owned())?;
     let room_id: String = remainder.chars().take_while(char::is_ascii_digit).collect();
     if room_id.len() < 5 {
@@ -382,8 +497,22 @@ fn normalize_room_id(input: &str) -> Result<String, String> {
     Ok(room_id)
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "name": "LiveAgentLink", "version": env!("CARGO_PKG_VERSION") }))
+async fn health(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let (bound_room, active_room_id) = service
+        .bound_room
+        .read()
+        .map(|bound| (bound.input_id.clone(), bound.resolved_room_id.clone()))
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "name": "LiveAgentLink",
+        "version": env!("CARGO_PKG_VERSION"),
+        "authorized": service.authorized(&headers),
+        "boundRoom": bound_room,
+        "activeRoomId": active_room_id,
+    }))
 }
 
 /// Live2D 模型文件静态服务：仅 GET、仅本机回环、仅模型根目录内文件。
@@ -590,12 +719,88 @@ async fn receive_frame(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformEventPayload {
+    pub platform: Option<protocol::PlatformKind>,
+    pub tab_id: Option<i32>,
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub events: Vec<protocol::AssistantEvent>,
+    #[serde(default)]
+    pub raw: Option<serde_json::Value>,
+}
+
+async fn receive_platform_event(
+    State(service): State<BridgeService>,
+    headers: HeaderMap,
+    Json(payload): Json<PlatformEventPayload>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&service, &headers)?;
+    if let (Some(tab_id), Some(page_url)) = (payload.tab_id, payload.page_url.as_deref()) {
+        service.note_tab_id(tab_id, page_url);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+
+    let mut events = payload.events;
+    if events.is_empty() {
+        if let Some(raw_val) = payload.raw {
+            let platform = payload.platform.unwrap_or_else(|| {
+                payload
+                    .page_url
+                    .as_deref()
+                    .map(crate::platforms::detect_platform_from_url)
+                    .unwrap_or(protocol::PlatformKind::TikTok)
+            });
+            match platform {
+                protocol::PlatformKind::TikTok => {
+                    if let Ok(raw_tt) =
+                        serde_json::from_value::<crate::platforms::tiktok::RawTikTokEvent>(raw_val)
+                    {
+                        events.push(crate::platforms::tiktok::normalize_tiktok_event(
+                            raw_tt, now,
+                        ));
+                    }
+                }
+                protocol::PlatformKind::Xiaohongshu => {
+                    if let Ok(raw_xhs) = serde_json::from_value::<
+                        crate::platforms::xiaohongshu::RawXhsEvent,
+                    >(raw_val)
+                    {
+                        events.push(crate::platforms::xiaohongshu::normalize_xiaohongshu_event(
+                            raw_xhs, now,
+                        ));
+                    }
+                }
+                _ => {
+                    if let Ok(ev) = serde_json::from_value::<protocol::AssistantEvent>(raw_val) {
+                        events.push(ev);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(state) = service.app.try_state::<AppState>() {
+        state
+            .platform_manager
+            .emit_events_through_aggregator(&service.app, &service, events, now);
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn receive_page(
     State(service): State<BridgeService>,
     headers: HeaderMap,
     Json(page): Json<PageEnvelope>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&service, &headers)?;
+    if !service.page_matches_bound(&page.page_url) {
+        return Ok(StatusCode::ACCEPTED);
+    }
     service.note_tab_id(page.tab_id, &page.page_url);
     service
         .app
@@ -615,9 +820,17 @@ async fn bind_room(
     if room_url.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let room_id = service
+    let input_id = service
         .set_room_url(&room_url)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(resolved) = payload.room_id.as_deref() {
+        service.set_resolved_room_id(resolved);
+    }
+    let active_room_id = service
+        .bound_room
+        .read()
+        .map(|bound| bound.active_room_id().to_owned())
+        .unwrap_or_else(|_| input_id.clone());
     if let Some(state) = service.app.try_state::<AppState>() {
         let mut config = state.assistant.config();
         config.room_url = room_url.clone();
@@ -643,11 +856,13 @@ async fn bind_room(
         "assistant-room-bound",
         serde_json::json!({
             "roomUrl": room_url,
-            "roomId": room_id,
+            "roomId": active_room_id,
             "pageUrl": payload.page_url.unwrap_or_default(),
         }),
     );
-    Ok(Json(serde_json::json!({ "ok": true, "roomId": room_id })))
+    Ok(Json(
+        serde_json::json!({ "ok": true, "roomId": active_room_id }),
+    ))
 }
 
 async fn take_command(
@@ -678,46 +893,122 @@ async fn receive_result(
 
 #[cfg(test)]
 mod tests {
-    use super::should_adopt_room;
+    use super::{path_room_id_from_url, BoundRoom};
+
+    fn short_bound(id: &str) -> BoundRoom {
+        BoundRoom {
+            input_id: id.to_owned(),
+            resolved_room_id: String::new(),
+        }
+    }
 
     #[test]
     fn adopts_when_bound_is_short_id() {
-        assert!(should_adopt_room("109993403832", "7705394009933794088"));
+        let mut bound = short_bound("109993403832");
+        assert!(bound.adopt_room("7705394009933794088", ""));
+        assert_eq!(bound.input_id, "109993403832");
+        assert_eq!(bound.resolved_room_id, "7705394009933794088");
     }
 
     #[test]
     fn adopts_when_bound_is_longer_short_id() {
-        assert!(should_adopt_room("580228156772", "7705394009933794088"));
+        let mut bound = short_bound("580228156772");
+        assert!(bound.adopt_room("7705394009933794088", ""));
+    }
+
+    #[test]
+    fn bound_short_id_readopts_new_session_room_id_on_stream_restart() {
+        let mut bound = short_bound("580228156772");
+        assert!(bound.adopt_room(
+            "7705394009933794088",
+            "https://live.douyin.com/580228156772"
+        ));
+        // 主播下播再重开播，短号不变、场次 19 位长号变化：应无缝更新到新场次
+        assert!(bound.adopt_room(
+            "7715403672838408994",
+            "https://live.douyin.com/580228156772?anchor_id=1"
+        ));
+        assert_eq!(bound.input_id, "580228156772");
+        assert_eq!(bound.resolved_room_id, "7715403672838408994");
+        assert!(bound.accepts_room("7715403672838408994"));
+        assert!(!bound.accepts_room("7705394009933794088"));
     }
 
     #[test]
     fn rejects_when_bound_is_already_long_id() {
-        // 已绑定真实房间号时保持严格匹配，不自动切换
-        assert!(!should_adopt_room(
-            "7705394009933794088",
-            "7711111111111111111"
-        ));
+        // 已手动绑定 15+ 位长房间号时保持严格匹配，不自动切换
+        let mut bound = BoundRoom {
+            input_id: "7705394009933794088".to_owned(),
+            resolved_room_id: "7705394009933794088".to_owned(),
+        };
+        assert!(!bound.adopt_room("7711111111111111111", ""));
     }
 
     #[test]
     fn rejects_when_bound_is_empty() {
         // 未绑定时不自动绑，避免绕过手动确认
-        assert!(!should_adopt_room("", "7705394009933794088"));
+        let mut bound = BoundRoom::default();
+        assert!(!bound.adopt_room("7705394009933794088", ""));
     }
 
     #[test]
     fn rejects_short_or_non_digit_source() {
-        assert!(!should_adopt_room("109993403832", "12345"));
-        assert!(!should_adopt_room("109993403832", "77053940099337abc88"));
-        assert!(!should_adopt_room("109993403832", ""));
+        let mut bound = short_bound("109993403832");
+        assert!(!bound.adopt_room("12345", ""));
+        assert!(!bound.adopt_room("77053940099337abc88", ""));
+        assert!(!bound.adopt_room("", ""));
     }
 
     #[test]
     fn rejects_same_source() {
-        assert!(!should_adopt_room(
-            "7705394009933794088",
-            "7705394009933794088"
+        let mut bound = BoundRoom {
+            input_id: "580228156772".to_owned(),
+            resolved_room_id: "7705394009933794088".to_owned(),
+        };
+        assert!(!bound.adopt_room("7705394009933794088", ""));
+    }
+
+    #[test]
+    fn other_room_tab_cannot_hijack_bound_room() {
+        let mut bound = short_bound("580228156772");
+        assert!(!bound.matches_page("https://live.douyin.com/999888777666"));
+        assert!(!bound.adopt_room(
+            "7711111111111111111",
+            "https://live.douyin.com/999888777666"
         ));
+        assert!(bound.resolved_room_id.is_empty());
+    }
+
+    #[test]
+    fn other_room_frame_is_rejected_by_matches_frame() {
+        let bound = BoundRoom {
+            input_id: "580228156772".to_owned(),
+            resolved_room_id: "7705394009933794088".to_owned(),
+        };
+        assert!(bound.matches_frame(
+            "7705394009933794088",
+            "https://live.douyin.com/580228156772"
+        ));
+        assert!(!bound.matches_frame(
+            "7799999999999999999",
+            "https://live.douyin.com/999888777666"
+        ));
+        assert!(!bound.matches_frame("", "https://live.douyin.com/999888777666"));
+    }
+
+    #[test]
+    fn matches_page_recognizes_short_path_and_query_room_id() {
+        assert_eq!(
+            path_room_id_from_url("https://live.douyin.com/580228156772?anchor_id=123"),
+            "580228156772"
+        );
+        let bound = BoundRoom {
+            input_id: "580228156772".to_owned(),
+            resolved_room_id: "7705394009933794088".to_owned(),
+        };
+        assert!(bound.matches_page("https://live.douyin.com/580228156772?from=web"));
+        assert!(bound.matches_page("https://live.douyin.com/other?room_id=7705394009933794088"));
+        assert!(!bound.matches_page("https://live.douyin.com/109993403832"));
     }
 
     #[test]

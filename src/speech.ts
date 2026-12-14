@@ -76,6 +76,29 @@ function getAudioContext(): AudioContext {
   return sharedAudioCtx;
 }
 
+export interface PcmStreamTriggerInput {
+  chunkCount: number;
+  bufferedDurationSec: number;
+  decodeElapsedSec: number;
+  decodeAudioSec: number;
+}
+
+/**
+ * 判断 PCM 流是否已具备平滑边收边播条件（剥离首包 prefill 等待时间，只看真实解码速率）。
+ */
+export function shouldStartPcmStream(input: PcmStreamTriggerInput): boolean {
+  if (input.chunkCount < 3 || input.bufferedDurationSec < 0.45) return false;
+  if (input.decodeAudioSec <= 0) return false;
+  const decodeRtf = input.decodeElapsedSec / input.decodeAudioSec;
+  return decodeRtf < 0.96;
+}
+
+interface BufferedPcmChunk {
+  samples: Float32Array;
+  durationSec: number;
+  playbackRate: number;
+}
+
 class PcmStreamPlayback {
   private readonly ctx = getAudioContext();
   private readonly analyser: AnalyserNode;
@@ -83,10 +106,16 @@ class PcmStreamPlayback {
   private readonly wave = new Float32Array(new ArrayBuffer(512 * 4));
   private readonly bins = new Uint8Array(new ArrayBuffer(256));
   private readonly donePromise: Promise<void>;
+  private readonly bufferedChunks: BufferedPcmChunk[] = [];
+  private firstChunkAtMs: number | null = null;
+  private firstChunkDurationSec = 0;
+  private bufferedDurationSec = 0;
+  private bufferedPlaybackRate = 1;
   private resolveDone: () => void = () => {};
   private nextStart = 0;
   private startAnchor = 0;
   private received = false;
+  private streamingStarted = false;
   private finished = false;
   private disposed = false;
   private raf: number | undefined;
@@ -100,6 +129,7 @@ class PcmStreamPlayback {
   constructor(
     private onMouth?: (value: number, frame?: MouthFrame) => void,
     private onProgress?: (progress: number) => void,
+    private onPlaybackBegin?: (durationMs: number) => void,
     estimatedDurationMs = 2400,
   ) {
     this.analyser = this.ctx.createAnalyser();
@@ -137,40 +167,111 @@ class PcmStreamPlayback {
       for (let index = 0; index < samples.length; index += 1) {
         samples[index] = view.getInt16(index * 2, true) / 32768;
       }
-      const buffer = this.ctx.createBuffer(1, samples.length, 24_000);
-      buffer.copyToChannel(samples, 0);
-      const source = this.ctx.createBufferSource();
-      source.buffer = buffer;
-      source.playbackRate.value = playbackRate;
-      source.connect(this.analyser);
-      this.sources.add(source);
-      source.onended = () => {
-        this.sources.delete(source);
-        source.disconnect();
-        if (this.finished && this.sources.size === 0) this.dispose();
-      };
-      const startAt = this.received
-        ? Math.max(this.nextStart, this.ctx.currentTime + 0.08)
-        : this.ctx.currentTime + 0.18;
-      if (!this.received) {
-        this.startAnchor = startAt;
-      }
-      source.start(startAt);
-      this.nextStart = startAt + buffer.duration / playbackRate;
-      this.estimatedDurationSec = Math.max(
-        this.estimatedDurationSec,
-        this.nextStart - this.startAnchor,
-      );
+      const rate = Math.max(0.25, playbackRate || 1);
+      const chunkSec = samples.length / 24_000 / rate;
       this.received = true;
-      this.startMouthPump();
+      this.bufferedPlaybackRate = rate;
+
+      if (!this.streamingStarted) {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (this.firstChunkAtMs === null) {
+          this.firstChunkAtMs = now;
+          this.firstChunkDurationSec = chunkSec;
+        }
+        this.bufferedChunks.push({ samples, durationSec: chunkSec, playbackRate: rate });
+        this.bufferedDurationSec += chunkSec;
+        const decodeElapsedSec = Math.max(0.01, (now - this.firstChunkAtMs) / 1000);
+        const decodeAudioSec = Math.max(0, this.bufferedDurationSec - this.firstChunkDurationSec);
+        // 只按首包之后的真实解码速率评估 RTF（忽略 prefill 耗时）：
+        // 解码快于实时（RTF < 0.96）且已有 >=0.45s（>=3 块）缓冲即刻边收边播；
+        // 若确实慢于实时才缓存在 finish() 整句拼接播完。
+        if (
+          shouldStartPcmStream({
+            chunkCount: this.bufferedChunks.length,
+            bufferedDurationSec: this.bufferedDurationSec,
+            decodeElapsedSec,
+            decodeAudioSec,
+          })
+        ) {
+          this.flushBufferedAsStream();
+        }
+        return;
+      }
+
+      this.scheduleSamples(samples, rate, 0.05);
     } catch (error) {
       this.failure = error instanceof Error ? error : new Error(String(error));
       this.dispose();
     }
   }
 
+  private scheduleSamples(samples: Float32Array, playbackRate: number, initialLeadSec: number): void {
+    if (this.disposed || samples.length === 0) return;
+    const buffer = this.ctx.createBuffer(1, samples.length, 24_000);
+    const channelCopy = new Float32Array(samples.length);
+    channelCopy.set(samples);
+    buffer.copyToChannel(channelCopy, 0);
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = playbackRate;
+    source.connect(this.analyser);
+    this.sources.add(source);
+    source.onended = () => {
+      this.sources.delete(source);
+      source.disconnect();
+      if (this.finished && this.sources.size === 0) this.dispose();
+    };
+    const startAt =
+      this.nextStart > 0
+        ? Math.max(this.nextStart, this.ctx.currentTime + 0.04)
+        : this.ctx.currentTime + initialLeadSec;
+    if (this.startAnchor === 0) {
+      this.startAnchor = startAt;
+    }
+    source.start(startAt);
+    this.nextStart = startAt + buffer.duration / playbackRate;
+    this.estimatedDurationSec = Math.max(
+      this.estimatedDurationSec,
+      this.nextStart - this.startAnchor,
+    );
+    this.startMouthPump();
+  }
+
+  private flushBufferedAsStream(): void {
+    if (this.streamingStarted || this.bufferedChunks.length === 0) return;
+    this.streamingStarted = true;
+    const queued = this.bufferedChunks.splice(0);
+    for (let i = 0; i < queued.length; i += 1) {
+      const c = queued[i];
+      this.scheduleSamples(c.samples, c.playbackRate, i === 0 ? 0.1 : 0.05);
+    }
+    this.onPlaybackBegin?.(Math.max(this.estimatedDurationSec * 1000, this.bufferedDurationSec * 1000));
+  }
+
+  private flushBufferedAsSingleBuffer(): void {
+    if (this.streamingStarted || this.bufferedChunks.length === 0) return;
+    this.streamingStarted = true;
+    const queued = this.bufferedChunks.splice(0);
+    let totalLen = 0;
+    for (const c of queued) totalLen += c.samples.length;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of queued) {
+      merged.set(c.samples, offset);
+      offset += c.samples.length;
+    }
+    const rate = queued[0]?.playbackRate ?? this.bufferedPlaybackRate;
+    const exactDurationMs = (merged.length / 24_000 / rate) * 1000;
+    this.estimatedDurationSec = Math.max(0.2, exactDurationMs / 1000);
+    this.scheduleSamples(merged, rate, 0.05);
+    this.onPlaybackBegin?.(exactDurationMs);
+  }
+
   async finish(): Promise<void> {
     this.finished = true;
+    if (!this.streamingStarted && this.bufferedChunks.length > 0) {
+      this.flushBufferedAsSingleBuffer();
+    }
     if (this.sources.size === 0) {
       this.dispose();
     } else {
@@ -312,30 +413,32 @@ export class SpeechQueue {
       const taskId = item.taskId;
       this.current = item;
       try {
-        // 本地 Breeze 收到首个音频块即开播；其他供应商仍在完整音频就绪后开播。
-        // onItemStart 只由真实音频触发，避免网络等待期间皮套空动。
+        // 本地 Breeze 具备自适应抗抖动缓冲：RTF 快于实时则流式开播，慢于实时则整句拼好无缝开播；
+        // onItemStart 只在真正开播出声时触发，保证皮套口型与声音严格同步。
         const estimatedMs = Math.max(1200, item.text.length * 220);
+        let streamStarted = false;
         const stream = new PcmStreamPlayback(
           this.callbacks.onMouth,
           (progress) => this.callbacks.onItemProgress?.(taskId, progress),
+          (durationMs) => {
+            if (!streamStarted && !this.stopped && generation === this.generation) {
+              streamStarted = true;
+              this.callbacks.onItemStart?.(taskId, item.text);
+              this.callbacks.onItemDuration?.(taskId, durationMs);
+            }
+          },
           estimatedMs,
         );
-        let streamStarted = false;
         this.cancelPlayback = () => stream.cancel();
         try {
           await stream.ready();
           const result = await api.speakTextStream(item.text, item.voice, (chunk) => {
             if (this.stopped || generation !== this.generation) return;
             stream.push(chunk.audioBase64, chunk.playbackRate);
-            if (stream.hasAudio && !streamStarted) {
-              streamStarted = true;
-              this.callbacks.onItemStart?.(taskId, item.text);
-              this.callbacks.onItemDuration?.(taskId, estimatedMs);
-            }
           });
           if (this.stopped || generation !== this.generation) break;
           if (result === null) {
-            if (!streamStarted) {
+            if (!stream.hasAudio) {
               throw new Error("合成音频为空");
             }
             await stream.finish();
